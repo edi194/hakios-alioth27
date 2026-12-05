@@ -72,11 +72,14 @@ fi
 # refuses it (a file that is not arm64e), where "pacstrip ... && mv" let it through as it was
 pac_strip() {
 	local out=${2:-$1.strip}
-	# (linked by ld64.lld: the arm64 file's CPU subtype made arm64e with its pointer authentication ABI, 0x80000002)
-	[ "$DARWIN_LLD" = 0 ] || python3 -c '
+	# (the CPU subtype made arm64e with its pointer authentication ABI, 0x80000002: ld64.lld writes plain arm64 (0),
+	# theos' ld64-609 the old arm64e (2), which dyld of iOS 26/27 refuses: "incompatible architecture (have
+	# 'arm64e.old', need 'arm64e')", and an inserted library is then dropped without a word)
+	python3 -c '
 import struct, sys
 f = open(sys.argv[1], "r+b"); h = f.read(12)
-if struct.unpack("<III", h) == (0xfeedfacf, 0x0100000c, 0):
+magic, cputype, subtype = struct.unpack("<III", h)
+if magic == 0xfeedfacf and cputype == 0x0100000c and subtype in (0, 2):
 	f.seek(8); f.write(struct.pack("<I", 0x80000002))' "$1"
 	"$PACSTRIP" macho "$1" "$out" > /dev/null || { echo "pacstrip refused $1: not an arm64e Mach-O" >&2; exit 1; }
 	[ -n "${2:-}" ] || mv "$out" "$1"
