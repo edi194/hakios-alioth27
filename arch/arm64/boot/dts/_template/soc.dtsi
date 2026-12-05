@@ -41,6 +41,11 @@
 		tlmm = <0x0f100000>;            // where GPIO 0's registers are; GPIO n's are 0x1000 n further. The pin
 		                                // controller's node (qcom,CODENAME-pinctrl): in Linux's trees its reg; in
 		                                // the vendor's, whose reg is the whole 16 MiB block, 0x100000 above it
+		// Optional, for a pin controller in blocks (Linux's node has several reg, reg-names "west", "south" ...;
+		// sm8250 is one): each block's address, and which GPIOs are in which, "first last block" each (Linux's
+		// pinctrl-CODENAME.c, the tile of each PINGROUP). GPIO n's registers are then 0x1000 n into its block.
+		tiles = <0x0f100000 0x0f500000 0x0f900000>;
+		tile-of = <0 3 1  4 23 2  133 179 0>;
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",

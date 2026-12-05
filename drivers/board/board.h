@@ -165,6 +165,13 @@ struct hakios_board {
 	/* the SoC's own pins (soc: pins { }) */
 	struct {
 		uint32_t tlmm;                  /* where GPIO 0's registers are; GPIO n's are 0x1000 n further */
+		/* a pin controller in blocks (sm8250's west, south and north): GPIO n's registers are 0x1000 n into the
+		 * block tile_of says it is in; none given, all of them into tlmm's (board/tlmm.h) */
+		uint32_t tiles[4];
+		uint8_t tile_ranges;
+		struct {
+			uint8_t first, last, tile;      /* GPIOs first to last are in tiles[tile] */
+		} tile_of[16];
 	} pins;
 
 	/* the SMMU that stands between the SoC's devices and memory (soc: smmu { }); the GPU has its own (adreno { }) */

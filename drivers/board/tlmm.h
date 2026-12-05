@@ -19,9 +19,42 @@
 #error "say where the pins are mapped: #define HAKIOS_TLMM before including board/tlmm.h"
 #endif
 
-#define TLMM_SIZE               0x100000UL      /* 256 pins of 0x1000 each */
-#define GPIO_CFG(n)             ((HAKIOS_TLMM) + 0x1000UL * (n))        /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
-#define GPIO_IO(n)              ((HAKIOS_TLMM) + 0x1000UL * (n) + 4)    /* bit 0 in, bit 1 out */
+/*
+ * A pin's registers, as an offset from where the SoC file's tlmm is mapped: 0x1000 n into the pin controller, or
+ * into its block (tile) where it is in several (sm8250: west, south and north; Linux pinctrl-sm8250.c, PINGROUP's
+ * tile). The mapping reaches from tlmm to the last block's 256 pins.
+ */
+static inline vm_offset_t __attribute__((unused))
+tlmm_pin_offset(unsigned n)
+{
+	const struct hakios_board *b = hakios_board();
+
+	for (unsigned i = 0; b != NULL && i < b->pins.tile_ranges; i++) {
+		if (n >= b->pins.tile_of[i].first && n <= b->pins.tile_of[i].last) {
+			return b->pins.tiles[b->pins.tile_of[i].tile] - b->pins.tlmm + 0x1000UL * n;
+		}
+	}
+	return 0x1000UL * n;
+}
+
+static inline vm_size_t __attribute__((unused))
+tlmm_size(void)
+{
+	const struct hakios_board *b = hakios_board();
+	vm_size_t size = 0x100000UL;                    /* 256 pins of 0x1000 each */
+
+	for (unsigned i = 0; b != NULL && b->pins.tile_ranges && i < 4 && b->pins.tiles[i]; i++) {
+		if (b->pins.tiles[i] - b->pins.tlmm + 0x100000UL > size) {
+			size = b->pins.tiles[i] - b->pins.tlmm + 0x100000UL;
+		}
+	}
+	return size;
+}
+
+#define TLMM_SIZE               tlmm_size()
+#define TLMM_PINS               256u
+#define GPIO_CFG(n)             ((HAKIOS_TLMM) + tlmm_pin_offset(n))    /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
+#define GPIO_IO(n)              ((HAKIOS_TLMM) + tlmm_pin_offset(n) + 4) /* bit 0 in, bit 1 out */
 #define PULL_NONE               0
 #define PULL_DOWN               1
 #define PULL_KEEPER             2

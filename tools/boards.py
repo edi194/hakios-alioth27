@@ -101,7 +101,7 @@ SOC_SCHEMA = {
              'ee': (int, False), 'channel_map': (int, False), 'bus': (int, False)},
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
-    'pins': {'tlmm': (int, True)},
+    'pins': {'tlmm': (int, True), 'tiles': ([int], False), 'tile_of': ([int], False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
@@ -124,6 +124,7 @@ SUPPLY = re.compile(r'ldo([1-7]) (\d{3,4})mV|gpio(\d{1,3}) (\d{3,4})mV (\d{1,4})
 FOCUS_SUPPLY = re.compile(r'([a-z]{3,4}[a-z]?[0-9]{1,2}) (\d{3,4})mV')
 # the sensor chips the camera driver knows (board/camera.c, chips[]: their registers, colour order and gains)
 CAMERA_CHIPS = ('OV02B10', 'S5KHM2SD', 'OV16A1Q', 'S5K4H7')
+PIN_TILES, PIN_TILE_RANGES = 4, 16    # board.h: pins.tiles[], pins.tile_of[]
 CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int], True), 'pins': ([int], True),
                  'reset': (int, True), 'mclk': (int, True), 'mclk_pin': (int, True), 'csiphy': (int, True),
                  'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
@@ -625,6 +626,17 @@ def load_soc(path, problems):
         if any(not 0 <= v < 0x100000 or v & 3 for v in offsets):
             problems.add(f'{shown(path)} [camera]', 'the clocks\' places are registers\' offsets in their clock controller: '
                          'multiples of 4, below 0x100000')
+    pins = data.get('pins')
+    if isinstance(pins, dict) and ('tiles' in pins or 'tile_of' in pins):
+        tiles, ranges = pins.get('tiles', []), pins.get('tile_of', [])
+        triples = [ranges[i:i + 3] for i in range(0, len(ranges), 3)]
+        if not 2 <= len(tiles) <= PIN_TILES or not ranges or len(ranges) % 3 or len(triples) > PIN_TILE_RANGES or \
+                any(not 0 <= first <= last < 256 or not 0 <= tile < len(tiles) for first, last, tile in triples) or \
+                any(base < pins.get('tlmm', 0) or base & 0xfff for base in tiles) or \
+                any(a[1] >= b[0] for a, b in zip(sorted(triples), sorted(triples)[1:])):
+            problems.add(f'{shown(path)} [pins]', f'tiles are the pin controller\'s blocks (2 to {PIN_TILES}, none below tlmm), '
+                         f'tile_of says which pins are in which: "first last tile" each, apart, at most {PIN_TILE_RANGES}; '
+                         'both or neither')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
         for key in ('audio_stream', 'wifi_stream', 'camera_stream'):
@@ -1051,7 +1063,11 @@ def table_text(socs, boards):
                     '\t\t},']
         pins = soc.get('pins')
         if pins:
-            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x} }},')
+            triples = [pins.get('tile_of', [])[i:i + 3] for i in range(0, len(pins.get('tile_of', [])), 3)]
+            out.append(f'\t\t.pins = {{ .tlmm = {pins["tlmm"]:#010x}'
+                       + (f', .tiles = {{ {", ".join(f"{v:#010x}" for v in pins["tiles"])} }}, .tile_ranges = {len(triples)}, '
+                          f'.tile_of = {{ {", ".join(f"{{ {a}, {b}, {c} }}" for a, b, c in triples)} }}'
+                          if triples else '') + ' },')
         camera = soc.get('camera')
         if camera:
             out += ['\t\t.camera = {',
