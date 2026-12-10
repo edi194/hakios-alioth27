@@ -1,0 +1,100 @@
+/dts-v1/;
+
+// Redmi K40 / POCO F3 (alioth; Snapdragon 870, SM8250-AC). NOT BOOTED: a skeleton. Nothing in it has been seen to
+// work with this kernel yet. Started by tools/boards.py new from the phone's own device tree (which is never
+// committed), then corrected by hand against the iOS 16.5 port of the same phone
+// (https://github.com/xiongnemo/hakios-alioth, devices/redmi-k40) and laid out after the POCO F4 package
+// (https://github.com/olzhas0986/hackios-munch), whose phone has the same SoC, PMICs, touch wiring and framebuffer
+// address. Every value is to be checked on the phone before it is relied on (Documentation/porting.md).
+/ {
+	name = "alioth";                        // what the loader puts in /chosen/darwin-board
+	description = "Redmi K40 / POCO F3";
+	soc = "sm8250";
+
+	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
+	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u once the kernel reaches SM8250's pin
+	// blocks (see touch { } below).
+	features = <>;
+
+	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <1>;
+		max = <2047>;
+		restore = <307>;
+		bytes = <2>;
+		byte-order = "lsb-first";
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the peripheral's
+	// registers. The generator took the PMX55 modem PMIC's power-on block (slave 8); the keys are the PM8150's
+	// (slave 0), the block the 16.5 port's key driver reads (umi_keys.c: PPID 0x008, and 0x0c5 for volume up).
+	buttons {
+		pon = <0x008>;
+		pon-name = "the PM8150's power-on block (SID 0)";
+		volume-up = <0x0c5>;
+		volume-up-name = "GPIO6 of the PM8150";
+	};
+
+	// FocalTech FT3658U (Android's fts_ts, running chip ID 0x5652) on serial engine 4 of QUP wrapper 0 (SPI,
+	// spi@990000), from the phone's tree (focaltech@0: reset GPIO 33, interrupt GPIO 39, display-coords 8640 x 19200)
+	// and the 16.5 port's driver (hakios.goodix.c: the clocks, the votes, the bus pins, L10C at 3.0 V and L1C at
+	// 1.8 V). The bus pins 8-11 are in SM8250's north pin block and the reset and interrupt in the south one;
+	// board/tlmm.h of this kernel reaches one block only, so touch-ft3658u stays unlisted until it reaches all three
+	// (soc.dtsi, pins { }).
+	touch {
+		serial-engine = <0x00990000>;   // qupv3_se4_spi: spi@990000
+		clocks = <0x17004 0x17008 0x174cc>; // gcc_qupv3_wrap_0_m_ahb_clk, _s_ahb_clk, gcc_qupv3_wrap0_s4_clk (gcc-sm8250.c)
+		vote-register = <0x52008>;      // the application processor's clock votes in GCC
+		votes = <9 8 6 7 14>;           // wrap 0's core 2x, core, m_ahb, s_ahb, and serial engine 4's
+		bus-pins = <8 9 10 11>;         // MISO MOSI CLK CS, function qup4
+		interrupt = <39>;
+		reset = <33>;
+		io-supply = "ldoc1";            // L1C, 1.8 V
+		analog-supply = "ldoc10";       // L10C, 3.0 V on this phone
+		coordinates = <1079 2399>;      // the panel's pixels: the tree's display-coords are 8x these
+	};
+
+	// The audio DSP, for the feature "adsp": its reserved memory is from the tree (pil_adsp_region@8bb00000); the
+	// directory with this phone's adsp.mdt and its parts is yours to name (arch/arm64/boot/dts/_template/board.dts).
+	// adsp {
+		// firmware = "fw-audio-alioth";
+		// memory = <0x8bb00000>;
+		// memory-size = <0x02500000>;
+	// };
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <32>;
+	};
+
+	// The PM8150's real-time clock (rtc@6000 on SID 0), as on munch
+	rtc {
+		peripheral = <0x060>;
+		name = "the PM8150's RTC";
+	};
+
+	// The UEFI's framebuffer: 1080 x 2400 at 0x9c000000 (ABL's display reservation), as the 16.5 port's loader
+	// recognises this phone. munch's package has the same address: the loader tells boards apart by it alone, so a
+	// build never has both packages.
+	loader {
+		fb-base = <0x9c000000>;
+	};
+
+	// The 16.5 port's Mu-Silicium UEFI (devices/redmi-k40/uefi there, Mu-Silicium 42fe563): FD_BASE and FD size of its
+	// memory map, and the boot image header its ABL takes. Its build carries the vendor's drivers and stays out of
+	// the repository (firmware/alioth/uefi/).
+	uefi {
+		fd-base = <0x9FC00000>;
+		fd-size = <0x300000>;
+		header-version = <1>;
+	};
+
+	// Left out on purpose, for now:
+	//   storage { }  this phone has no darwin partition: its system image is an Android DSU image (the loader's
+	//                partition "dsu", the kernel's /dev/ufs_dsu)
+	//   gpu { }      an Adreno 650, chip 0x06050002, speed bin 2 on this phone (370 to 670 MHz); the zap shader's
+	//                region is to come from the phone's tree (pil_gpu_region), not from board/adreno.c
+	//   thermal { }, boot { }, screen { }: after the first boot
+};
