@@ -3,9 +3,8 @@
 // Redmi K40 / POCO F3 (alioth; Snapdragon 870, SM8250-AC). NOT BOOTED: a skeleton. Nothing in it has been seen to
 // work with this kernel yet. Started by tools/boards.py new from the phone's own device tree (which is never
 // committed), then corrected by hand against the iOS 16.5 port of the same phone
-// (https://github.com/xiongnemo/hakios-alioth, devices/redmi-k40) and laid out after the POCO F4 package
-// (https://github.com/olzhas0986/hackios-munch), whose phone has the same SoC, PMICs, touch wiring and framebuffer
-// address. Every value is to be checked on the phone before it is relied on (Documentation/porting.md).
+// (https://github.com/xiongnemo/hakios-alioth, devices/redmi-k40) and laid out after the POCO F4 (munch) package of
+// https://github.com/olzhas0986, whose phone has the same SoC, PMICs, touch wiring and framebuffer address. Every value is to be checked on the phone before it is relied on (Documentation/porting.md).
 / {
 	name = "alioth";                        // what the loader puts in /chosen/darwin-board
 	description = "Redmi K40 / POCO F3";

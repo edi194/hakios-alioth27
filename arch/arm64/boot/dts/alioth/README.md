@@ -32,10 +32,9 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
   checked by hand against the 16.5 port's drivers for this phone and against Linux's `sm8250.dtsi`,
   `pinctrl-sm8250.c`, `gcc-sm8250.c` and `dispcc-sm8250.c`. Each correction of the generator's output says so in a
   comment: the keys' power-on block, the pin controller.
-- The layout follows the POCO F4 package, [hackios-munch](https://github.com/olzhas0986/hackios-munch) (same SoC, PMICs,
-  touch wiring and framebuffer address). Its kernel fork
-  ([hackios-xnu-kernel-munch](https://github.com/olzhas0986/hackios-xnu-kernel-munch)) has the pin blocks and the
-  Adreno 650 changes this phone will need. [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q) (Galaxy S20 FE,
+- The layout follows the POCO F4 (`munch`) package of [olzhas0986](https://github.com/olzhas0986) (same SoC, PMICs,
+  touch wiring and framebuffer address). The kernel fork in the same account has the pin blocks and the Adreno 650
+  changes this phone will need. [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q) (Galaxy S20 FE,
   SM8250) shows the Adreno 650 under Metal.
 
 ## What a boot needs besides this package
