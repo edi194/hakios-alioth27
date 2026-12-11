@@ -82,7 +82,7 @@ lines_logged(void)
 }
 #define log_lines lines_logged()
 
-static int __attribute__((format(printf, 1, 2)))
+static int __attribute__((format(printf, 1, 2), unused))
 test_console(const char *format, ...)
 {
 	size_t used = strlen(console_text);
@@ -174,7 +174,7 @@ by_cpu_and_class(void)
 	/* the miss and the fault said one by one, with the word read where the process is */
 	HAS(log_text, "a64emu: WebContent[300]: 0xce608000 at 0x100000040 not emulated (an instruction it does not know)");
 	HAS(log_text, "a64emu: SpringBoard[45]: 0 at 0x1000 not emulated (its memory access failed)");
-	CHECK(log_lines == 2 && strcmp(log_text, console_text) == 0, "%u lines, in the console as well", log_lines);
+	CHECK(log_lines == 2 && console_text[0] == 0, "%u lines, none on the console: %s", log_lines, console_text);
 }
 
 /* the addresses that trap most, merged over the CPUs by address and process, most first */
@@ -255,7 +255,8 @@ the_line(void)
 	HAS(log_text, "a64emu: 5 traps in the last ");
 	HAS(log_text, " s (RETAA/RETAB 1, FJCVTZS 4); CPU 1:1 5:4; 5 since boot; top WebContent[300] 0x100000200 FJCVTZS 4, "
 	    "SpringBoard[45] 0x100000100 RETAA/RETAB 1\n");
-	CHECK(strcmp(log_text, console_text) == 0, "the console has it too:\n%s", console_text);
+	CHECK(console_text[0] == 0, "nothing on the kernel's console, where a program's output would have it in its middle:\n%s",
+	    console_text);
 
 	a64emu_line_call(NULL, NULL);
 	CHECK(log_lines == 1 && entered == 2 && a64emu_armed == 0, "nothing since: no line (%u), not entered again (%u)", log_lines,

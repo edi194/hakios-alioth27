@@ -10,12 +10,14 @@
  *   sysctl kern.hakios.a64emu_top   the addresses that trapped most: count, process[pid], address, class, instruction
  *   sysctl kern.hakios.a64emu_secs  the period of the line below, read and written (0: no line)
  *
- * Every a64emu_secs seconds in which anything trapped, one line in the kernel's log and the loader's:
+ * Every a64emu_secs seconds in which anything trapped, one line in the loader's log (as the drivers' "tl:" lines):
  *
  *   a64emu: 1234 traps in the last 10 s (RETAA/RETAB 1000, BLRAA* 200, FJCVTZS 30, miss 4); CPU 0:12 4:1100 7:122;
  *   56789 since boot; top SpringBoard[45] 0x1a2b3c4d4 RETAA/RETAB 800, ...
  *
  * and the first few misses and faults one by one, with the instruction's word. Nothing is armed while nothing traps.
+ * Not on the kernel's console: a line of its own there, at any time, would land in the middle of what a program on the
+ * console writes (QEMU's shell, which workbench/qemu_boot_test.sh reads as it is).
  *
  * Boot-arg a64emu_stats=0: nothing is counted (the default, 1, counts). Boot-arg a64emu_secs=N: the line every N
  * seconds (default 10; 0: never; the sysctls answer all the same).
@@ -161,7 +163,6 @@ a64emu_say(unsigned k, uint64_t pc, uint32_t instr)
 	snprintf(line, sizeof(line), "a64emu: %s[%d]: %#x at %#llx not emulated (%s): EXC_BAD_INSTRUCTION; %llu so far\n",
 	    proc != NULL ? proc_name_address(proc) : "?", proc != NULL ? proc_pid((proc_t)proc) : -1, instr, (unsigned long long)pc,
 	    k == A64EMU_MISS ? "an instruction it does not know" : "its memory access failed", (unsigned long long)n + 1);
-	printf("%s", line);
 	loader_log_line(line);
 }
 
@@ -387,7 +388,6 @@ a64emu_line_call(__unused thread_call_param_t p0, __unused thread_call_param_t p
 	lck_mtx_lock(&a64emu_lock);
 	made = a64emu_line();
 	if (made) {
-		printf("%s", a64emu_text);
 		loader_log_line(a64emu_text);
 	}
 	lck_mtx_unlock(&a64emu_lock);
