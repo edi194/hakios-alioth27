@@ -63,6 +63,12 @@ gyroscope events of Apple's own gyroscope service, in radians per second on the 
 full, said by Darwin's power source in minutes from the charge and an averaged current (its 0701;
 `drivers/board/battery_core.h`, `drivers/board/battery.c`, `drivers/iokit/BoardBattery.cpp`).
 
+The POCO F4 (munch, Snapdragon 870) port of olzhas0986 (https://github.com/olzhas0986, its kernel fork of this tree,
+under the same terms): a pin controller in blocks (`drivers/board/tlmm.h`, the SoC file's `pins { tiles; tile-of }` in
+`tools/boards.py`), recount's arrays as long as the highest kind of CPU (`kernel/patches/0004-mach.patch`), and the new
+arm64e CPU subtype for the files theos' ld64 links (`darwin/userland/env.sh`): its commits, taken with their author on
+the branch of the Redmi K40 (`arch/arm64/boot/dts/alioth`).
+
 ## Excluded from this repository
 
 Firmware and binaries of others are not repository content; `tools/check-publishable.sh` looks for them:
