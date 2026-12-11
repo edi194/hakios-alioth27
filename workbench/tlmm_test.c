@@ -8,6 +8,11 @@
 #include "fakekernel.h"
 
 #include "tlmm_model.h"
+#include "board/board.h"
+
+/* the board board/tlmm.h asks where a pin's block is: none (every pin in tlmm's), or one with its pins in blocks */
+static const struct hakios_board *pins_board;
+const struct hakios_board *hakios_board(void) { return pins_board; }
 
 static uint32_t rd(vm_offset_t address) { return tlmm_model_rd(address); }
 static void wr(vm_offset_t address, uint32_t value) { tlmm_model_wr(address, value); }
@@ -96,11 +101,53 @@ another_soc(void)
 	    (unsigned long)GPIO_IO(3));
 }
 
+/*
+ * A pin controller in blocks (sm8250: west, south and north; the SoC file's tiles and tile-of, as Linux's
+ * pinctrl-sm8250.c has them): a pin's registers are 0x1000 n into its own block, the mapping reaches from tlmm to the
+ * end of the last block, and a pin in no range -- or every pin, with no board or a board without blocks -- is in
+ * tlmm's, as before. (The Redmi K40's touch screen: its bus on GPIO 8-11, north; its reset and interrupt on 33 and 39, south.)
+ */
+static void
+in_blocks(void)
+{
+	static const struct hakios_board sm8250 = {
+		.pins = { .tlmm = 0x0f100000, .tiles = { 0x0f100000, 0x0f500000, 0x0f900000 }, .tile_ranges = 12,
+			  .tile_of = { { 0, 3, 1 }, { 4, 23, 2 }, { 24, 27, 1 }, { 28, 31, 2 }, { 32, 65, 1 }, { 66, 68, 2 },
+				       { 69, 76, 1 }, { 77, 84, 2 }, { 85, 91, 1 }, { 92, 124, 2 }, { 125, 132, 1 }, { 133, 179, 0 } } },
+	};
+	static const struct hakios_board one_block = { .pins = { .tlmm = 0x0f100000 } };
+
+	tlmm = 0x0f100000;
+	pins_board = NULL;
+	CHECK(TLMM_SIZE == 0x100000 && GPIO_CFG(33) == 0x0f121000, "no board: one block, %#lx", (unsigned long)TLMM_SIZE);
+	pins_board = &one_block;
+	CHECK(TLMM_SIZE == 0x100000 && GPIO_CFG(8) == 0x0f108000, "no blocks given: one block, %#lx", (unsigned long)TLMM_SIZE);
+
+	pins_board = &sm8250;
+	CHECK(TLMM_SIZE == 0x900000, "from the west block to the end of the north one: %#lx", (unsigned long)TLMM_SIZE);
+	CHECK(GPIO_CFG(8) == 0x0f908000 && GPIO_IO(11) == 0x0f90b004, "GPIO 8-11 north: %#lx, %#lx", (unsigned long)GPIO_CFG(8),
+	    (unsigned long)GPIO_IO(11));
+	CHECK(GPIO_CFG(33) == 0x0f521000 && GPIO_CFG(39) == 0x0f527000, "GPIO 33 and 39 south: %#lx, %#lx", (unsigned long)GPIO_CFG(33),
+	    (unsigned long)GPIO_CFG(39));
+	CHECK(GPIO_CFG(0) == 0x0f500000 && GPIO_CFG(4) == 0x0f904000 && GPIO_CFG(132) == 0x0f584000 && GPIO_CFG(133) == 0x0f185000 &&
+	    GPIO_CFG(179) == 0x0f1b3000, "each range's ends in their blocks");
+	CHECK(GPIO_CFG(200) == 0x0f1c8000, "a pin in no range: tlmm's, %#lx", (unsigned long)GPIO_CFG(200));
+
+	/* what a driver does through them: the touch screen's reset driven high, in the south block alone */
+	tlmm_model_at(0x0f500000);
+	gpio_output(33, true, PULL_NONE, 2);
+	CHECK((model.cfg[33] & 1u << 9) && (model.io[33] & 2) && model.drove_wrong == 0 && model.elsewhere == 0,
+	    "GPIO 33 an output, high: %#x, %#x", model.cfg[33], model.io[33]);
+	CHECK(others_touched(33) == 0, "only that pin");
+	pins_board = NULL;
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "a_function", a_function }, { "an_output", an_output }, { "an_input", an_input }, { "another_soc", another_soc },
+		{ "in_blocks", in_blocks },
 	};
 
 	if (argc < 2) {

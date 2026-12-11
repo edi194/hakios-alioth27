@@ -17,6 +17,10 @@
 #define I2C_DEVICE_ADDRESS ADDRESS
 
 #include "i2c_device_model.h"
+#include "board/board.h"
+
+/* the board board/tlmm.h asks where a pin's block is: none here, every pin in tlmm's */
+const struct hakios_board *hakios_board(void) { return NULL; }
 
 static uint32_t
 rd(vm_offset_t address)
