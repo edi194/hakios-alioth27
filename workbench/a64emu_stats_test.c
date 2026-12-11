@@ -32,7 +32,8 @@ static struct fake_task processes[] = { { 45, "SpringBoard" }, { 300, "WebConten
 static task_t the_task = &processes[0];
 static task_t current_task(void) { return the_task; }
 static void *get_bsdtask_info(task_t task) { return task; }
-static int task_pid(task_t task) { return task->pid; }
+static int test_proc_pid(proc_t p) { return ((struct fake_task *)(void *)p)->pid; }
+#define proc_pid test_proc_pid
 char *proc_name_address(void *p);
 char *proc_name_address(void *p) { return (char *)(uintptr_t)((struct fake_task *)p)->name; }
 

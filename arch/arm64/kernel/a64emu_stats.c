@@ -27,19 +27,22 @@
  * generation count the readers check). The table keeps the addresses that trap most: four slots a bucket, eight buckets
  * a CPU; a new address takes a free slot or one seen once, else it counts down the least seen of its bucket (as
  * Misra-Gries counts): the counts of the table are lower bounds, the class counters exact.
+ *
+ * (Compiled with the BSD part of the kernel, as osfmk/kperf/kperfbsd.c is -- kernel/patches/0001-build.patch lists it in
+ * bsd/conf/files: <sys/sysctl.h> does not go with osfmk's own types. So only what osfmk exports is used here.)
  */
-#include <mach/mach_types.h>
 #include <kern/clock.h>
 #include <kern/cpu_data.h>
 #include <kern/cpu_number.h>
 #include <kern/locks.h>
-#include <kern/misc_protos.h>
 #include <kern/startup.h>
 #include <kern/task.h>
 #include <kern/thread_call.h>
-#include <machine/atomic.h>
-#include <string.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <os/atomic_private.h>
 #include <sys/sysctl.h>
+#include <sys/systm.h>
 
 extern char *proc_name_address(void *p);
 extern void loader_log_line(const char *line);
@@ -125,7 +128,7 @@ a64emu_take(struct a64emu_slot *s, uint64_t pc, uintptr_t task, uint32_t instr, 
 	s->task = task;
 	s->count = 1;
 	s->instr = instr;
-	s->pid = proc != NULL ? task_pid((task_t)task) : -1;
+	s->pid = proc != NULL ? proc_pid((proc_t)proc) : -1;
 	s->kind = (uint8_t)kind;
 	strlcpy(s->name, proc != NULL ? proc_name_address(proc) : "?", sizeof(s->name));
 	os_atomic_store(&s->gen, gen + 2, release);
@@ -156,7 +159,7 @@ a64emu_say(unsigned k, uint64_t pc, uint32_t instr)
 		return;
 	}
 	snprintf(line, sizeof(line), "a64emu: %s[%d]: %#x at %#llx not emulated (%s): EXC_BAD_INSTRUCTION; %llu so far\n",
-	    proc != NULL ? proc_name_address(proc) : "?", proc != NULL ? task_pid(task) : -1, instr, (unsigned long long)pc,
+	    proc != NULL ? proc_name_address(proc) : "?", proc != NULL ? proc_pid((proc_t)proc) : -1, instr, (unsigned long long)pc,
 	    k == A64EMU_MISS ? "an instruction it does not know" : "its memory access failed", (unsigned long long)n + 1);
 	printf("%s", line);
 	loader_log_line(line);
