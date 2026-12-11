@@ -11,8 +11,8 @@
 	soc = "sm8250";
 
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
-	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u once the kernel reaches SM8250's pin
-	// blocks (see touch { } below).
+	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
+	// now: soc.dtsi, pins { }).
 	features = <>;
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
@@ -40,8 +40,7 @@
 	// spi@990000), from the phone's tree (focaltech@0: reset GPIO 33, interrupt GPIO 39, display-coords 8640 x 19200)
 	// and the 16.5 port's driver (hakios.goodix.c: the clocks, the votes, the bus pins, L10C at 3.0 V and L1C at
 	// 1.8 V). The bus pins 8-11 are in SM8250's north pin block and the reset and interrupt in the south one;
-	// board/tlmm.h of this kernel reaches one block only, so touch-ft3658u stays unlisted until it reaches all three
-	// (soc.dtsi, pins { }).
+	// board/tlmm.h finds them there from soc.dtsi's tiles and tile-of. touch-ft3658u is listed once seen on the phone.
 	touch {
 		serial-engine = <0x00990000>;   // qupv3_se4_spi: spi@990000
 		clocks = <0x17004 0x17008 0x174cc>; // gcc_qupv3_wrap_0_m_ahb_clk, _s_ahb_clk, gcc_qupv3_wrap0_s4_clk (gcc-sm8250.c)

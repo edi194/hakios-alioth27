@@ -29,14 +29,14 @@
 	// The SoC's own pins (TLMM). The generator took the audio subsystem's pin controller (0x033c0000). The SoC's is
 	// pinctrl@f000000, one 16 MiB block in the vendor's tree with three blocks of pins in it (Linux's sm8250.dtsi:
 	// reg-names "west", "south", "north"): GPIO n's registers are 0x1000 n into the block it is in
-	// (pinctrl-sm8250.c, each PINGROUP's tile), not into one block for all. This kernel's board/tlmm.h knows one
-	// block, tlmm, so only the west block's pins are reached as they are: to be given the three blocks before a
-	// driver drives pins of the others (the touch screen's are north and south).
+	// (pinctrl-sm8250.c, each PINGROUP's tile), not into one block for all. board/tlmm.h finds each pin in its
+	// block from tiles and tile-of (the POCO F4 port's pin controller in blocks): the touch screen's bus pins 8-11
+	// are north, its reset 33 and interrupt 39 south.
 	pins {
 		tlmm = <0x0f100000>;            // the west block (0x0f000000 + 0x100000)
-		// tiles = <0x0f100000 0x0f500000 0x0f900000>;     // west, south, north
-		// tile-of = <0 3 1  4 23 2  24 27 1  28 31 2  32 65 1  66 68 2  69 76 1  77 84 2  85 91 1  92 124 2
-		//            125 132 1  133 179 0>;                // first last block, from pinctrl-sm8250.c
+		tiles = <0x0f100000 0x0f500000 0x0f900000>;     // west, south, north
+		tile-of = <0 3 1  4 23 2  24 27 1  28 31 2  32 65 1  66 68 2  69 76 1  77 84 2  85 91 1  92 124 2
+			   125 132 1  133 179 0>;                // first last block, from pinctrl-sm8250.c
 	};
 
 	// The PMIC arbiter (qcom,spmi-pmic-arb), by its reg-names: for the features "buttons-pmic",

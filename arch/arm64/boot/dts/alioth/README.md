@@ -18,7 +18,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Loader recognises the phone | `loader { }` | Not tried with this loader |
 | Boot to the home screen | `phone_first` | Not tried |
 | Buttons | `buttons-pmic` / `buttons=1` | Not tried; the same PMIC peripherals as the POCO F4 |
-| Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Not listed: needs `board/tlmm.h` to reach SM8250's three pin blocks |
+| Touch (FT3658U) | `touch-ft3658u` / `touchscreen=1` | Not tried; not listed until it is. `soc.dtsi` gives SM8250's three pin blocks (`tiles`, `tile-of`), which `board/tlmm.h` takes |
 | Brightness | `backlight { }` / `backlight=` | Not tried |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Not listed: the A650 needs changes in `board/adreno.c` |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
@@ -34,7 +34,9 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
   comment: the keys' power-on block, the pin controller.
 - The layout follows the POCO F4 (`munch`) package of [olzhas0986](https://github.com/olzhas0986) (same SoC, PMICs,
   touch wiring and framebuffer address). The kernel fork in the same account has the pin blocks and the Adreno 650
-  changes this phone will need. [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q) (Galaxy S20 FE,
+  changes this phone will need. Its pin controller in blocks, recount fix and arm64e CPU subtype fix are on this
+  branch as its own commits, with its author (`NOTICE.md`); its Adreno 650 commit is not yet (the first boot is
+  without the GPU). [hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q) (Galaxy S20 FE,
   SM8250) shows the Adreno 650 under Metal.
 
 ## What a boot needs besides this package
