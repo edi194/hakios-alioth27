@@ -37,6 +37,8 @@
 #include <machine/atomic.h>
 
 bool hakios_a64emu(arm_context_t *context);
+/* every trap told to the trap counters (a64emu_stats.c: by CPU, class and address; sysctl kern.hakios.a64emu) */
+void hakios_a64emu_stats(unsigned kind, unsigned kinds, uint64_t pc, uint32_t instr, bool done);
 
 enum {
 	EMU_RET, EMU_BR, EMU_BLR, EMU_PAC, EMU_PACGA, EMU_LDRA, EMU_RCPC2, EMU_FJCVTZS, EMU_SB, EMU_KINDS
@@ -262,8 +264,10 @@ hakios_a64emu(arm_context_t *context)
 	}
 	pc = get_saved_state_pc(ss);
 	if (copyin((user_addr_t)pc, &instr, sizeof(instr)) != 0 || !emulate(context, instr, &kind)) {
+		hakios_a64emu_stats(kind, EMU_KINDS, pc, 0, false);
 		return false;
 	}
+	hakios_a64emu_stats(kind, EMU_KINDS, pc, instr, true);
 	if (kind < EMU_KINDS) {
 		uint64_t n = os_atomic_inc_orig(&emu_count[kind], relaxed);
 

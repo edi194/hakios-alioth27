@@ -134,6 +134,20 @@ emu_log(const char *format, ...)
 	emu_lines++;
 }
 
+/* (what each trap tells the trap counters, a64emu_stats.c, which have a test of their own: the last of it, and how many) */
+static unsigned stats_calls, stats_kind, stats_kinds;
+static uint64_t stats_pc;
+static uint32_t stats_instr;
+static bool stats_done;
+
+void hakios_a64emu_stats(unsigned kind, unsigned kinds, uint64_t pc, uint32_t instr, bool done);
+void
+hakios_a64emu_stats(unsigned kind, unsigned kinds, uint64_t pc, uint32_t instr, bool done)
+{
+	stats_calls++;
+	stats_kind = kind, stats_kinds = kinds, stats_pc = pc, stats_instr = instr, stats_done = done;
+}
+
 #define copyin  user_copyin
 #define copyout user_copyout
 #define printf  emu_log
@@ -351,6 +365,32 @@ each_instruction(void)
 	CHECK(emu_lines == 4, "%u lines for 2000 SB", emu_lines);
 }
 
+/*
+ * Every trap of a 64-bit user thread is told to the trap counters once: emulated, with its kind and its word; not
+ * emulated -- an instruction the emulator does not know, or one it knows whose access failed -- as not done, with the
+ * kind found (none: EMU_KINDS). An AArch32 thread's is not told.
+ */
+static void
+counted(void)
+{
+	stats_calls = 0;
+	thread_at(0xd65f0bff);                  /* RETAA */
+	CHECK(trap() && stats_calls == 1 && stats_done && stats_kind == EMU_RET && stats_kinds == EMU_KINDS && stats_pc == CODE &&
+	    stats_instr == 0xd65f0bff, "RETAA: call %u, kind %u of %u, done %d, word %#x", stats_calls, stats_kind, stats_kinds,
+	    stats_done, stats_instr);
+	thread_at(0x1e7e0020);                  /* FJCVTZS W0, D1 */
+	CHECK(trap() && stats_calls == 2 && stats_done && stats_kind == EMU_FJCVTZS && stats_instr == 0x1e7e0020, "FJCVTZS");
+	thread_at(0xce608000);                  /* SHA512H Q0, Q0, V0.2D: not the emulator's */
+	CHECK(!trap() && stats_calls == 3 && !stats_done && stats_kind == EMU_KINDS && stats_pc == CODE && stats_instr == 0,
+	    "SHA512H: call %u, kind %u, done %d", stats_calls, stats_kind, stats_done);
+	thread_at(0xf8201c01);                  /* LDRAA X1, [X0, #8]! of an address there is not */
+	X(0) = USER_BASE + sizeof(user_mem);
+	CHECK(!trap() && stats_calls == 4 && !stats_done && stats_kind == EMU_LDRA, "LDRAA, a bad address: kind %u", stats_kind);
+	thread_at(0xd65f0bff);
+	context.ss.cpsr = PSR64_MODE_RW_32;     /* an AArch32 thread */
+	CHECK(!trap() && stats_calls == 4, "AArch32: not told");
+}
+
 #if defined(__aarch64__)
 /* the processor's FJCVTZS W0, D1 (qemu-aarch64's has JSCVT): the result and Z */
 static uint32_t
@@ -432,6 +472,7 @@ main(int argc, char **argv)
 		{ "acquire_load_whole", acquire_load_whole }, { "ldraa_load_whole", ldraa_load_whole },
 		{ "release_store_whole", release_store_whole }, { "unaligned_and_bad", unaligned_and_bad },
 		{ "pac_unallocated_left", pac_unallocated_left }, { "each_instruction", each_instruction },
+		{ "counted", counted },
 #if defined(__aarch64__)
 		{ "against_the_processor", against_the_processor },
 #endif
