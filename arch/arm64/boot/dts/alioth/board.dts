@@ -94,5 +94,11 @@
 	//                partition "dsu", the kernel's /dev/ufs_dsu)
 	//   gpu { }      an Adreno 650, chip 0x06050002, speed bin 2 on this phone (370 to 670 MHz); the zap shader's
 	//                region is to come from the phone's tree (pil_gpu_region), not from board/adreno.c
-	//   thermal { }, boot { }, screen { }: after the first boot
+	//   thermal { }, screen { }: after the first boot
+
+	// what this phone's own bootloader answers to `fastboot getvar product` (read 2026-12-12 in ABL): ./bench
+	// starts nothing on a phone that answers another name. cpus and bootargs: after the first boot
+	boot {
+		fastboot-product = "alioth";
+	};
 };
