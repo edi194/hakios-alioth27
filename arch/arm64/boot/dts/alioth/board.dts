@@ -97,8 +97,12 @@
 	//   thermal { }, screen { }: after the first boot
 
 	// what this phone's own bootloader answers to `fastboot getvar product` (read 2026-12-12 in ABL): ./bench
-	// starts nothing on a phone that answers another name. cpus and bootargs: after the first boot
+	// starts nothing on a phone that answers another name. The block takes all three keys (tools/boards.py check):
+	// until the first boot, the most cautious plain run -- one core, and the GPU off (Darwin drawn in software, as
+	// upstream's first home screens were); both to be raised from what that boot shows
 	boot {
 		fastboot-product = "alioth";
+		cpus = <1>;
+		bootargs = "gpu=0";
 	};
 };
