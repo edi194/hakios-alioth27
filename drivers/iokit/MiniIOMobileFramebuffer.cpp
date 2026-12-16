@@ -3459,13 +3459,13 @@ publishAccelerator(IOService * provider)
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
 		accelerator->setName("sgx");
 		accelerator->setProperty("ArcturusEngineVersion", "2.0-arcturus");
-		accelerator->setProperty("ArcturusRenderer", "Adreno 642L Tile-First");
+		accelerator->setProperty("ArcturusRenderer", "Adreno 650 Tile-First");
 		/* (before registerService: whoever finds the service finds it with them) */
 		if (gAcceleratorTakesProperties) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, kAcceleratorPluginName);
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, kAcceleratorPluginClassName);
 			/* the first line to look for in the log of such a boot */
-			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM7325 Adreno 642L); "
+			IOLog("ArcturusEngine: %s=%u: bound ArcturusDevice via ArcturusEngine.bundle (SM8250 Adreno 650); "
 			    "user space may remove or restore " kAcceleratorPluginNameKey " and " kAcceleratorPluginClassNameKey "\n",
 			    hasArcturus ? "arcturus" : "metal", metal);
 		}

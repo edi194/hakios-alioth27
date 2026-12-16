@@ -203,6 +203,7 @@ def trim_loctable(src, dst):
 
 
 PRUNE = False
+DSU = False
 
 
 def is_arm64e_macho(path):
@@ -269,7 +270,7 @@ def selection(minimal):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
-                    (METAL and flash_resource(sel, rel)):
+                    (METAL and not DSU and flash_resource(sel, rel)):
                 chosen.append((rel, full))
     for sub, prefix, skip in (('os', 'System/Cryptexes/OS/', ('System/Library/Caches/com.apple.dyld/', 'System/DriverKit/')),
                               ('app', 'System/Cryptexes/App/', ())):
@@ -556,7 +557,7 @@ def write_job_cache(jobs):
 
 
 def main():
-    global PRUNE, METAL
+    global PRUNE, METAL, DSU
     minimal = '--min' in sys.argv
     PRUNE = '--prune' in sys.argv
     METAL = '--metal' in sys.argv

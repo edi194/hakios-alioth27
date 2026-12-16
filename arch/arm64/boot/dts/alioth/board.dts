@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "touch-ft3658u";
+	features = "touch-ft3658u", "gpu-a660";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -73,6 +73,25 @@
 		name = "the PM8150's RTC";
 	};
 
+	// The GPU: an Adreno 650 (qcom,chipid 0x6050002; speed bin 2 on this phone, so 305 to 670 MHz), from the phone's
+	// tree (qcom,kgsl-3d0@3d00000, qcom,gmu@3d6a000, qcom,gpucc@3d90000, gpu-opp-table_v2) and Linux's
+	// a6xx_catalog.c. The speeds are this bin's; the supply levels are gpu-opp-table_v2's microvolts.
+	gpu {
+		model = "Adreno 650";
+		chip-id = <0x06050002>;
+		firmware = "fw";
+		gmem-kb = <1152>;               // SZ_1M + SZ_128K
+		primitive-fifo = <0x00300000>;
+		hang-cycles = <0x1fffff>;
+		speed-fuse = <0x19b>;           // gpu_speed_bin@419b: bits 5 to 7, in the error-corrected copy
+		gaming-fuse = <0x19b>;          // (no gaming bin on this chip: the same byte, only read)
+		highest-bank-bit = <16>;        // qcom,highest-bank-bit of kgsl-3d0 (LPDDR5): the UBWC layout, and Mesa's
+		gcc-debug-gpucc = <0x163>;      // gpu_cc_debug_mux in GCC's debug multiplexer (the vendor's debugcc-kona.c)
+		speeds-khz = <305000 400000 490000 525000 587000>;
+		speed-levels = <64 128 192 224 256>;
+		default-speed = <1>;            // the slowest, for the first runs
+	};
+
 	// The UEFI's framebuffer: 1080 x 2400 at 0x9c000000 (ABL's display reservation), as the 16.5 port's loader
 	// recognises this phone. munch's package has the same address: the loader tells boards apart by it alone, so a
 	// build never has both packages.
@@ -92,8 +111,6 @@
 	// Left out on purpose, for now:
 	//   storage { }  this phone has no darwin partition: its system image is an Android DSU image (the loader's
 	//                partition "dsu", the kernel's /dev/ufs_dsu)
-	//   gpu { }      an Adreno 650, chip 0x06050002, speed bin 2 on this phone (370 to 670 MHz); the zap shader's
-	//                region is to come from the phone's tree (pil_gpu_region), not from board/adreno.c
 	//   thermal { }, screen { }: after the first boot
 
 	// what this phone's own bootloader answers to `fastboot getvar product` (read 2026-12-12 in ABL): ./bench
@@ -103,6 +120,6 @@
 	boot {
 		fastboot-product = "alioth";
 		cpus = <1>;
-		bootargs = "gpu=0";
+		bootargs = "gpu=1";
 	};
 };

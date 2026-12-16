@@ -78,19 +78,20 @@
 	};
 
 	// The GPU's blocks, for the feature "gpu-a660" (an Adreno 650 here), from the phone's tree: qcom,kgsl-3d0@3d00000
-	// (reg "rscc"), qcom,gmu@3d6a000 (reg "kgsl_gmu_pdc_cfg"), qcom,gpucc@3d90000, kgsl-smmu@3da0000 (0x10000 long).
-	// Left commented: board/adreno.c runs the A660 family's sequence, and the A650 needs more than these addresses
-	// (the POCO F4's kernel fork has what it needed).
-	// adreno {
-		// gpu = <0x03d00000>;
-		// gmu = <0x03d6a000>;
-		// gpucc = <0x03d90000>;
-		// cx-misc = <0x03d9e000>;      // not in this tree: the A660 SoCs' place
-		// rscc = <0x03de0000>;
-		// smmu = <0x03da0000>;
-		// pdc = <0x0b290000>;
-		// qfprom = <0x00780000>;
-	// };
+	// (reg "kgsl_3d0_reg_memory", and "rscc"), qcom,gmu@3d6a000 (reg "kgsl_gmu_reg", "kgsl_gmu_pdc_cfg"),
+	// qcom,gpucc@3d90000, kgsl-smmu@3da0000 (0x10000 long) and the fuses. The same addresses as the POCO F4's and the
+	// Galaxy S20 FE's (all three are kona).
+	adreno {
+		gpu = <0x03d00000>;             // qcom,kgsl-3d0, reg "kgsl_3d0_reg_memory"
+		gmu = <0x03d6a000>;             // qcom,gmu, reg "kgsl_gmu_reg"
+		gpucc = <0x03d90000>;           // qcom,gpucc-kona
+		cx-misc = <0x03d9e000>;         // the CX misc registers
+		rscc = <0x03de0000>;            // qcom,kgsl-3d0, reg "rscc"
+		smmu = <0x03da0000>;            // kgsl-smmu@3da0000
+		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"
+		qfprom = <0x00780000>;          // the fuses (gpu_speed_bin@419b among them)
+		tsens = <0x0c265000>;           // the GPU's temperature sensor
+	};
 
 	// Temperature, for a board's thermal { }.
 	thermal {
