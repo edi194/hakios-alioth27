@@ -23,7 +23,7 @@ wired up here.
 | --- | --- | --- |
 | 🔊 Audio | Not ported yet (ADSP/audio not enabled on alioth) | ❌ |
 | ♋ Cellular Data | Modem not brought up on this port yet | ❌ |
-| 🛜 Wi-Fi | Not ported yet | ❌ |
+| 🛜 Wi-Fi | QCA6390 on PCIe0 + MHI (proven on the iOS 16 alioth port with Linux ath11k); this branch's `wifi-wcn6750` driver targets the WPSS/QRTR variant, so the PCIe/MHI path still needs porting | ❌ |
 | 🔵 Bluetooth | Not ported yet | ❌ |
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
 | 🎆 GPU | Adreno 650 through Arcturus Engine; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
@@ -36,8 +36,7 @@ wired up here.
 | 🌏 Location | Not ported yet | ❌ |
 | 🪵 USB | Loader/fastboot USB works; kernel USB for Darwin is not ported yet | ⚠️ |
 | 🧭 Sensors | Accelerometer/orientation service not available yet | ❌ |
-| 🔌 Type-C Charge | Kernel charger/PMIC driver not ported yet | ❌ |
-| 🔌 Wireless charge | Not present on the Redmi K40 / POCO F3 hardware | ❌ |
+| 🔌 Type-C Charge | Qualcomm UEFI charger firmware manages charging and reports presence/current/state; the loader passes read-only status to Darwin | ✅ |
 | 📳 Vibration motor | Not ported yet | ❌ |
 | 🔦 LED | Torch/flash not ported yet | ❌ |
 | 📸 Camera | Not ported yet | ❌ |
