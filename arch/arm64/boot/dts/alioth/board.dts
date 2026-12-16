@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "touch-ft3658u", "gpu-a660";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "touch-ft3658u", "gpu-a660";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -97,6 +97,7 @@
 	// build never has both packages.
 	loader {
 		fb-base = <0x9c000000>;
+		uefi-charger;                   // Mu-Silicium carries Qualcomm's charger protocols: read the battery
 	};
 
 	// The 16.5 port's Mu-Silicium UEFI (devices/redmi-k40/uefi there, Mu-Silicium 42fe563): FD_BASE and FD size of its
@@ -119,7 +120,7 @@
 	// upstream's first home screens were); both to be raised from what that boot shows
 	boot {
 		fastboot-product = "alioth";
-		cpus = <1>;
-		bootargs = "gpu=1";
+		cpus = <7>;                      // core 0 stays with the resident loader (7 cores = 3 small + 4 big)
+		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "touchscreen=1", "fb_hz=120";
 	};
 };

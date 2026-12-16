@@ -98,10 +98,11 @@
 		tsens = <0x0c263000 0x0c265000>; // the TSENS controllers (at most eight), reg "tsens_tm_physical"
 	};
 
-	// The cores' frequency hardware: SM8250 has the OSM's layout (Linux qcom-cpufreq-hw), though the vendor's node
-	// says qcom,cpufreq-hw-epss.
+	// The cores' frequency hardware: alioth's block uses the EPSS register layout (table at +0x100 with 4-byte
+	// rows, perf_state at +0x320), as the vendor node says (qcom,cpufreq-hw-epss) and as the working iOS 16 port
+	// reads it.
 	cpufreq {
-		block = "osm";
+		block = "epss";
 		epss = <0x18591000>;            // the first of its "freq-domainN" regs
 		epss-domain-size = <0x1000>;    // their size, and the distance from one to the next
 		domain-cores = <4 3 1>;         // A55 x4, A77 x3, the A77 prime core (the cpu@ nodes' qcom,freq-domain)

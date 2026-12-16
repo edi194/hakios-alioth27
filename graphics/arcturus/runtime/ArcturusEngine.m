@@ -61,7 +61,7 @@ deviceInit(id self, SEL _cmd, unsigned int port)
 static id
 deviceName(__unused id self, __unused SEL _cmd)
 {
-	return @"Adreno 642L (Arcturus Engine 2.0)";
+	return @"Adreno 650 (Arcturus Engine 2.0)";
 }
 
 static uint64_t
