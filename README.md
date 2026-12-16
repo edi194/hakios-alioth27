@@ -12,7 +12,7 @@ reboot returns the phone to Android with its data untouched.
 
 Home screen on the phone (1080x2400 panel), drawn by the Adreno 650 through Arcturus Engine:
 
-<img src="docs/alioth27-home.png" width="360" alt="iOS 27.2 home screen on alioth (Adreno 650, Metal)">
+<img src="docs/alioth27-home-battery.png" width="360" alt="iOS 27.2 home screen on alioth (Adreno 650, Metal)">
 
 ## Hardware support (2026-12-16)
 
