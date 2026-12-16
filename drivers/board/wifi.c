@@ -3965,40 +3965,99 @@ hakios_wifi_driver_file(const char *name, uint64_t *size)
  * between -- and is nowhere in these sources. The log says that one was given and how long it
  * was, not which.
  */
+/* One station address as six bytes: AA:BB:CC:DD:EE:FF or twelve hex digits. */
+static bool
+wifi_address_text(const char *text, uint8_t bytes[6])
+{
+	const char *c = strchr(text, '=');
+	size_t length = 0;
+	bool colon = false;
+
+	c = c != NULL ? c + 1 : text;
+	while (*c == ' ' || *c == '\t') c++;
+	while (c[length] != 0 && c[length] != '\n' && c[length] != '\r' && c[length] != ' ' && c[length] != '\t') length++;
+	if (length == 0) return false;
+	for (size_t i = 0; i < length; i++) {
+		if (c[i] == ':') { colon = true; break; }
+	}
+	if (!colon) {
+		if (length != 12) return false;
+		for (unsigned i = 0; i < 6; i++) {
+			int hi = c[2 * i] >= '0' && c[2 * i] <= '9' ? c[2 * i] - '0' : c[2 * i] >= 'a' && c[2 * i] <= 'f' ?
+			    c[2 * i] - 'a' + 10 : c[2 * i] >= 'A' && c[2 * i] <= 'F' ? c[2 * i] - 'A' + 10 : -1;
+			int lo = c[2 * i + 1] >= '0' && c[2 * i + 1] <= '9' ? c[2 * i + 1] - '0' : c[2 * i + 1] >= 'a' &&
+			    c[2 * i + 1] <= 'f' ? c[2 * i + 1] - 'a' + 10 : c[2 * i + 1] >= 'A' && c[2 * i + 1] <= 'F' ?
+			    c[2 * i + 1] - 'A' + 10 : -1;
+			if (hi < 0 || lo < 0) return false;
+			bytes[i] = (uint8_t)(hi << 4 | lo);
+		}
+		return true;
+	}
+	const char *p = c, *end = c + length;
+	for (unsigned i = 0; i < 6; i++) {
+		unsigned value = 0, digits = 0;
+
+		while (p < end && *p != ':') {
+			int digit = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 :
+			    *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
+			if (digit < 0 || digits >= 2) return false;
+			value = value << 4 | (unsigned)digit;
+			digits++;
+			p++;
+		}
+		if (digits == 0) return false;
+		bytes[i] = (uint8_t)value;
+		if (i < 5) {
+			if (p >= end || *p != ':') return false;
+			p++;
+		}
+	}
+	return p == end;
+}
+
+/*
+ * The radio's own address. Its firmware has none (it says zeros): Android keeps the phone's in
+ * its storage and hands it to the radio's driver (dt: "use-nv-mac"). Here it is the boot-arg
+ * wifi_mac when given, else the phone's own address copied from Android's wlan_mac.bin into the
+ * small image's fw/ (never in these sources), else fw/mac. The log says which one and how many
+ * bytes, not which address.
+ */
 bool
 hakios_wifi_radio_address(uint8_t *address)
 {
-	char text[32] = "";
+	char text[64] = "";
 	uint8_t bytes[6];
-	unsigned count = 0, digits = 0, value = 0;
 	bool good;
 
-	if (!PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) || text[0] == 0) {
-		printf("wifi: %u: the driver asks for the radio's address: none was given (wifi_mac)\n", step);
-		return false;
-	}
-	good = true;
-	for (const char *c = text;; c++) {
-		int digit = *c >= '0' && *c <= '9' ? *c - '0' : *c >= 'a' && *c <= 'f' ? *c - 'a' + 10 : *c >= 'A' && *c <= 'F' ?
-		    *c - 'A' + 10 : -1;
+	if (PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) && text[0] != 0) {
+		good = wifi_address_text(text, bytes) && !(bytes[0] & 1) && (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
+		printf("wifi: %u: the driver asks for the radio's address: boot-arg wifi_mac, %lu characters, %s\n", step,
+		    (unsigned long)strlen(text), good ? "six bytes: it is the radio's for this run" : "WHICH IS NOT A STATION'S ADDRESS: not used");
+	} else {
+		static const char *const files[] = { "mac", "wlan_mac.bin", "wlan/qca_cld/wlan_mac.bin" };
+		const uint8_t *file = NULL;
+		const char *source = NULL;
+		uint64_t size = 0;
 
-		if (digit >= 0 && digits < 2) {
-			value = value << 4 | (unsigned)digit;
-			digits++;
-		} else if ((*c == ':' || *c == 0) && digits != 0 && count < 6) {
-			bytes[count++] = (uint8_t)value;
-			digits = value = 0;
-		} else {
-			good = false;
+		for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]) && file == NULL; i++) {
+			file = hakios_image_file("fw", files[i], &size, NULL);
+			if (file != NULL) source = files[i];
 		}
-		if (*c == 0 || !good) {
-			break;
+		if (file != NULL) {
+			size_t n = size < sizeof(text) - 1 ? (size_t)size : sizeof(text) - 1;
+
+			memcpy(text, file, n);
+			text[n] = 0;
+			good = wifi_address_text(text, bytes) && !(bytes[0] & 1) &&
+			    (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
+			printf("wifi: %u: the driver asks for the radio's address: fw/%s, %s\n", step, source,
+			    good ? "six bytes: it is the radio's for this run" : "WHICH IS NOT A STATION'S ADDRESS: not used");
+		} else {
+			printf("wifi: %u: the driver asks for the radio's address: no wifi_mac boot-arg and no fw/wlan_mac.bin (or fw/mac)\n",
+			    step);
+			return false;
 		}
 	}
-	good = good && count == 6 && !(bytes[0] & 1) && (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
-	printf("wifi: %u: the driver asks for the radio's address: one was given, %lu characters, %s\n", step,
-	    (unsigned long)strlen(text), good ? "six bytes: it is the radio's for this run" : "WHICH IS NOT A STATION'S ADDRESS: "
-	    "not used");
 	if (good) {
 		memcpy(address, bytes, sizeof(bytes));
 	}

@@ -70,12 +70,16 @@ adb pull /sdcard/amss20.bin firmware/alioth/fw/qca6390/
 adb pull /sdcard/m3.bin firmware/alioth/fw/qca6390/
 adb pull /sdcard/regdb.bin firmware/alioth/fw/qca6390/
 adb pull /sdcard/bd_k11a.elf firmware/alioth/fw/qca6390/
-adb shell cat /sys/class/net/wlan0/address
+# the phone's real Wi-Fi MAC (wlan_mac.bin is "wlan0=9c5a817555a7", the format the kernel reads)
+adb shell su -c 'cat /vendor/firmware/wlan/qca_cld/wlan_mac.bin' > firmware/alioth/fw/wlan_mac.bin
+# or, if that path is missing: adb shell cat /sys/class/net/wlan0/address > firmware/alioth/fw/mac
 ```
 
-Then rebuild the small image with `bash darwin/userland/root26-darwin.sh` (it copies `firmware/alioth/fw`
-to `/hakios/fw`), and boot with `wifi=1 wifi_mac=AA:BB:CC:DD:EE:FF` (use the address printed by the
-last command). Optional: `umi_wifi_irq=1` (the rings' interrupts through the radio's SMMU) or
-`umi_wifi_irq=2` (also MHI's own interrupts); default polls. `fw/network` (name then passphrase) is joined
-automatically when present; `wifi_file=0` leaves it unjoined. Diagnostics: `umi_wifi_step=N umi_wifi_return=1`
-returns to the loader after the first N PCIe/MHI steps.
+The kernel reads the real MAC from `fw/mac` (colon-separated text) or `fw/wlan_mac.bin` (Android's
+`wlan0=<12 hex>` form); `wifi_mac=AA:BB:CC:DD:EE:FF` still overrides it. It never uses the loader's
+random `mac-address-wifi0` identity for the radio. Rebuild the small image with
+`bash darwin/userland/root26-darwin.sh` (it copies `firmware/alioth/fw` to `/hakios/fw`) and boot with
+`wifi=1`. Optional: `umi_wifi_irq=1` (the rings' interrupts through the radio's SMMU) or `umi_wifi_irq=2`
+(also MHI's own interrupts); default polls. `fw/network` (name then passphrase) is joined automatically
+when present; `wifi_file=0` leaves it unjoined. Diagnostics: `umi_wifi_step=N umi_wifi_return=1` returns
+to the loader after the first N PCIe/MHI steps.
