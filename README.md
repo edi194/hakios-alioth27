@@ -26,12 +26,13 @@ wired up here.
 | 🛜 Wi-Fi | Not ported yet | ❌ |
 | 🔵 Bluetooth | Not ported yet | ❌ |
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
-| 🎆 GPU | Adreno 650 through Arcturus Engine; Metal home screen, no GMEM artifacts | ✅ |
-| 🖥️ Display | 1080x2400 panel; presenter scanout works | ✅ |
-| 🧩 Metal / SpringBoard | iOS 27.2 (24B119) boots to the home screen; wallpaper, icons, dock and labels drawn | ✅ |
+| 🎆 GPU | Adreno 650 through Arcturus Engine; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
+| 🖥️ Display | 1080x2400 panel; presenter scanout at 120 Hz with `fb_hz=120` | ✅ |
+| 🧩 Metal / SpringBoard | iOS 27.2 (24B119) boots to the home screen; wallpaper, icons, dock and labels drawn (`iconservicesagent` and `WidgetRenderer_Default` on Metal) | ✅ |
+| 🧠 CPU | 7 cores (3×A55 + 4×big/prime; core 0 stays with the resident loader); EPSS frequency scaling with `cpufreq=1 cpu_gov=0` holds top rows | ✅ |
 | 👆 Touch | FocalTech FT3658U on QUP SPI; touch input works | ✅ |
-| 🔋 Battery | Status UI is present, but the real gauge/charger is not verified yet | ⚠️ |
-| ⌨️ Buttons | PMIC button block exists in the board file but is not enabled yet | ❌ |
+| 🔋 Battery | Real Qualcomm UEFI charger/fuel-gauge status (SOC, voltage, current, temperature, charging) in the status bar and lock screen | ✅ |
+| ⌨️ Buttons | PMIC power, volume-up and volume-down presses via SPMI; volume and power actions work | ✅ |
 | 🌏 Location | Not ported yet | ❌ |
 | 🪵 USB | Loader/fastboot USB works; kernel USB for Darwin is not ported yet | ⚠️ |
 | 🧭 Sensors | Accelerometer/orientation service not available yet | ❌ |
@@ -44,9 +45,9 @@ wired up here.
 | 🏷️ NFC | Not ported yet | ❌ |
 | 🧬 Fingerprint | Side-mounted fingerprint sensor not ported yet | ❌ |
 
-Also currently open: animations stutter and `iconservicesagent` still hits two GPU recoveries at boot
-(SMMU refused the 3D core); widget cards render as blank white placeholders; the GPU is still reported as
-"Adreno 642L" by user space; some glass corners briefly show artifacts during the first frames.
+Also currently open: widget cards (`Weather`, `Calendar`) render as blank white placeholders; a few glass
+corners briefly show artifacts during the first frames, and icon generation at first boot can still drop
+frames. The stale `iconservicesagent` Metal workaround (`metal_not=iconservicesagent`) is no longer needed.
 
 ## What makes it work
 
@@ -56,7 +57,15 @@ Also currently open: animations stutter and `iconservicesagent` still hits two G
 - **Arcturus Engine** (AIR -> NIR -> ir3 Metal driver and PM4/GMEM scheduler) on the A650:
   12 KiB GMEM pages (3 CCUs x 4 KiB), division-based rounding for the 96-pixel tile alignment,
   `SP_FS_CTRL_REG0 = 0` batch tail for the early preamble, and `RB_RENDER_CNTL` written through
-  `CP_REG_WRITE` with the `TRACK_RENDER_CNTL` tracker.
+  `CP_REG_WRITE` with the `TRACK_RENDER_CNTL` tracker. Private memory is sized for all 3 SPs
+  (6 MiB at 512 B/fiber); compute dispatches are bounded by the SP register/wave occupancy
+  (`maxLocalThreads`, e.g. 512 instead of 1024 for `compute_average_luma`); unbound IBO slots use the
+  table's hole descriptor, and RenderBox processes specialize their deciding buffer.
+- **Battery, buttons and CPU**: Qualcomm charger protocols are read through the Mu-Silicium UEFI
+  (no-`This` firmware ABI, as in the working iOS 16 alioth port); `battery=1` maps the loader's
+  read-only cache into XNU. PMIC buttons come through the SPMI arbiter (`buttons=1`). The alioth
+  EPSS block uses the EPSS register layout (table `+0x100`, `perf_state `+0x320`); `cpufreq=1
+  cpu_gov=0` raises all groups to their top rows (measured loop 152 -> 513).
 - **Image / payload plumbing**: `mkimage26.py --metal --dsu`, `arcturus.sh`,
   `root26-darwin.sh`, `mkpayload.py` and the alioth loader/board files.
 
@@ -71,6 +80,11 @@ branch `common`. The A650 work adapts and credits:
   A650 GMEM page alignment, `RB_RENDER_CNTL` through `CP_REG_WRITE` (`05f74778`).
 - **LeSteakDePoulet** ([hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q)) - r8q Adreno 650
   bring-up adapted from `810870bb`.
+- **DenialOfGravity** ([ios27-redfin](https://github.com/DenialOfGravity/ios27-redfin)) - compute
+  occupancy/`maxLocalThreads`, RenderBox specialization and unbound-IBO hole descriptor findings
+  (`66e5da4`, `021debe`).
+- **xiongnemo** ([hakios-alioth](https://github.com/xiongnemo/hakios-alioth)) - working iOS 16
+  alioth battery/UEFI-charger ABI and EPSS frequency-layout reference.
 
 Authorship is preserved in the commit history and with `Co-authored-by` trailers. No Apple or
 vendor firmware files are committed to this repository.
@@ -85,7 +99,7 @@ Build host: Linux x86-64 with the XNU dependencies and iPhoneOS 16.5 SDK (see
 bash kernel/build.sh
 
 # Loader (alioth-boot27.img)
-bash arch/arm64/boot/mkpayload.py -o run.bin kernel=.../mach.development.bcm2837     ramdisk=.../root26-darwin.apfs --cmdline 'cpus=7 serial=0 loader_return_after=400 launchd_unsecure_cache=1 ufs=2 root_apfs=ufs_dsu bootcpu=7 gpu=1 metal=1 touchscreen=1 cpufreq=1 gpu_recover=1'
+bash arch/arm64/boot/mkpayload.py -o run.bin kernel=.../mach.development.bcm2837     ramdisk=.../root26-darwin.apfs --cmdline 'cpus=7 serial=0 loader_return_after=400 launchd_unsecure_cache=1 ufs=2 root_apfs=ufs_dsu bootcpu=7 gpu=1 metal=1 touchscreen=1 cpufreq=1 cpu_gov=0 buttons=1 battery=1 fb_hz=120 gpu_recover=1'
 
 # Arcturus Engine, small image and system image
 bash darwin/userland/arcturus.sh
