@@ -1,103 +1,117 @@
-# HakiOS kernel
+# iOS 27.2 on the Redmi K40 / POCO F3 (alioth)
 
-Apple's XNU kernel (`xnu-12377.121.6`, Darwin 26 and 27) made to boot on Qualcomm phones and in QEMU.
-On top of Apple's release there is a loader, drivers, and replacements for Apple's closed parts.
+A HakiOS port of iOS 27.2 (Darwin 27.2, build **24B119**) to the Xiaomi Redmi K40 / POCO F3
+(`alioth`, Snapdragon 870 SM8250-AC, Adreno 650), running on the open-source HakiOS kernel,
+our loader and **Arcturus Engine** for Metal.
 
-No Apple files are in this repository: no firmware, no IPSW, no system images, no screenshots. You make them on
-your own machine from files you have.
+**Nothing is flashed.** The loader starts from RAM with `fastboot boot`, the system image lives
+on the phone as an Android DSU image in `/data` (no repartitioning, no `userdata` changes), and a
+reboot returns the phone to Android with its data untouched.
 
-Documentation in Simplified Chinese: [中文](Documentation/README.md#中文).
+## Screenshot
 
-## Status
+Home screen on the phone (1080x2400 panel), drawn by the Adreno 650 through Arcturus Engine:
 
-| What | State |
-| --- | --- |
-| Darwin 27.2 (24B119) | Home screen on a Snapdragon 780G phone, booted from RAM, drawn in software (`gpu=0`). Lock screen in QEMU. |
-| Darwin 26.6.2 (23G90) | Home screen on the same phone, first on 31 October 2026. |
-| Written, not yet seen on a phone | Bluetooth (`bt=2`), the kernel's own UFS driver (`phone_perf`), one image for a phone. Covered by the host tests and, where possible, by QEMU. |
-| Not working | What Darwin draws with the GPU (app icons, Liquid Glass) while the GPU is off. |
+<img src="docs/alioth27-home.png" width="360" alt="iOS 27.2 home screen on alioth (Adreno 650, Metal)">
 
-"Seen on a phone", "runs in QEMU" and "passes the host tests" are three different things here.
+## Hardware support (2026-12-16)
 
-More: [booting Darwin](Documentation/darwin26-boot.md), [drivers](Documentation/drivers.md),
-[images](Documentation/images.md), [Metal and glass](Documentation/metal-glass.md).
+What this alioth port actually enables today. A driver existing for another HakiOS phone does not mean it is
+wired up here.
 
-## Build
+| Feature | Notes | Status |
+| --- | --- | --- |
+| 🔊 Audio | Not ported yet (ADSP/audio not enabled on alioth) | ❌ |
+| ♋ Cellular Data | Modem not brought up on this port yet | ❌ |
+| 🛜 Wi-Fi | Not ported yet | ❌ |
+| 🔵 Bluetooth | Not ported yet | ❌ |
+| 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
+| 🎆 GPU | Adreno 650 through Arcturus Engine; Metal home screen, no GMEM artifacts | ✅ |
+| 🖥️ Display | 1080x2400 panel; presenter scanout works | ✅ |
+| 🧩 Metal / SpringBoard | iOS 27.2 (24B119) boots to the home screen; wallpaper, icons, dock and labels drawn | ✅ |
+| 👆 Touch | FocalTech FT3658U on QUP SPI; touch input works | ✅ |
+| 🔋 Battery | Status UI is present, but the real gauge/charger is not verified yet | ⚠️ |
+| ⌨️ Buttons | PMIC button block exists in the board file but is not enabled yet | ❌ |
+| 🌏 Location | Not ported yet | ❌ |
+| 🪵 USB | Loader/fastboot USB works; kernel USB for Darwin is not ported yet | ⚠️ |
+| 🧭 Sensors | Accelerometer/orientation service not available yet | ❌ |
+| 🔌 Type-C Charge | Kernel charger/PMIC driver not ported yet | ❌ |
+| 🔌 Wireless charge | Not present on the Redmi K40 / POCO F3 hardware | ❌ |
+| 📳 Vibration motor | Not ported yet | ❌ |
+| 🔦 LED | Torch/flash not ported yet | ❌ |
+| 📸 Camera | Not ported yet | ❌ |
+| 📸 Camera Flash | Not ported yet | ❌ |
+| 🏷️ NFC | Not ported yet | ❌ |
+| 🧬 Fingerprint | Side-mounted fingerprint sensor not ported yet | ❌ |
 
-Unified product workflow (`envsetup.sh` / `out/target/product/<codename>/`):
+Also currently open: animations stutter and `iconservicesagent` still hits two GPU recoveries at boot
+(SMMU refused the 3D core); widget cards render as blank white placeholders; the GPU is still reported as
+"Adreno 642L" by user space; some glass corners briefly show artifacts during the first frames.
 
-    source ./envsetup.sh
-    lunch hakios_redwood-userdebug
-    mka bootimage        # OpenCore EFI + OpenDuet boot.img
-    mka package          # out/target/product/redwood/ bundle (manifest, SHA256SUMS, zip)
+## What makes it work
 
-Or directly step by step:
+- **Kernel / GPU bring-up** for SM8250-AC (Adreno 650): GPUCC/GMU/SMMU/zap firmware loading,
+  SMMU stream setup, 1.125 MiB GMEM, 3 CCUs, `tile_align_w = 96`, A650 magic values and early
+  preamble (`drivers/board/adreno.c`, `drivers/iokit/BoardGPU.cpp`, `arch/arm64/boot/dts/alioth/`).
+- **Arcturus Engine** (AIR -> NIR -> ir3 Metal driver and PM4/GMEM scheduler) on the A650:
+  12 KiB GMEM pages (3 CCUs x 4 KiB), division-based rounding for the 96-pixel tile alignment,
+  `SP_FS_CTRL_REG0 = 0` batch tail for the early preamble, and `RB_RENDER_CNTL` written through
+  `CP_REG_WRITE` with the `TRACK_RENDER_CNTL` tracker.
+- **Image / payload plumbing**: `mkimage26.py --metal --dsu`, `arcturus.sh`,
+  `root26-darwin.sh`, `mkpayload.py` and the alioth loader/board files.
 
-1. Kernel: `kernel/build.sh` (or `make kernel-check`, with LLVM's tools).
-2. Loader & OpenCore/OpenDuet: `arch/arm64/boot/build.sh`, then `tools/opencore.sh` (or `make package DEVICE=redwood`).
-3. Darwin's images: `darwin/userland/inj26.sh`, then `darwin/userland/root26-darwin.sh`.
+## Credits and authorship
 
-What each step needs: [Documentation/building.md](Documentation/building.md).
+This port is built on HakiOS: [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel)
+branch `common`. The A650 work adapts and credits:
 
-## Run
+- **nemo** ([xiongnemo/hakios-alioth27](https://github.com/xiongnemo/hakios-alioth27)) - alioth 27 device
+  tree, A650 tables and GMEM planner fixes (`df2c6be6` and earlier alioth commits).
+- **xm6661885** ([hakios-xnu-kernel-umi-fixes](https://github.com/xm6661885/hakios-xnu-kernel-umi-fixes)) -
+  A650 GMEM page alignment, `RB_RENDER_CNTL` through `CP_REG_WRITE` (`05f74778`).
+- **LeSteakDePoulet** ([hakios-r8q](https://github.com/LeSteakDePoulet/hakios-r8q)) - r8q Adreno 650
+  bring-up adapted from `810870bb`.
 
-In QEMU:
+Authorship is preserved in the commit history and with `Co-authored-by` trailers. No Apple or
+vendor firmware files are committed to this repository.
 
-    make qemu
+## Building and booting
 
-On a phone:
+Build host: Linux x86-64 with the XNU dependencies and iPhoneOS 16.5 SDK (see
+`Documentation/building.md`).
 
-    ./bench enter
-    ./bench ramdisk IMAGE
-    BENCH_DEFCONFIG=NAME ./bench run
+```sh
+# Kernel for alioth
+bash kernel/build.sh
 
-On a phone's first day NAME goes `phone_first`, `phone_look`, `phone_metal`, `phone_ufs_check`, `phone_perf`.
-`tools/defconfig.py --list` names all the defconfigs. The runs in order and what each must say:
-[Documentation/phone-test.ru.md](Documentation/phone-test.ru.md).
+# Loader (alioth-boot27.img)
+bash arch/arm64/boot/mkpayload.py -o run.bin kernel=.../mach.development.bcm2837     ramdisk=.../root26-darwin.apfs --cmdline 'cpus=7 serial=0 loader_return_after=400 launchd_unsecure_cache=1 ufs=2 root_apfs=ufs_dsu bootcpu=7 gpu=1 metal=1 touchscreen=1 cpufreq=1 gpu_recover=1'
 
-A new phone: [Documentation/porting.md](Documentation/porting.md), and on one page
-[Documentation/porting-checklist.md](Documentation/porting-checklist.md). The Redwood (POCO X5 Pro) files are kept in the
-separate `poco-x5-pro-device` and `poco-x5-pro-uefi` repositories; this kernel is not tied to one phone.
+# Arcturus Engine, small image and system image
+bash darwin/userland/arcturus.sh
+bash darwin/userland/root26-darwin.sh
+LAUNCHDAEMONS=.../jobs26 WORK=.../image-tree-prune     python3 darwin/tools/mkimage26.py --prune --metal --dsu .../system27-metal.apfs
+```
 
-## Layout
+Install the system image into Android as a DSU image (`gsi_tool install --install-dir=/data/gsi/dsu/alioth27 --gsi-size=...`),
+then boot:
 
-| Directory | What |
-| --- | --- |
-| `boot/opencore/` | **HakiOS OpenCore** & **OpenDuet** UEFI boot kit (portable Snapdragon ADB dumper, `EFI/` builder, `boot.img` packager) |
-| `device/` | Declarative device and SoC product manifests (`device/common/`, `device/qcom/`, `device/xiaomi/redwood/`) |
-| `arch/arm64/` | The loader, the UEFI port, the boards (`boot/dts/`), the defconfigs (`configs/`) |
-| `drivers/` | The drivers (`board/`) and the IOKit replacements (`iokit/`) |
-| `fs/` | APFS, read and written, and the file system in memory |
-| `crypto/`, `security/` | The kernel's cryptography provider and the AMFI replacement |
-| `init/`, `lib/` | The first programs Darwin runs and their small C library |
-| `graphics/arcturus/` | **Arcturus Engine** GPU driver, PM4/GMEM scheduler, AIR→NIR→IR3 compiler, runtime plug-in & Rust helper |
-| `components/` | Parts of Darwin: Apple ID, the keystore, camera, sound, brightness, wallpaper, status bar, tweaks |
-| `kernel/` | Apple's release, the patches to it, and the tools that build the kernel |
-| `darwin/` | Darwin 26/27 user space: the image and library builders |
-| `tools/`, `workbench/`, `scripts/` | The tools, the tests that need no phone, and what you run by hand |
-| `samples/` | Starting points to copy: a phone's own repository, a defconfig |
+```sh
+adb reboot bootloader
+fastboot boot alioth-boot27.img
+fastboot -s xnuloader oem ramdisk
+fastboot -s xnuloader stage flashboot.apfs
+fastboot -s xnuloader stage run.bin
+fastboot -s xnuloader oem run
+```
 
-The whole map: [Documentation/layout.md](Documentation/layout.md). Who keeps what: `MAINTAINERS`.
+Diagnostics: `fastboot -s xnuloader oem log`, `oem screenshot`, `get_staged <file>`,
+`fastboot -s xnuloader reboot` to return to Android.
 
-## Contributing
+## Repository layout
 
-* Change the file where it is kept (`drivers/board/thermal.c`), not a copy in an assembled tree.
-* `make check` must pass; for a kernel change also `kernel/verify.sh` and `kernel/syntax-check.sh`.
-* One topic a commit. The subject starts with what it touches (`drivers/board/thermal:`), the body says why.
-* Nothing of Apple's, of a phone maker's or of a vendor's is committed: `tools/check-publishable.sh` looks.
-
-More: [CONTRIBUTING.md](CONTRIBUTING.md).
-
-## Developers
-
-* @oodze
-* @netusd
-* @chainarb
-* @wryzzew
-* @hxfuxyyXD
-* 🇨🇳 @hualuo520, Rhaenja Hun｜杭润嘉, Developer / Sponsor
-
-## Licence
-
-Our work is MIT (`LICENSES/preferred/MIT`). What extends Apple's kernel and what came from HakiOS is APSL 2.0
-(`LICENSES/other/APSL-2.0`). The list: [NOTICE.md](NOTICE.md).
+- `arch/arm64/boot/dts/alioth/` - alioth / SM8250-AC device tree and board data
+- `drivers/board/adreno.c`, `drivers/iokit/BoardGPU.cpp`, `drivers/iokit/MiniIOMobileFramebuffer.cpp` - GPU and display
+- `graphics/arcturus/` - Arcturus Engine: PM4/GMEM scheduler, AIR->NIR->IR3 compiler, Metal plug-in
+- `darwin/` - user-space libraries, images and payload scripts
+- `kernel/`, `Documentation/`, `tools/`, `workbench/` - HakiOS kernel build tools and tests
