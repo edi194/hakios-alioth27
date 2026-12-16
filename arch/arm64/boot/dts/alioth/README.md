@@ -22,7 +22,8 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Brightness | `backlight { }` / `backlight=` | Not tried |
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Not listed: the A650 needs changes in `board/adreno.c` |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
-| Sound, Wi-Fi (QCA6390), modem (SDX55), camera, NFC | | No driver on this branch yet |
+| Sound, modem (SDX55), camera, NFC | | No driver on this branch yet |
+| Wi-Fi (QCA6390, PCIe0 + MHI) | `wifi-wcn6750` / `wifi=1` | Ported on the `wifi-qca6390` branch from the working iOS 16 alioth stack (PCIe/MHI + Linux ath11k); not booted yet (phone disconnected). Needs `fw/qca6390/` from the phone |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 
@@ -52,3 +53,29 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
   not have both packages present.
 - No `storage { }`: this phone has no `darwin` partition. Its system image is to live in an Android DSU image, which
   the loader serves as the partition `dsu` (`init/stage0dsu.c`, or `root_apfs=ufs_dsu`).
+
+## Wi-Fi (QCA6390) firmware and boot arguments
+
+The QCA6390 uses PCIe0 + MHI, not the WCN6750 WPSS path in the shared driver: the board lists
+`wifi-wcn6750` with `wifi { radio-model = <1>; early-pool-mb = <80>; }` and `smmu { wifi-stream = <0x1c01 0x0>; }`.
+The transport lives in `drivers/board/lx.c` (`lx_qca6390.inc`, adapted from
+[xiongnemo/hakios-alioth](https://github.com/xiongnemo/hakios-alioth)'s working iOS 16 port) and the
+kernel's Wi-Fi driver object must be built with `bash kernel/lx/build.sh` before `bash kernel/build.sh`.
+
+Firmware is never committed. On the phone in Android (rooted, USB debugging on):
+
+```sh
+adb shell su -c 'for f in amss20.bin m3.bin regdb.bin bd_k11a.elf; do cp /vendor/firmware_mnt/image/qca6390/$f /sdcard/ 2>/dev/null || cp /vendor/firmware/qca6390/$f /sdcard/; done'
+adb pull /sdcard/amss20.bin firmware/alioth/fw/qca6390/
+adb pull /sdcard/m3.bin firmware/alioth/fw/qca6390/
+adb pull /sdcard/regdb.bin firmware/alioth/fw/qca6390/
+adb pull /sdcard/bd_k11a.elf firmware/alioth/fw/qca6390/
+adb shell cat /sys/class/net/wlan0/address
+```
+
+Then rebuild the small image with `bash darwin/userland/root26-darwin.sh` (it copies `firmware/alioth/fw`
+to `/hakios/fw`), and boot with `wifi=1 wifi_mac=AA:BB:CC:DD:EE:FF` (use the address printed by the
+last command). Optional: `umi_wifi_irq=1` (the rings' interrupts through the radio's SMMU) or
+`umi_wifi_irq=2` (also MHI's own interrupts); default polls. `fw/network` (name then passphrase) is joined
+automatically when present; `wifi_file=0` leaves it unjoined. Diagnostics: `umi_wifi_step=N umi_wifi_return=1`
+returns to the loader after the first N PCIe/MHI steps.

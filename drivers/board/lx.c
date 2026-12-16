@@ -36,6 +36,13 @@
 #include "cache.h"
 #include "board.h"
 
+extern bool umi_wifi_is_board(void);
+extern bool umi_wifi_normal_session(void);
+extern bool umi_wifi_init(void);
+extern int umi_wifi_radio_boot(void);
+extern void umi_wifi_radio_reset(void);
+extern bool hakios_wifi_radio_map_at(uint64_t physical, uint64_t size, unsigned long long address);
+
 #define say hakios_wifi_say
 
 static LCK_GRP_DECLARE(lx_lock_group, "hakios-lx");
@@ -123,6 +130,34 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 	return (void *)uncached;
 }
 
+/* The same at a fixed address the radio knows the memory from (QCA6390 firmware DDR/M3/CAL). */
+void *
+lx_os_radio_memory_at(unsigned long size, unsigned long long address)
+{
+	vm_offset_t cached = 0, uncached;
+	uint64_t physical;
+
+	size = round_page(size);
+	if (kmem_alloc_contig(kernel_map, &cached, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		say("lx: no %lu bytes of memory in one piece\n", size);
+		return NULL;
+	}
+	physical = kvtophys(cached);
+	bzero((void *)cached, size);
+	hakios_cache_flush(cached, cached + size);
+	uncached = ml_io_map_unmappable(physical, size, VM_WIMG_WCOMB);
+	if (uncached == 0 || !hakios_wifi_radio_map_at(physical, size, address)) {
+		say("lx: the radio cannot be shown %lu bytes of ours at %#llx\n", size, address);
+		if (uncached != 0) {
+			ml_io_unmap(uncached, size);
+		}
+		kmem_free(kernel_map, cached, size);
+		return NULL;
+	}
+	return (void *)uncached;
+}
+
 /*
  * The driver maps what the radio's firmware says its registers are (qmi.c: the device-info
  * reply), and reads and writes there as the radio's: only inside the window the radio's
@@ -135,6 +170,12 @@ lx_os_map_registers(unsigned long long physical, unsigned long size)
 	uint64_t window = 0, window_size = 0;
 	vm_offset_t mapped;
 
+	/* QCA6390 on PCIe maps the endpoint's BAR (0x60300000, 1 MB), not the WPSS radio's register window. */
+	if (hakios_board() != NULL && hakios_board()->wifi.radio_model == 1) {
+		if (size == 0) return NULL;
+		mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
+		return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
+	}
 	if (!hakios_wifi_radio_window(&window, &window_size) || size == 0 || physical < window || physical - window > window_size ||
 	    size > window_size - (physical - window)) {
 		say("lx: %#lx bytes at %#llx are not where the radio's registers can be: not mapped\n", size, physical);
@@ -258,6 +299,26 @@ lx_os_random(void *buffer, unsigned long size)
 unsigned
 lx_os_option(const char *name)
 {
+	if (umi_wifi_is_board()) {
+		if (strcmp(name, "wifi_umi") == 0) return 1;
+		if (strcmp(name, "wifi_lx") == 0) return 2;
+		if (strcmp(name, "wifi_irq") == 0) {
+			uint32_t irq = 0;
+
+			(void)PE_parse_boot_argn("umi_wifi_irq", &irq, sizeof(irq));
+			return irq;
+		}
+		if (strcmp(name, "wifi_scan") == 0) return umi_wifi_normal_session() ? 0 : 1;
+		if (strcmp(name, "wifi_station") == 0) return umi_wifi_normal_session() ? 1 : 0;
+		if (strcmp(name, "wifi_ba") == 0 || strcmp(name, "wifi_wide") == 0) return 1;
+		if (strcmp(name, "wifi_quiet") == 0) return 1;
+		if (strcmp(name, "wifi_he") == 0 || strcmp(name, "wifi_mimo") == 0 || strcmp(name, "wifi_ht_ampdu") == 0) {
+			uint32_t v = strcmp(name, "wifi_ht_ampdu") == 0 ? 3 : 1;
+
+			(void)PE_parse_boot_argn(name, &v, sizeof(v));
+			return v;
+		}
+	}
 	return hakios_wifi_option(name);
 }
 
@@ -286,7 +347,14 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 int
 lx_os_rproc_boot(void)
 {
+	if (umi_wifi_is_board()) return umi_wifi_radio_boot();
 	return hakios_wifi_dsp_is_up() ? 0 : ENXIO;
+}
+
+void
+lx_os_rproc_shutdown(void)
+{
+	if (umi_wifi_is_board()) umi_wifi_radio_reset();
 }
 
 int
@@ -410,8 +478,8 @@ hakios_lx_net_early(void)
 {
 	uint8_t address[6];
 
+	lx_reserve_radio_pool();
 	if (hakios_wifi_radio_address(address)) {
-        lx_reserve_radio_pool();
 		lx_os_net_attach(address);
 	}
 }
@@ -663,3 +731,6 @@ hakios_lx_prepare(void)
 {
 	return lx_prepare();
 }
+
+/* ---- QCA6390 on PCIe0/MHI (board's wifi { } radio-model = 1) ------------------------------------------- */
+#include "lx_qca6390.inc"
