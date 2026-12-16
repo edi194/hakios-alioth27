@@ -25,6 +25,9 @@ void	 lx_os_free(void *memory, unsigned long size);
  * reading it slow. NULL when there is none; never given back.
  */
 void	*lx_os_radio_memory(unsigned long size, unsigned long long *address);
+void	*lx_os_radio_memory_at(unsigned long size, unsigned long long address);	/* fixed IOVA (QCA6390 firmware) */
+/* Preallocated QCA6390 firmware regions: 1 DDR, 3 M3, 4 CAL. */
+int	 lx_os_radio_firmware_memory(unsigned type, unsigned long size, void **memory, unsigned long long *address);
 void	*lx_os_map_registers(unsigned long long physical, unsigned long size);	/* never unmapped */
 
 /* ---- saying things ---- */
@@ -58,6 +61,7 @@ unsigned lx_os_radio_model(void);
 int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
 /* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
 int	 lx_os_rproc_boot(void);
+void	 lx_os_rproc_shutdown(void);
 /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
 int	 lx_os_radio_address(unsigned char *address);
 /*

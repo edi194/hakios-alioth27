@@ -356,8 +356,11 @@ def feature_needs(feature, board, soc):
     if feature == 'gpu-a660' and clocks_missing(soc, ('gcc_disp_ahb_cbcr',)):
         needs.append(f'gcc_disp_ahb_cbcr in [clocks] of {soc_file}')
     radio = board.get('wifi')
-    if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and 'dsp_memory' in radio and 'dsp_memory_size' in radio):
-        needs.append('dsp_memory and dsp_memory_size in [wifi] of the board file')
+    if feature == 'wifi-wcn6750' and not (isinstance(radio, dict) and (
+            radio.get('radio_model') == 1 and 'early_pool_mb' in radio or
+            'dsp_memory' in radio and 'dsp_memory_size' in radio)):
+        if not (isinstance(radio, dict) and radio.get('radio_model') == 1):
+            needs.append('dsp_memory and dsp_memory_size in [wifi] of the board file')
     return needs
 
 

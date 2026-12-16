@@ -267,6 +267,10 @@ hakios_wifi_say(const char *format, ...)
 	return 0;
 }
 
+/* the last told line and when: for the QCA6390 path's reminder when the radio stays down */
+static char wifi_last_tell_msg[200];
+static uint64_t wifi_last_tell_ns;
+
 /* A line for whoever runs the phone, not only for whoever looks for a fault: said also when the rest is kept. */
 int
 hakios_wifi_tell(const char *format, ...)
@@ -278,7 +282,19 @@ hakios_wifi_tell(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	say_line(line, true);
+	strlcpy(wifi_last_tell_msg, line, sizeof(wifi_last_tell_msg));
+	absolutetime_to_nanoseconds(mach_absolute_time(), &wifi_last_tell_ns);
 	return 0;
+}
+
+size_t
+hakios_wifi_last_tell(char *out, size_t size, uint64_t *at_ns)
+{
+	strlcpy(out, wifi_last_tell_msg, size);
+	if (at_ns != NULL) {
+		*at_ns = wifi_last_tell_ns;
+	}
+	return strlen(out);
 }
 #define tell hakios_wifi_tell
 
@@ -3372,7 +3388,7 @@ smmu_look(void)
  */
 #define RADIO_ADDRESSES         0xa0000000ull
 #define RADIO_ADDRESSES_SIZE    0x10000000u
-#define RADIO_TABLES            32              /* of 4K: the root, one of the second level, and 2 MB of addresses each other */
+#define RADIO_TABLES            130             /* of 4K: the root, one of the second level, and 2 MB of addresses each other (32 was enough for the WPSS pool; QCA6390 firmware + pool need >60 MB) */
 #define RADIO_PTE               (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11) /* a page; for requests of either
 	                                                                                  * privilege; shared, accessed, not
 	                                                                                  * global: Linux's for a device */
@@ -3404,6 +3420,13 @@ static struct {
 } radio_space;
 static struct block apps_smmu_second = { "apps smmu", 0, 0x1000 };              /* the second page: a word per context */
 static struct block apps_smmu_context = { "apps smmu, the radio's context", 0, 0x1000 };
+
+/* UMI's QCA6390 bring-up installs an empty SMMU context, runs its protected boot sequence, then restores every register. */
+static struct {
+	uint32_t offsets[9], saved[9];
+	uint32_t cbar, cba2r;
+	bool valid;
+} umi_saved_smmu;
 
 static uint64_t *
 radio_table(uint32_t n)
@@ -3662,6 +3685,95 @@ radio_space_off(void)
 	radio_space.on = radio_space.left_over = false;
 }
 
+/* Called only with PCIe clocks on and endpoint bus mastering disabled (QCA6390 bring-up). */
+int
+hakios_wifi_umi_smmu_run(int (*action)(void *), void *context)
+{
+	if (hakios_board() == NULL || hakios_board()->wifi.radio_model != 1) return ENODEV;
+	lck_mtx_lock(&hakios_smmu_lock);
+	if (radio_space.on || radio_space.found || radio_space.next) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		return EBUSY;
+	}
+	int error = EIO;
+	uint32_t old_pause = pause_ms;
+	pause_ms = 0;
+	if (!radio_space_find() || !radio_enter(RADIO_ADDRESSES, 0, 0, RADIO_PTE)) goto out;
+	if (rd(apps_smmu_context.base + SMMU_CB_FSR) & SMMU_FSR_ALL) {
+		printf("UMI Wi-Fi: free SMMU context has pending faults; leaving it intact\n");
+		goto out;
+	}
+	static const uint32_t offsets[] = { SMMU_CB_SCTLR, SMMU_CB_TCR2,
+	    SMMU_CB_TTBR0, SMMU_CB_TTBR0 + 4, SMMU_CB_TTBR1, SMMU_CB_TTBR1 + 4,
+	    SMMU_CB_TCR, SMMU_CB_MAIR0, SMMU_CB_MAIR1 };
+	uint32_t saved[sizeof(offsets) / sizeof(offsets[0])];
+	for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); i++)
+		saved[i] = rd(apps_smmu_context.base + offsets[i]);
+	uint32_t cbar = rd(apps_smmu_second.base + SMMU_CBAR(radio_space.context));
+	uint32_t cba2r = rd(apps_smmu_second.base + SMMU_CBA2R(radio_space.context));
+	memcpy(umi_saved_smmu.offsets, offsets, sizeof(offsets));
+	memcpy(umi_saved_smmu.saved, saved, sizeof(saved));
+	umi_saved_smmu.cbar = cbar;
+	umi_saved_smmu.cba2r = cba2r;
+	umi_saved_smmu.valid = true;
+	bool accepted = radio_space_on();
+	if (accepted && action) {
+		radio_space.wanted = 2;
+		lck_mtx_unlock(&hakios_smmu_lock);
+		error = action(context);
+		lck_mtx_lock(&hakios_smmu_lock);
+		radio_space.wanted = 0;
+	}
+	radio_space_off();
+	put(&apps_smmu_context, "sctlr restore off", SMMU_CB_SCTLR, 0);
+	for (unsigned i = 1; i < sizeof(saved) / sizeof(saved[0]); i++)
+		put(&apps_smmu_context, "context restore", offsets[i], saved[i]);
+	put(&apps_smmu_second, "cbar restore", SMMU_CBAR(radio_space.context), cbar);
+	put(&apps_smmu_second, "cba2r restore", SMMU_CBA2R(radio_space.context), cba2r);
+	put(&apps_smmu_context, "sctlr restore", SMMU_CB_SCTLR, saved[0]);
+	bool restored = rd(apps_smmu.base + SMMU_SMR(radio_space.match)) == radio_space.old_smr &&
+	    rd(apps_smmu.base + SMMU_S2CR(radio_space.match)) == radio_space.old_s2cr &&
+	    rd(apps_smmu_second.base + SMMU_CBAR(radio_space.context)) == cbar &&
+	    rd(apps_smmu_second.base + SMMU_CBA2R(radio_space.context)) == cba2r;
+	for (unsigned i = 0; i < sizeof(saved) / sizeof(saved[0]); i++)
+		restored &= rd(apps_smmu_context.base + offsets[i]) == saved[i];
+	printf("UMI Wi-Fi: %s SMMU context accepted=%d restored=%d stream=%#x\n",
+	    action ? "protected DMA" : "empty", accepted, restored, (unsigned)RADIO_STREAM);
+	if (accepted && restored && !action) error = 0;
+	if (!restored) error = EIO;
+	umi_saved_smmu.valid = false;
+out:
+	radio_space.found = false;
+	pause_ms = old_pause;
+	lck_mtx_unlock(&hakios_smmu_lock);
+	return error;
+}
+
+/* Panic path: interrupts off, no lock (the thread that held it may have been stopped). */
+void
+hakios_wifi_umi_smmu_quiesce(void)
+{
+	if (!umi_saved_smmu.valid) return;
+	wr(apps_smmu.base + SMMU_SMR(radio_space.match), radio_space.old_smr);
+	wr(apps_smmu.base + SMMU_S2CR(radio_space.match), radio_space.old_s2cr);
+	wr(apps_smmu_context.base + SMMU_CB_SCTLR, 0);
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (unsigned i = 1; i < 9; i++)
+		wr(apps_smmu_context.base + umi_saved_smmu.offsets[i], umi_saved_smmu.saved[i]);
+	wr(apps_smmu_second.base + SMMU_CBAR(radio_space.context), umi_saved_smmu.cbar);
+	wr(apps_smmu_second.base + SMMU_CBA2R(radio_space.context), umi_saved_smmu.cba2r);
+	wr(apps_smmu_context.base + SMMU_CB_SCTLR, umi_saved_smmu.saved[0]);
+	__asm__ volatile("dsb sy" ::: "memory");
+	radio_space.on = false;
+	umi_saved_smmu.valid = false;
+}
+
+int
+hakios_wifi_umi_smmu_test(void)
+{
+	return hakios_wifi_umi_smmu_run(NULL, NULL);
+}
+
 /*
  * For the driver (board/lx.c): memory of ours that the radio is to see, at the address
  * returned. Without wifi_smmu=2 it has an address and the radio is shown nothing.
@@ -3712,6 +3824,48 @@ bool
 hakios_wifi_radio_map(uint64_t physical, uint64_t size, unsigned long long *address)
 {
 	return radio_map(physical, size, RADIO_PTE, address);
+}
+
+/* Fixed IOVA for QCA6390's preallocated DDR/M3/CAL firmware regions (umi_wifi.c). */
+bool
+hakios_wifi_radio_map_at(uint64_t physical, uint64_t size, unsigned long long address)
+{
+	size = (size + 4095) & ~4095ull;
+	if (!size || address < RADIO_ADDRESSES || address + size < address ||
+	    address + size > RADIO_ADDRESSES + RADIO_ADDRESSES_SIZE ||
+	    address < RADIO_ADDRESSES + radio_space.next) return false;
+	if (whole) radio_space.wanted = 2;
+	if (radio_space.wanted != 2) {
+		radio_space.next = address + size - RADIO_ADDRESSES;
+		printf("wifi: %u: THE RADIO IS NOT SHOWN %llu KB of ours at %#llx to %#llx; that takes a context of the SMMU\n",
+		    step, size >> 10, physical, address);
+		return true;
+	}
+	lck_mtx_lock(&hakios_smmu_lock);
+	if ((!radio_space.found && !radio_space_find()) || !radio_enter(address, physical, size, RADIO_PTE)) {
+		lck_mtx_unlock(&hakios_smmu_lock);
+		return false;
+	}
+	radio_space.next = address + size - RADIO_ADDRESSES;
+	printf("wifi: %u: the radio is to see %llu KB of ours (%#llx) at fixed IOVA %#llx\n",
+	    step, size >> 10, physical, address);
+	if (!radio_space.on) {
+		bool on = radio_space_on();
+		lck_mtx_unlock(&hakios_smmu_lock);
+		return on;
+	}
+	lck_mtx_unlock(&hakios_smmu_lock);
+	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, radio_space.context);
+	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+	/* New mappings must be visible before PBL is given a DMA pointer. */
+	for (unsigned us = 0; us < 100000; us++) {
+		uint32_t status = rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS);
+		if (status == UINT32_MAX) return false;
+		if (!(status & 1)) return true;
+		delay(1);
+	}
+	printf("UMI Wi-Fi: fixed-I/O-virtual-address TLB sync timeout\n");
+	return false;
 }
 
 /*
@@ -3778,10 +3932,24 @@ hakios_wifi_dsp_is_up(void)
 const uint8_t *
 hakios_wifi_driver_file(const char *name, uint64_t *size)
 {
+	static const char *const umi_files[][2] = {
+		{ "amss.bin", "qca6390/amss20.bin" },
+		{ "m3.bin", "qca6390/m3.bin" },
+		{ "board.bin", "qca6390/bd_k11a.elf" },
+		{ "regdb.bin", "qca6390/regdb.bin" },
+	};
 	const char *const files[][2] = { { "board.bin", hakios_board()->wifi.board_data }, { "regdb.bin", hakios_board()->wifi.regdb } };
 	const char *last = strrchr(name, '/');
 
 	last = last == NULL ? name : last + 1;
+	if (hakios_board()->wifi.radio_model == 1) {
+		for (unsigned i = 0; i < sizeof(umi_files) / sizeof(umi_files[0]); i++) {
+			if (strcmp(last, umi_files[i][0]) == 0) {
+				return image_file(umi_files[i][1], size);
+			}
+		}
+		return NULL;
+	}
 	for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
 		if (strcmp(last, files[i][0]) == 0) {
 			return image_file(files[i][1], size);
@@ -3892,9 +4060,18 @@ static bool(*const steps[])(void) = {
  * Where a run ends in order while the DSP runs (the run's time is up, the host asks for its
  * end), and when the steps are over: the DSP is stopped (dsp_shutdown()).
  */
+extern bool umi_wifi_is_board(void);
+extern void umi_wifi_stop(void);
+extern void umi_wifi_quiesce(void);
+
 void
 hakios_wifi_stop(void)
 {
+	if (umi_wifi_is_board()) {
+		hakios_apple80211_summary();
+		umi_wifi_stop();
+		return;
+	}
 	/*
 	 * (a radio that is still on its way up is told to go no further, and the step it is in is let end first: within
 	 * seconds -- the driver's start, which waits up to a minute for a calibration, looks at `ending` while it waits.
@@ -3940,6 +4117,10 @@ void
 hakios_wifi_quiesce(void)
 {
 	hakios_apple80211_summary();           /* (also when the run is ended from the phone: five fingers) */
+	if (umi_wifi_is_board()) {
+		umi_wifi_quiesce();
+		return;
+	}
 	if (!dsp_started && !dirty) {
 		/* (with wifi=1 the radio is shown its memory before the DSP is started: a run that ends before that, or whose
 		 * bring-up gave up before it, leaves the mapping -- and the next kernel would find a match for the radio's stream
@@ -4024,6 +4205,13 @@ join_given(uint64_t began)
 	kfree_data(state, sizeof(*state));
 }
 
+/* For the QCA6390 path (umi_wifi.c): its station is up, join fw/network too. */
+void
+hakios_wifi_join_file(void)
+{
+	join_given(now_us());
+}
+
 /*
  * wifi=1: the whole of it on a thread of its own, so that the system starts meanwhile (the
  * firmware's calibration alone takes seven seconds). The steps that only look are left out.
@@ -4086,7 +4274,11 @@ hakios_wifi_init(void)
 	uint32_t on = 0, back = 0, done = 0;
 	uint64_t size = 0;
 	thread_t thread;
+	extern bool umi_wifi_init(void);
 
+	if (umi_wifi_init()) {
+		return;
+	}
 	PE_parse_boot_argn("wifi_step", &last_step, sizeof(last_step));
 	if (last_step == 0 && (!PE_parse_boot_argn("wifi", &on, sizeof(on)) || on == 0)) {
 		return;

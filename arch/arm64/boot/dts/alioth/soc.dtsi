@@ -74,6 +74,7 @@
 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
 		camera-stream = <0x800 0x400>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
+		wifi-stream = <0x1c01 0x0>;     // for "wifi-wcn6750" with radio-model 1: QCA6390 PCIe (alioth's CNSS stream; exact match)
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 	};
 
