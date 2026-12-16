@@ -560,6 +560,7 @@ def main():
     minimal = '--min' in sys.argv
     PRUNE = '--prune' in sys.argv
     METAL = '--metal' in sys.argv
+    DSU = '--dsu' in sys.argv          # a DSU image (gsi_tool install): no 4 GiB download limit
     out = [a for a in sys.argv[1:] if not a.startswith('--')]
     if len(out) != 1:
         sys.exit(__doc__)
@@ -678,11 +679,15 @@ def main():
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
-        if not METAL:
+        if not (METAL or DSU):
             raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
         # (--metal: an image for the flash, which has no such limit)
         print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
               'past what one fastboot download takes into RAM')
+    if DSU:
+        print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: a DSU image (gsi_tool install --install-dir, ' 
+              'read by the loader as partition dsu)')
+
 
 
 if __name__ == '__main__':
