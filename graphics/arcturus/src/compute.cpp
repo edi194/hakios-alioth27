@@ -88,6 +88,32 @@ std::string dimName(const KernelTexture& t) {
 
 }  // namespace
 
+uint32_t maxLocalThreads(const Kernel& k) {
+    const uint32_t waveSize = kThreadsizeBase * (k.doubleThreadsize ? 2u : 1u);
+    const uint32_t fullRegs = k.maxReg >= 0 ? uint32_t(k.maxReg + 1) : 0u;
+    const uint32_t halfRegs = k.maxHalfReg >= 0 ? uint32_t((k.maxHalfReg + 2) / 2) : 0u;
+    const uint32_t regs = k.mergedRegs ? std::max(fullRegs, halfRegs) : (fullRegs + halfRegs);
+    uint32_t maxWaves = kMaxWaves;
+    if (regs > 0) {
+        const uint32_t slotsPerWavePair = regs * (k.doubleThreadsize ? 2u : 1u);
+        const uint32_t wavePairs = kRegSizeVec4 / slotsPerWavePair;
+        maxWaves = std::min(maxWaves, std::max(1u, wavePairs * kWaveGranularity));
+    }
+    if (k.branchstackHw > 0) {
+        const uint32_t branchstack = k.branchstackHw * 2;
+        const uint32_t byBranch = (kBranchstackSize / branchstack) * kWaveGranularity;
+        if (byBranch > 0) maxWaves = std::min(maxWaves, byBranch);
+    }
+    const uint64_t byRegs = uint64_t(maxWaves) * waveSize;
+    uint32_t limit = kMaxLocalThreads;
+    if (byRegs < limit) {
+        uint32_t pow2 = waveSize;
+        while (uint64_t(pow2) * 2 <= byRegs) pow2 *= 2;
+        limit = pow2;
+    }
+    return limit;
+}
+
 bool encode(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], const uint32_t local[3],
             const std::vector<Binding>& buffers, const uint32_t* immediates, uint64_t program, uint64_t table,
             uint8_t* tableCpu, std::string* why, const Options& o) {
@@ -113,8 +139,10 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         }
         threads *= local[i];
     }
-    if (threads > kMaxLocalThreads) {
-        return refuse(why, "a threadgroup of " + n(threads) + " threads: the GPU runs at most " + n(kMaxLocalThreads));
+    const uint32_t localLimit = maxLocalThreads(k);
+    if (threads > localLimit) {
+        return refuse(why, "a threadgroup of " + n(threads) + " threads: " + std::string(k.name) + " runs at most " + n(localLimit) +
+                               (k.hasBarrier ? " with its barrier" : ""));
     }
     if (!k.localSizeVariable) {
         for (int i = 0; i < 3; i++) {

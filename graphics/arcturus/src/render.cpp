@@ -855,7 +855,8 @@ struct GfxIbos {
     uint32_t words[kMaxVertexBuffers][16] = {};
 };
 
-bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, GfxIbos* out, std::string* why) {
+bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, uint64_t table,
+             GfxIbos* out, std::string* why) {
     out->count = 0;
     const Binding* chosen[kMaxVertexBuffers] = {};
     for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&vs, &vsb}, {&fs, &fsb}}) {
@@ -865,7 +866,10 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
         for (uint32_t tableSlot = base; tableSlot < s->k.numSsbos; tableSlot++) {
             const uint32_t slot = tableSlot - base;
             if (slot >= b->buffers.size() || b->buffers[slot].buffer == nullptr) {
-                if (chosen[tableSlot] == nullptr) std::memset(out->words[tableSlot], 0, sizeof(out->words[tableSlot]));
+                if (chosen[tableSlot] == nullptr) {
+                    TexConst d = bufferIbo(table + kTableHoleAt, 1);
+                    memcpy(out->words[tableSlot], d.dword, sizeof d.dword);
+                }
                 out->count = std::max(out->count, tableSlot + 1);
                 continue;
             }
@@ -1535,7 +1539,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
     static thread_local GfxIbos ibos;
-    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, &ibos, why)) {
+    if (!gfxIbos(vs, vsBindings, fs, fsBindings, program.fsIboBase, table, &ibos, why)) {
         return false;
     }
     for (int i = 0; i < 4; i++) {

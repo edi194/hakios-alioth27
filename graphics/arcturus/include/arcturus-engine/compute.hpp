@@ -73,6 +73,9 @@ struct Bindings {
 namespace compute {
 
 constexpr uint32_t kMaxLocalThreads = 1024;     // the hardware's threadgroup limit, and the NDRANGE fields' (10 bits)
+// Maximum workgroup thread count that fits concurrently in an SP (registers, branch stack and waves), rounded down
+// to a power of two >= the wave size: a workgroup with a barrier must have all its waves resident at once.
+uint32_t maxLocalThreads(const Kernel& k);
 constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group can have (freedreno_devices.py: the A635's cs_shared_mem_size)
 // What a dispatch owns in GPU memory besides the program, one 16 KiB page on the phone whatever the size (gpu.cpp rounds
 // to it): the IBO descriptors (64 bytes each; NIBO is 7 bits and SSBO slots go up to Metal's 31 buffers plus 16 images),

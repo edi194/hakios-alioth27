@@ -176,6 +176,7 @@ struct Kernel {
     // Nothing bound there is no refusal: the dispatch puts its hole descriptor in it. Last, and zero when a fixture
     // written before it leaves it out: every slot the kernel's.
     uint32_t ssboUndeclared = 0;
+    bool hasBarrier = false;     // the variant executes a workgroup barrier (v->has_barrier); last so older fixtures default to false
 };
 
 } // namespace arcturus::engine

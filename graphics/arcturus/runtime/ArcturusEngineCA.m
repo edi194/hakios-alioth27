@@ -3416,7 +3416,7 @@ hm_shared_cache_parent(const char *dir)
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	_name = [[NSString alloc] initWithFormat:@"Adreno 650 (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
@@ -10218,17 +10218,19 @@ hm_spec_off(void)
 	return off != 0;
 }
 
+/* RenderBox processes (iconservicesagent, WidgetRenderer*) read their deciding buffer (index 6) beyond the two
+ * buffers other processes are limited to: allow their specialization as well. */
 static bool
-hm_spec_process_excluded(void)
+hm_spec_process_renderbox(void)
 {
-	static int excluded = -1;
+	static int renderbox = -1;
 
-	if (excluded < 0) {
+	if (renderbox < 0) {
 		const char *name = getprogname();
 
-		excluded = name != NULL && strcmp(name, "iconservicesagent") == 0;
+		renderbox = name != NULL && (strcmp(name, "iconservicesagent") == 0 || strncmp(name, "WidgetRenderer", 14) == 0);
 	}
-	return excluded != 0;
+	return renderbox != 0;
 }
 
 /* boot-arg arcturus_spec_words=N (or metal_spec_words=N): fragment stage size in instruction words from which a pipeline's
@@ -10259,9 +10261,9 @@ hm_spec_words(void)
 - (void)hakiosKeepFragment:(NSData *)air constants:(const arcturus_engine_constant *)constants count:(unsigned)count
 {
 	_specBinding = -1;
-	/* (Exclude iconservicesagent explicitly and non-window-server buffers above index 1 so RenderBox's uber_fragment buffer 6
-	 * never specialises into partial icons, while SpringBoard/Preferences/Control Center uber shaders do.) */
-	if (hm_spec_off() || arcturus_engine_program_stage_words(_program, 1) < hm_spec_words() || hm_spec_process_excluded()) return;
+	/* (Limit non-window-server buffers to index 1 except RenderBox's iconservicesagent/WidgetRenderer, whose deciding
+	 * buffer is index 6, while SpringBoard/Preferences/Control Center uber shaders specialise too.) */
+	if (hm_spec_off() || arcturus_engine_program_stage_words(_program, 1) < hm_spec_words()) return;
 	for (unsigned i = 0; i < arcturus_engine_program_resource_count(_program, 1); i++) {
 		unsigned kind, index, size;
 
@@ -10271,7 +10273,7 @@ hm_spec_words(void)
 			_specLength = size;
 		}
 	}
-	if (_specBinding < 0 || (!hm_window_server() && _specBinding > 1)) {
+	if (_specBinding < 0 || (!hm_window_server() && !hm_spec_process_renderbox() && _specBinding > 1)) {
 		_specBinding = -1;
 		return;
 	}

@@ -491,7 +491,9 @@ void arcturus_engine_kernel_threadgroup_size(arcturus_engine_kernel* k, unsigned
     for (int i = 0; i < 3; i++) size[i] = k->kernel->kernel.localSizeVariable ? 0 : k->kernel->kernel.localSize[i];
 }
 
-unsigned arcturus_engine_kernel_max_threads(arcturus_engine_kernel*) { return compute::kMaxLocalThreads; }
+unsigned arcturus_engine_kernel_max_threads(arcturus_engine_kernel* k) {
+    return (k != nullptr && k->kernel != nullptr) ? compute::maxLocalThreads(k->kernel->kernel) : compute::kMaxLocalThreads;
+}
 unsigned arcturus_engine_kernel_execution_width(arcturus_engine_kernel* k) { return k->kernel->kernel.doubleThreadsize ? 128 : 64; }
 unsigned arcturus_engine_kernel_threadgroup_memory(arcturus_engine_kernel* k) { return k->kernel->threadgroupBytes; }
 

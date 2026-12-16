@@ -31,6 +31,7 @@ inline constexpr uint32_t kChipId = 0x06050002;             // not-in-headers: a
 inline constexpr bool kHasLpac = false;                      // not-in-headers: freedreno_devices.h __info13 (A650, a6xx_gen3: no LPAC)
 inline constexpr bool kHasLegacyPipelineShadingRate = false; // not-in-headers: freedreno_devices.h __info13 a6xx_gen3 has no has_legacy_pipeline_shading_rate (gen4 only)
 inline constexpr bool kHasCpRegWrite = true;                 // not-in-headers: freedreno_devices.h __info13 a6xx_base.has_cp_reg_write (A650 tracks RB_RENDER_CNTL)
+inline constexpr uint32_t kRegSizeVec4 = 64;                 // not-in-headers: freedreno_devices.py a6xx_gen3 reg_size_vec4 (register file in vec4 per base wave)
 inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
 // CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at this many instruction groups: Mesa's comment says
 // the blob allows 128 but 128 hangs this generation, so 127 it is (a longer shader is fetched past the preload).
