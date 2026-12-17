@@ -5194,7 +5194,7 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 			if (mdm_fw_file("sdx55m/sahara.txt", &fw_size, NULL) != NULL) {
 				break;
 			}
-			sleep_ms(100);
+			delay_for_interval(100, NSEC_PER_MSEC);
 		}
 		ok = images_ready();
 	}
