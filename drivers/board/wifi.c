@@ -4335,6 +4335,10 @@ hakios_wifi_init(void)
 	thread_t thread;
 	extern bool umi_wifi_init(void);
 
+	/* UMI's QCA6390 path returns here: set the SMMU base before it does. */
+	if (hakios_board() != NULL && hakios_board()->smmu.apps != 0) {
+		apps_smmu.phys = hakios_board()->smmu.apps;
+	}
 	if (umi_wifi_init()) {
 		return;
 	}
