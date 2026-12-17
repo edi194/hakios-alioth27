@@ -75,9 +75,11 @@ void hakios_gpu_ib(uint64_t ib[2]);
 static void gpuSayWhose(void);
 bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
+int hakios_gpu_dcvs_tick(void);
 
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
+int HakiosGPUTick(void);
 void MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes);
 void MiniIOMobileFramebufferPanel(uint32_t * width, uint32_t * height);
 }
@@ -573,6 +575,21 @@ HakiosGPUStart(void)
 		IOLog("HakiosGPU: the service did not start\n");
 	}
 	gpu->release();
+}
+
+/* A speed-by-demand sample (board/adreno.c's dcvs_thread): between submissions, never in one. */
+int
+HakiosGPUTick(void)
+{
+	int busy;
+
+	if (gGPULock == NULL) {
+		return -1;
+	}
+	IOLockLock(gGPULock);
+	busy = hakios_gpu_dcvs_tick();
+	IOLockUnlock(gGPULock);
+	return busy;
 }
 
 /* The run is ending (board/adreno.c): nobody is in the middle of anything when the GPU goes. */
