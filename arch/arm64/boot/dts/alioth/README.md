@@ -107,3 +107,31 @@ Firmware is never committed: pull the phone's `htbtfw20.tlv` and `htnv20.bin` in
 for this host at boot: tag 2 is Darwin's loader address, tag 17 matches the chosen UART speed and disables in-band
 sleep, tag 27 disables deep sleep, and tag 161 bit 17 is cleared so the shared QCA6390 Wi-Fi can keep joining 5 GHz
 networks.
+
+## 120 Hz display and GPU performance
+
+The UEFI brings the K11A command-mode panel up at 60 Hz. `drivers/board/panel_alioth.c` (called once from
+`hakios_display_scan_start()` in `drivers/board/adreno.c`) switches DSI0 to the 120 Hz timing with the panel's
+DT DCS sequence, updates INTF1's tear-check count to 64 lines, and raises the MDP clock from 300 to 400 MHz
+(`PLL1 / 1.5`) with an MMCX NOM vote. On the phone the driver log shows `panel: MDP 400 MHz (cfg 0x100403 ->
+0x100402, update taken)` and `24 frames in 201 ms (119 Hz)`; the interface then runs at its 8.2 ms TE.
+
+`board.dts` lists `display-scan` and a `screen { flip-region = <0x2300000>; }` reservation; `soc.dtsi` names the
+firmware's scanout pipe VIG0 (`0x0ae05000`), CTL0 (`0x0ae02000`) and flush bit 0 (`qcom,sde-sspp-off` /
+`qcom,sde-ctl-off` from the phone's runtime DT). `MiniIOMobileFramebuffer` therefore shows the window server's
+single full-screen IOSurface directly through the pipe (`fb_flip` / `fb_scanout`, no per-frame copy in the idle
+window-server path), and paces both the panel and the user-space refresh from the panel's TE. `fb_hz=120`,
+`gpu_fair_ms=8` and a 587 MHz A650 OPP (`gpu { default-speed = <5>; }`) are in the default boot arguments.
+The Vsync thread call uses zero leeway with `THREAD_CALL_DELAY_SYS_CRITICAL`.
+
+GPU clock note: the current driver sends one `HFI_GX_BW_PERF_VOTE` at bring-up and holds that speed; it has no
+runtime load governor. Research on the Adreno 650 GMU interface shows a fixed 587 MHz is not required for
+function and is wasteful at idle; a boost-on-load / idle-downclock policy (or thermal cap) is the next tuning
+step, with `adreno_speed=N` available for static experiments.
+
+The Arcturus shader seed cache can be collected without SSH: boot with `out_mb=64`, let `/hakios/bin/to_bench`
+copy `/private/var/db/arcturus-engine-cache/501` (etc.) into `/dev/hakios-out`, stop the kernel so it returns
+to the loader, fetch with `fastboot oem sound` / `get_staged`, and run
+`python3 darwin/tools/bench-out.py RAW ~/work/ios27/obj/metal-cache-seed --stages` before rebuilding
+`root26-darwin.apfs`. The seed is private generated data, not committed; 356 entries cut CoreAnimation's
+warm-up from ~53 s to ~2.6 s.

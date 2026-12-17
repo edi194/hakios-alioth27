@@ -24,6 +24,11 @@
 	display {
 		dsi0 = <0x0ae94000>;            // the first DSI controller (cell-index 0), reg "dsi_ctrl"
 		intf1 = <0x0ae6b800>;           // optional, for "display-scan": the same node's reg "mdp_intf_base"
+		// the source pipe the firmware scans the framebuffer out through: VIG0, qcom,sde-sspp-off[0] of
+		// mdp_phys@ae00000; its flush bit in CTL0 (qcom,sde-ctl-off[0] of the same node); frames shown by address
+		scanout-pipe = <0x0ae05000>;
+		scanout-flush-bit = <0>;
+		ctl0 = <0x0ae02000>;
 	};
 
 	// The SoC's own pins (TLMM). The generator took the audio subsystem's pin controller (0x033c0000). The SoC's is

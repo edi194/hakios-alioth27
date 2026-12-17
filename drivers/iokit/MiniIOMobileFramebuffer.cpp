@@ -3001,7 +3001,7 @@ IOMobileFramebufferUserClient::armVSync(void)
 				next += period;
 			}
 			fVSyncTime = next;
-			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+			thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
 			return;
 		}
 	}
@@ -3010,7 +3010,7 @@ IOMobileFramebufferUserClient::armVSync(void)
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
 	}
-	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+	thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0, THREAD_CALL_DELAY_SYS_CRITICAL);
 }
 
 /*

@@ -4507,6 +4507,8 @@ hakios_display_scan_video(void)
 	return scan_ready && scan_video;
 }
 
+extern void hakios_alioth_panel_rate_start(void);
+
 bool
 hakios_display_scan_start(void)
 {
@@ -4544,6 +4546,9 @@ hakios_display_scan_start(void)
 	}
 	disp_intf = (struct block){ "intf1", display->intf_page, 0x1000 };
 	need(&disp_intf);
+	if (disp_intf.base != 0) {
+		hakios_alioth_panel_rate_start();       // alioth: 60 Hz UEFI timing -> 120 Hz, MDP 400 MHz
+	}
 	scan_ready = disp_intf.base != 0;
 	scan_video = scan_ready && rd(disp_intf.base + INTF_TIMING_ENGINE_EN) != 0;   /* (its own timing: a video panel) */
 	return scan_ready;

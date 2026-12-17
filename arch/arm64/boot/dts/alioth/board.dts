@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "touch-ft3658u", "gpu-a660";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -89,7 +89,7 @@
 		gcc-debug-gpucc = <0x163>;      // gpu_cc_debug_mux in GCC's debug multiplexer (the vendor's debugcc-kona.c)
 		speeds-khz = <305000 400000 490000 525000 587000>;
 		speed-levels = <64 128 192 224 256>;
-		default-speed = <1>;            // the slowest, for the first runs
+		default-speed = <5>;            // 587 MHz, the highest this speed bin lists
 	};
 
 	// The Wi-Fi radio: a QCA6390 on PCIe0 + MHI (UMI-style Kona hardware), for the feature "wifi-wcn6750"
@@ -105,6 +105,14 @@
 	bt-qca6390 {
 		serial-engine = <0x00998000>;   // qupv3_se6_4uart: qup_uart@998000
 		wrapper = <0x009c0000>;         // qupv3_0: qcom,wrapper-core
+	};
+
+	// The panel's readout is command-mode: display-scan follows its tearing-effect counters on INTF1, and
+	// screen { } gives the firmware's framebuffer reservation (cont_splash_region, 0x9c000000 + 0x2300000)
+	// for frames shown by address (fb_flip/fb_scanout, MiniIOMobileFramebuffer.cpp).
+	screen {
+		statusbar-leading-shift = <0>;
+		flip-region = <0x2300000>;
 	};
 
 	// The UEFI's framebuffer: 1080 x 2400 at 0x9c000000 (ABL's display reservation), as the 16.5 port's loader
@@ -127,7 +135,7 @@
 	// Left out on purpose, for now:
 	//   storage { }  this phone has no darwin partition: its system image is an Android DSU image (the loader's
 	//                partition "dsu", the kernel's /dev/ufs_dsu)
-	//   thermal { }, screen { }: after the first boot
+	//   thermal { }: after the first boot
 
 	// what this phone's own bootloader answers to `fastboot getvar product` (read 2026-12-12 in ABL): ./bench
 	// starts nothing on a phone that answers another name. The block takes all three keys (tools/boards.py check):
@@ -136,6 +144,6 @@
 	boot {
 		fastboot-product = "alioth";
 		cpus = <7>;                      // core 0 stays with the resident loader (7 cores = 3 small + 4 big)
-		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "bt=2", "touchscreen=1", "fb_hz=120";
+		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "bt=2", "touchscreen=1", "fb_hz=120", "gpu_fair_ms=8";
 	};
 };
