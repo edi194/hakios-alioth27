@@ -44,8 +44,14 @@
 #include "alioth_qrtr.h"
 #include <sys/errno.h>
 #include <sys/kauth.h>
+#include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
+#include <sys/uio.h>
+#include <sys/uio_internal.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <sys/vnode_internal.h>
 #include <stdarg.h>
 #include <vm/memory_types.h>
 #include <vm/vm_kern.h>
@@ -78,14 +84,63 @@ extern void loader_log_putc(char c);
 extern void thread_set_thread_name(thread_t thread, const char *name);
 /* The port's one logger: to the loader's console log and the kernel's while interrupts are on (log.h).
  * The baseband bridge (iokit/Kernel/hakios.alioth_baseband.cpp) and lx_qca6390.inc call it too. */
-void
-hakios_tl(const char *format, ...)
+/*
+ * Firmware for the SDX55: /fw/<name> in the small image (hakios_image_file) or, as mkimage26.py
+ * stages it for MODEM=1, /fw/<name> on the system image's root. The modem thread starts with the
+ * other drivers before init switches to the system volume, so a name not in the RAM disk waits
+ * for the root to come up (the caller loops below).
+ */
+static const uint8_t *
+root_fw_file(const char *name, uint64_t *size)
 {
-	va_list list;
+	char path[96];
+	vfs_context_t context = vfs_context_kernel();
+	vnode_t vnode = NULLVP;
+	struct vnode_attr attributes;
+	uint8_t *data;
+	int left = 0, error;
 
-	va_start(list, format);
-	hakios_vsay(ml_get_interrupts_enabled(), format, list);
-	va_end(list);
+	if (rootvnode == NULLVP) {
+		return NULL;
+	}
+	if ((size_t)snprintf(path, sizeof(path), "/fw/%s", name) >= sizeof(path)) {
+		return NULL;
+	}
+	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+		return NULL;
+	}
+	VATTR_INIT(&attributes);
+	VATTR_WANTED(&attributes, va_data_size);
+	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
+	    attributes.va_data_size > (64u << 20)) {
+		vnode_put(vnode);
+		return NULL;
+	}
+	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
+	if (data == NULL) {
+		vnode_put(vnode);
+		return NULL;
+	}
+	error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+	    vfs_context_ucred(context), &left, vfs_context_proc(context));
+	vnode_put(vnode);
+	if (error != 0 || left != 0) {
+		kfree_data(data, attributes.va_data_size);
+		return NULL;
+	}
+	*size = attributes.va_data_size;
+	return data;
+}
+
+static const uint8_t *
+mdm_fw_file(const char *name, uint64_t *size, int *disk_out)
+{
+	const uint8_t *data = hakios_image_file("fw", name, size, disk_out);
+
+	if (data != NULL) {
+		return data;
+	}
+	return root_fw_file(name, size);
 }
 
 #define MDM_KEPT                (128 * 1024)    /* (48 KB filled up with step 6's repeated service lists, 11-14) */
@@ -1288,7 +1343,7 @@ static bool
 config_load(void)
 {
 	uint64_t size = 0;
-	const char *text = (const char *)hakios_image_file("fw", "sdx55m/sahara.txt", &size, NULL), *end;
+	const char *text = (const char *)mdm_fw_file("sdx55m/sahara.txt", &size, NULL), *end;
 
 	if (text == NULL) {
 		say("mdm: 4: no fw/sdx55m/sahara.txt in the system image (MODEM=1 with ~/hk/fw-modem)\n");
@@ -1340,7 +1395,7 @@ image_named(const char *name, uint64_t *size)
 	char path[64];
 
 	snprintf(path, sizeof(path), "sdx55m/%s", name);
-	return hakios_image_file("fw", path, size, NULL);
+	return mdm_fw_file(path, size, NULL);
 }
 
 static const uint8_t *
@@ -2126,7 +2181,7 @@ tftp_image(const char *rel, uint32_t *size)
 		}
 		snprintf(name, sizeof(name), "mdm/h/%08x", h);
 	}
-	data = hakios_image_file("fw", name, &length, NULL);
+	data = mdm_fw_file(name, &length, NULL);
 	if (data == NULL || length > UINT32_MAX) {
 		return NULL;
 	}
@@ -2476,7 +2531,7 @@ struct alioth_gnss {
 
 static struct alioth_gnss gnss = { .version = 1, .size = sizeof(struct alioth_gnss), .opmode = UINT32_MAX };
 SYSCTL_DECL(_kern_hakios);
-SYSCTL_OPAQUE(_kern_hakios, OID_AUTO, gnss, CTLFLAG_RD | CTLFLAG_LOCKED, &gnss, sizeof(gnss), "S,alioth_gnss",
+SYSCTL_OPAQUE(_kern_hakios, OID_AUTO, alioth_gnss, CTLFLAG_RD | CTLFLAG_LOCKED, &gnss, sizeof(gnss), "S,alioth_gnss",
     "the modem's GNSS: LOC's session, its last position report (raw IEEE bits) and satellites");
 
 /*
@@ -2613,9 +2668,9 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss_seed, CTLTYPE_OPAQUE | CTLFLAG_RW | CTL
 SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss_time, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
     gnss_seed_sysctl, "I", "the network's time for the modem's GNSS (root writes; read: how many were given)");
 
-SYSCTL_PROC(_kern_hakios, OID_AUTO, gnss_xtra, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, gnss_xtra_sysctl,
-    "I", "XTRA predicted orbits for the modem's GNSS: read the state (0 off, 1 waiting, 2 giving, 3 given, 4 refused); "
-    "root writes the file");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, alioth_gnss_xtra, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    gnss_xtra_sysctl, "I", "XTRA predicted orbits for the modem's GNSS: read the state (0 off, 1 waiting, 2 giving, "
+    "3 given, 4 refused); root writes the file");
 
 /*
  * (2026-11-14, the first session: every request accepted, the ENGINE STATE indication said 2 = off and no satellite
@@ -5132,6 +5187,15 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 	}
 	ok = step_pon_find();
 	if (ok && mdm_step >= 4) {
+		/* firmware is /fw/sdx55m in the system image or the small image: wait for the root mount */
+		for (unsigned waited = 0; waited < 300; waited++) {
+			uint64_t fw_size = 0;
+
+			if (mdm_fw_file("sdx55m/sahara.txt", &fw_size, NULL) != NULL) {
+				break;
+			}
+			sleep_ms(100);
+		}
 		ok = images_ready();
 	}
 	for (;;) {
