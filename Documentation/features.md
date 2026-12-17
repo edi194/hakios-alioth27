@@ -34,6 +34,8 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `imu-bmi160` | `pins { }` | `imu { }`: `sda`, `scl`, `interrupt`, `address`, `full-scale`, `mount` | `sensors=1 looks; sensors=2 follows the orientation` |
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+| `bluetooth-qca6390` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-qca6390 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+| `modem-sdx55` | `pins { }`; `clocks { }`; `spmi { }`; `rpmh { }`; `smmu { }`: `modem-stream` | nothing | `mdm_step=1..6 (looks and boots the external SDX55M); mdm_cc=1 with dt_baseband=1 is native CommCenter` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
