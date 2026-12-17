@@ -62,6 +62,7 @@ extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
+extern void hakios_bt_qca6390_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern void hakios_display_quiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
 extern void hakios_thermal_quiesce(void);
@@ -619,6 +620,7 @@ loader_return(void)
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
+	hakios_bt_qca6390_quiesce();   /* the QCA6390 (board/bt_qca6390.c) held in reset, its UART stopped */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */

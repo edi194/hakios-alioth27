@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "touch-ft3658u", "gpu-a660";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "touch-ft3658u", "gpu-a660";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -100,6 +100,13 @@
 		early-pool-mb = <80>;            // one piece of RAM kept before userland, for the PCIe radio's DMA
 	};
 
+	// The QCA6390's Bluetooth on serial engine 6 of QUP wrapper 0 (qupv3_se6_4uart@998000): reset GPIO21, awake
+	// GPIO124; driven by board/bt_qca6390.c with the phone's htbtfw20.tlv/htnv20.bin from fw/bt_image/.
+	bt-qca6390 {
+		serial-engine = <0x00998000>;   // qupv3_se6_4uart: qup_uart@998000
+		wrapper = <0x009c0000>;         // qupv3_0: qcom,wrapper-core
+	};
+
 	// The UEFI's framebuffer: 1080 x 2400 at 0x9c000000 (ABL's display reservation), as the 16.5 port's loader
 	// recognises this phone. munch's package has the same address: the loader tells boards apart by it alone, so a
 	// build never has both packages.
@@ -129,6 +136,6 @@
 	boot {
 		fastboot-product = "alioth";
 		cpus = <7>;                      // core 0 stays with the resident loader (7 cores = 3 small + 4 big)
-		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "touchscreen=1", "fb_hz=120";
+		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "bt=2", "touchscreen=1", "fb_hz=120";
 	};
 };

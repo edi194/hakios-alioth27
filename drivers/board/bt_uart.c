@@ -960,7 +960,9 @@ hakios_bt_uart_init(void)
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN_UART)) {
-		hakios_say("bt-uart: board.dts lists no \"bluetooth-wcn-uart\" feature\n");
+		if (!hakios_board_has(HAKIOS_HAS_BLUETOOTH_WCN6750) && !hakios_board_has(HAKIOS_HAS_BLUETOOTH_QCA6390)) {
+			hakios_say("bt-uart: board.dts lists no \"bluetooth-wcn-uart\" feature\n");
+		}
 		return;
 	}
 	const struct hakios_board *b = hakios_board();
