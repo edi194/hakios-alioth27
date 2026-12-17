@@ -23,7 +23,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | GPU (Adreno 650) | `gpu-a660` / `gpu=1` | Not listed: the A650 needs changes in `board/adreno.c` |
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Sound, modem (SDX55), camera, NFC | | No driver on this branch yet |
-| Wi-Fi (QCA6390, PCIe0 + MHI) | `wifi-wcn6750` / `wifi=1` | Ported on the `wifi-qca6390` branch from the working iOS 16 alioth stack (PCIe/MHI + Linux ath11k); not booted yet (phone disconnected). Needs `fw/qca6390/` from the phone |
+| Wi-Fi (QCA6390, PCIe0 + MHI) | `wifi-wcn6750` / `wifi=1` | Working: PCIe0/MHI bring-up, Linux ath11k firmware load, 2.4/5 GHz scan, WPA2 join with the phone's real MAC; iOS 27 Settings connect works (needs `fw/qca6390/` from the phone) |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 
@@ -83,3 +83,9 @@ random `mac-address-wifi0` identity for the radio. Rebuild the small image with
 (also MHI's own interrupts); default polls. `fw/network` (name then passphrase) is joined automatically
 when present; `wifi_file=0` leaves it unjoined. Diagnostics: `umi_wifi_step=N umi_wifi_return=1` returns
 to the loader after the first N PCIe/MHI steps.
+
+On Darwin 26/27 `apple80211`'s ASSOCIATE request is 656 bytes with 32-bit `mode`/`auth_lower`/`auth_upper`/
+`ssid_length` fields (key at `0x4c`); `ASSOCIATE_RESULT` (21) returns `{version, result}` with `0xffff` meaning
+pending, and `EVENT_ASSOC_DONE` carries the 540-byte join report with `result` at `0x214` and `result_valid` at
+`0x218`. `drivers/board/apple80211.c` handles that layout as well as Darwin 16.5's, so Settings reports a
+successful join.

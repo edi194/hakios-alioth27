@@ -23,7 +23,7 @@ wired up here.
 | --- | --- | --- |
 | 🔊 Audio | Not ported yet (ADSP/audio not enabled on alioth) | ❌ |
 | ♋ Cellular Data | Modem not brought up on this port yet | ❌ |
-| 🛜 Wi-Fi | QCA6390 on PCIe0 + MHI: PCIe/MHI + Linux ath11k ported on the `wifi-qca6390` branch from the working iOS 16 alioth stack; needs the phone's `fw/qca6390/` firmware and a boot test | 🟡 |
+| 🛜 Wi-Fi | QCA6390 on PCIe0 + MHI through Linux ath11k: firmware loads, scans 2.4/5 GHz, joins WPA2 networks with the phone's real MAC, and iOS 27 Settings connects (`wifi=1`; firmware local in `firmware/alioth/fw/qca6390/`) | ✅ |
 | 🔵 Bluetooth | Not ported yet | ❌ |
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
 | 🎆 GPU | Adreno 650 through Arcturus Engine; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
