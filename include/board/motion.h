@@ -76,13 +76,17 @@ struct hakios_qrtr_ops;
 void hakios_ssc_dsp_up(const struct hakios_qrtr_ops *transport);
 /* Before the DSP goes: the streams stopped and the port given back. */
 void hakios_ssc_dsp_down(void);
-/* The sensors' domain on the audio DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
+/* The sensors' domain on the DSP served its files over FastRPC (board/fastrpc.c, boot-arg sensors=1). */
 void hakios_fastrpc_dsp_up(void);
 void hakios_fastrpc_dsp_down(void);
 void hakios_fastrpc_input(const uint8_t *data, uint32_t length);        /* a message on its channel (the link's thread) */
-/* Its channel, "fastrpcglink-apps-dsp" (board/adsp.c). */
+/* Its channel, "fastrpcglink-apps-dsp" (board/adsp.c on the audio DSP, board/slpi.c on the sensor DSP). */
 bool hakios_adsp_fastrpc_open(void);
 int hakios_adsp_fastrpc_send(const void *message, uint32_t length);
+bool hakios_slpi_fastrpc_open(void);
+int hakios_slpi_fastrpc_send(const void *message, uint32_t length);
+const uint8_t *hakios_slpi_fw_file(const char *name, uint64_t *size);     /* /fw/name in the small image or root */
+void hakios_slpi_fw_free(const uint8_t *data, uint64_t size);
 #endif
 
 #endif /* _SYS_HAKIOS_MOTION_H_ */

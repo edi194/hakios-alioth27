@@ -52,6 +52,8 @@ extern void hakios_wifi_stop(void);
 extern void hakios_wifi_quiesce(void);
 extern void hakios_adsp_stop(void);
 extern void hakios_adsp_quiesce(void);
+extern void hakios_slpi_stop(void);
+extern void hakios_slpi_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
@@ -622,6 +624,7 @@ loader_return(void)
 	hakios_bt_wcn6750_quiesce();   /* the WCN6750 (board/bt_wcn6750.c) held in reset, its UART stopped */
 	hakios_bt_qca6390_quiesce();   /* the QCA6390 (board/bt_qca6390.c) held in reset, its UART stopped */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
+	hakios_slpi_quiesce();         /* nor the sensor DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
@@ -752,6 +755,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		hakios_adsp_stop();            /* and the audio DSP */
+		hakios_slpi_stop();            /* and the sensor DSP */
 		hakios_mpss_stop();            /* and the modem */
 	}
 	/*
@@ -822,6 +826,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		hakios_adreno_stop();
 		hakios_wifi_stop();
 		hakios_adsp_stop();
+		hakios_slpi_stop();
 		hakios_mpss_stop();
 		loader_return();
 	}

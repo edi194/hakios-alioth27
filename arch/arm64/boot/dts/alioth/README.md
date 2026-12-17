@@ -25,6 +25,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Sound, modem (SDX55), camera, NFC | | No driver on this branch yet |
 | Wi-Fi (QCA6390, PCIe0 + MHI) | `wifi-wcn6750` / `wifi=1` | Working: PCIe0/MHI bring-up, Linux ath11k firmware load, 2.4/5 GHz scan, WPA2 join with the phone's real MAC; iOS 27 Settings connect works (needs `fw/qca6390/` from the phone) |
 | Bluetooth (QCA6390, QUPv3 SE6 UART) | `bluetooth-qca6390` / `bt=2` | Working: identified (product 0x10, ROM 0x200, SoC 0x400a0200), phone firmware `htbtfw20.tlv`/`htnv20.bin` loaded at 921600 baud, handed to Darwin `bluetoothd`; BlueTool stand-in, kernel control and HCI packets work (needs `fw/bt_image/` from the phone) |
+| Sensors (SLPI / SSC) | `slpi` / `slpi=1 sensors=1` | Working: SLPI booted through TrustZone (image 12, relocatable `slpi.mdt`, carveout `0x88c00000` + `0x2f00000`), GLINK/QRTR up (node 9), FastRPC serves `/fw/sensors` to the sensors domain, QMI service 400 finds LSM6DSO accel/gyro, AK0991x mag, TCS3701 light, pedometer and pickup; orientation, light, steps and raise-to-wake reach Darwin. Proximity is not exposed by SSC |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 
@@ -107,6 +108,27 @@ Firmware is never committed: pull the phone's `htbtfw20.tlv` and `htnv20.bin` in
 for this host at boot: tag 2 is Darwin's loader address, tag 17 matches the chosen UART speed and disables in-band
 sleep, tag 27 disables deep sleep, and tag 161 bit 17 is cleared so the shared QCA6390 Wi-Fi can keep joining 5 GHz
 networks.
+
+## Sensors (SLPI / SSC)
+
+The sensor hub (Qualcomm SSC, QMI service 400) runs on the SLPI, not on the audio DSP, so alioth lists the
+`slpi` feature and `slpi { firmware = "fw"; memory = <0x88c00000>; memory-size = <0x02f00000>; }` in
+`board.dts`; `soc.dtsi` gives the FastRPC stream `sensor-stream = <0x0541 0x0>`. The driver is
+`drivers/board/slpi.c` (booted with `slpi=1`, debug `slpi_step=N`): it loads the phone's relocatable
+`slpi.mdt`/`slpi.b00-b20` into the carveout, creates SMP2P item 430 (`master-kernel` + `sleepstate`) and
+GLINK host queue item 479 in our shared-memory partition, starts the DSP with TrustZone image 12, and
+runs `IPCRTR` (QRTR) and `fastrpcglink-apps-dsp`. `drivers/board/fastrpc.c` serves the sensors'
+protection domain from `/fw/sensors` (the phone's registry, JSON configs and SoC files under
+`firmware/alioth/fw/sensors/`; writes to `temp.json`/`sns_reg_version` are accepted and dropped), and
+`drivers/board/ssc.c` streams the hub's sensors into `kern.hakios.motion`, which backboardd's injected
+motion service turns into HID events and raise-to-wake.
+
+Boot with `slpi=1 sensors=1`. On the phone the log shows `slpi: THE SENSOR DSP IS UP AND LINKED`, the
+FastRPC attach and SMMU stream `0x541`, then the SSC sensors: `lsm6dso` accelerometer (52 Hz) and
+gyroscope, `ak0991x` magnetometer, `tcs3701` ambient light (10 Hz), `pedometer` and `pickup` (XiaoMi).
+The accelerometer/orientation, light and pick-up services reach Darwin (`hakios: motion: ...`,
+`raise to wake`). SSC does not publish a `proximity` sensor on alioth (Android uses a separate ultrasonic
+HAL), so proximity stays unavailable.
 
 ## 120 Hz display and GPU performance
 

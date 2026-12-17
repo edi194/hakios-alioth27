@@ -54,7 +54,7 @@
 		channels = <0x0c600000>;        // "chnls": writes; optional, needed only by the drivers that write to a PMIC
 	};
 
-	// RPMh: for the features "ddr-rpmh", "adsp" and "gpu-a660", and for the part drivers that ask it for a
+	// RPMh: for the features "ddr-rpmh", "adsp", "slpi" and "gpu-a660", and for the part drivers that ask it for a
 	// supply (the touch controllers', the speaker amplifier's, the cameras', Wi-Fi's).
 	rpmh {
 		rsc = <0x18220000>;             // the qcom,rpmh-rsc with qcom,drv-id = <2> (apps_rsc): its reg "drv-2"
@@ -63,7 +63,7 @@
 		cmd-db-size = <0x00020000>;     // ... and size
 	};
 
-	// The way to the SoC's other processors, for the features "adsp" and "wifi-wcn6750".
+	// The way to the SoC's other processors, for the features "adsp", "slpi" and "wifi-wcn6750".
 	ipc {
 		aoss = <0x0c300000>;            // the always-on processor's mailbox: qcom,qmp-mbox (Linux: qcom,aoss-qmp), its reg
 		ipcc = <0x00408000>;            // qcom,ipcc, its reg: what the processors ring each other through
@@ -80,6 +80,7 @@
 		camera-stream = <0x800 0x400>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
 		wifi-stream = <0x1c01 0x0>;     // for "wifi-wcn6750" with radio-model 1: QCA6390 PCIe (alioth's CNSS stream; exact match)
+		sensor-stream = <0x0541 0x0>;    // for "slpi": the SLPI's FastRPC stream (qcom,msm_fastrpc_compute_cb13, iommus <&apps_smmu 0x541 0>)
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 	};
 

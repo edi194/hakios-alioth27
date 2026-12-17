@@ -69,6 +69,8 @@ enum {
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
 	HAKIOS_HAS_BLUETOOTH_QCA6390 = 1u << 23, /* a QCA6390's Bluetooth on serial engine 6 of the first QUP, reset pin 21,
 	                                         * awake pin 124, as alioth has it (board/bt_qca6390.c, board/bt_host.c) */
+	HAKIOS_HAS_SLPI           = 1u << 24,  /* the sensor DSP (SLPI) with the sensor hub (SSC) on it, its registry served
+	                                         * over FastRPC (board/slpi.c, board/fastrpc.c, board/ssc.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -180,7 +182,7 @@ struct hakios_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
+		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], sensor_stream[2];
 	} smmu;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
@@ -360,6 +362,13 @@ struct hakios_board {
 		uint32_t memory_size;           /* how much of it the image may take */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
 	} adsp;
+
+	/* the sensor DSP (board: slpi { }), the SLPI: its image and reserved memory */
+	struct {
+		const char *firmware;           /* the root's directory with the DSP's image (slpi.mdt and its parts) */
+		uint32_t memory;                /* where its reserved memory is */
+		uint32_t memory_size;           /* how much of it the image may take */
+	} slpi;
 
 	/* the microphones' codec (board: mic { }) */
 	struct {

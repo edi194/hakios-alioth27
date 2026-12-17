@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660", "slpi";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -61,6 +61,14 @@
 		// memory = <0x8bb00000>;
 		// memory-size = <0x02500000>;
 	// };
+
+	// The sensor DSP (SLPI), for the feature "slpi": its reserved memory is pil_slpi_region@88c00000 (0x2f00000
+	// bytes); slpi.mdt, slpi.b00-b20 and the sensors registry/configuration are in /fw (firmware/alioth/fw).
+	slpi {
+		firmware = "fw";
+		memory = <0x88c00000>;
+		memory-size = <0x02f00000>;
+	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
 	mic {
@@ -144,6 +152,6 @@
 	boot {
 		fastboot-product = "alioth";
 		cpus = <7>;                      // core 0 stays with the resident loader (7 cores = 3 small + 4 big)
-		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "bt=2", "touchscreen=1", "fb_hz=120", "gpu_fair_ms=8";
+		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "bt=2", "touchscreen=1", "fb_hz=120", "gpu_fair_ms=8", "slpi=1", "sensors=1";
 	};
 };
