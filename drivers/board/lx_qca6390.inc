@@ -2561,13 +2561,9 @@ umi_pcie_write(void *context, uint32_t address, uint32_t value)
 static int
 umi_pcie_power(void *context)
 {
-	int error;
-
 	(void)context;
-	hakios_rpmh_lock();
-	error = umi_rpmh_wifi_power();
-	hakios_rpmh_unlock();
-	return error;
+	/* rh_send_cmds() takes hakios_rsc_lock itself for each request. */
+	return umi_rpmh_wifi_power();
 }
 
 static void
