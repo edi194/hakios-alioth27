@@ -54,6 +54,7 @@ extern void hakios_adsp_stop(void);
 extern void hakios_adsp_quiesce(void);
 extern void hakios_mpss_stop(void);
 extern void hakios_mpss_quiesce(void);
+extern void alioth_mdm_quiesce(void);
 extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
 extern void hakios_imu_quiesce(void);
@@ -623,6 +624,7 @@ loader_return(void)
 	hakios_bt_qca6390_quiesce();   /* the QCA6390 (board/bt_qca6390.c) held in reset, its UART stopped */
 	hakios_adsp_quiesce();         /* nor the audio DSP */
 	hakios_mpss_quiesce();         /* nor the modem */
+	alioth_mdm_quiesce();          /* nor the external SDX55M on PCIe2 (PERST held, SMMU restored) */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */

@@ -34,6 +34,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void alioth_mdm_init(void);              /* bsd/dev/board/alioth_mdm.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -127,6 +128,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_MODEM_SM7325) {
 		hakios_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
+	}
+	if (CONFIG_MODEM_SDX55) {
+		alioth_mdm_init();  /* boot-arg mdm_step=1..6/mdm_cc=1: the external SDX55M on PCIe2 (board feature "modem-sdx55") */
 	}
 
 	/* sound, and the parts that are looked at or switched by hand */

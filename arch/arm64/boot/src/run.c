@@ -203,6 +203,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	int torch_requested = 0;
 	/* "cam=5" there too: the phone's wide camera is Darwin's (bsd/dev/board/camera.c) */
 	int camera_requested = 0;
+	/* "dt_baseband=1" there too: the tree says the phone has a modem (the SDX55, board/alioth_mdm.c) -- see below */
+	int baseband_requested = 0;
+	int baseband_cc = 0;
 	/* (the loader stays for run after run: what the last run's arguments said must not hold for this one) */
 	gamut_p3 = 0;
 	/* a run that does not ask for writes does not get them, whatever an earlier run of this
@@ -220,6 +223,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		baseband_requested |= starts_with(c, "dt_baseband=1") && (c == pi.cmdline || c[-1] == ' ') &&
+		    (c[13] == 0 || c[13] == ' ');
+		{
+			int cc = (starts_with(c, "mdm_cc=1") && (c == pi.cmdline || c[-1] == ' ') && (c[8] == 0 || c[8] == ' ')) ||
+			         (starts_with(c, "pcie2_mhi=2") && (c == pi.cmdline || c[-1] == ' ') && (c[11] == 0 || c[11] == ' '));
+			baseband_cc |= cc;
+			baseband_requested |= cc;
+		}
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "ufs=") && (c == pi.cmdline || c[-1] == ' ') && c[4] >= '1' && c[4] <= '2' &&
 		    (c[5] == 0 || c[5] == ' ')) {
@@ -598,6 +609,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
 	dt_identity(&w, id.product.props, id.product.count, id.product.data);
+	if (baseband_cc) {
+		dt_prop_str(&w, "baseband-chipset", "mav17");
+	}
 	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in
@@ -722,6 +736,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "camera-rear", 1);
 		dt_end(&w);
 	}
+	/*
+	 * With dt_baseband=1 (loader boot-arg, also set by mdm_cc=1/pcie2_mhi=2): the phone has a modem --
+	 * the external SDX55 on PCIe2 (drivers/board/alioth_mdm.c) -- and iOS finds that out from the tree:
+	 * MobileGestalt's HasBaseband/cellular-data, by which Settings shows its Cellular pane, are false
+	 * without a "baseband" node (as on the OnePlus 8 Pro port, the same modem). Here under arm-io and at
+	 * the root, as iOS matches either. Off by default: without it no CommCenter is wanted.
+	 */
+	if (baseband_requested) {
+		static const uint32_t baseband_config[10] = { 250, 500, 18500, 1000, 100, 100, 131, 37, 20, 100 };
+		dt_begin(&w, "baseband");
+		dt_prop_str(&w, "device_type", "baseband");
+		dt_prop_str(&w, "compatible", baseband_cc ? "baseband,n41" : "baseband,sdx55");
+		if (baseband_cc) {
+			dt_prop_u32(&w, "class", 3);
+			dt_prop(&w, "config", baseband_config, sizeof(baseband_config));
+		}
+		dt_end(&w);
+	}
 	dt_begin(&w, "gic");
 	dt_prop_str(&w, "device_type", "interrupt-controller");
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
@@ -745,6 +777,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	dt_end(&w);
 
+	if (baseband_requested) {
+		static const uint32_t baseband_config[10] = { 250, 500, 18500, 1000, 100, 100, 131, 37, 20, 100 };
+		dt_begin(&w, "baseband");               /* (and in arm-io: iOS matches either) */
+		dt_prop_str(&w, "device_type", "baseband");
+		dt_prop_str(&w, "compatible", baseband_cc ? "baseband,n41" : "baseband,sdx55");
+		if (baseband_cc) {
+			dt_prop_u32(&w, "class", 3);
+			dt_prop(&w, "config", baseband_config, sizeof(baseband_config));
+		}
+		dt_end(&w);
+	}
 	dt_end(&w);
 
 	if (w.overflow) {

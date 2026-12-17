@@ -70,6 +70,8 @@ enum {
 	HAKIOS_HAS_BLUETOOTH_QCA6390 = 1u << 23, /* a QCA6390's Bluetooth on serial engine 6 of the first QUP, reset pin 21,
 	                                         * awake pin 124, as alioth has it (board/bt_qca6390.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
+	HAKIOS_HAS_MODEM_SDX55   = 1u << 24,  /* an external SDX55M modem on PCIe2, its SMMU stream and MHI/QRTR
+	                                         * (board/alioth_mdm.c, board/alioth_mhi.c, board/sdx55) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -180,7 +182,7 @@ struct hakios_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2];
+		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], modem_stream[2];
 	} smmu;
 
 	/* the camera subsystem's blocks (soc: camera { }) */

@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660", "modem-sdx55";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -107,6 +107,12 @@
 		wrapper = <0x009c0000>;         // qupv3_0: qcom,wrapper-core
 	};
 
+	// The external SDX55M modem on PCIe2 (feature "modem-sdx55"; drivers/board/alioth_mdm.c, alioth_mhi.c): its
+	// PCIe2 host bridge/PHY, PMX55 PON block on SPMI slave 8, TLMM pins (MDM2AP_ERRFATAL 1, MDM2AP_STATUS 3,
+	// AP2MDM_STATUS 56, AP2MDM_ERRFATAL 57, PERST 85, CLKREQ 86, WAKE 87), MHI channels and SMMU stream 0x1d01
+	// (soc.dtsi smmu modem-stream) are the port's fixed alioth addresses. Off unless a boot-arg starts it:
+	// mdm_step=1..6 with the staged firmware (fw/sdx55m, never in a shared image), or mdm_cc=1 + dt_baseband=1
+	// for the native CommCenter/AppleBaseband bridge with Mav17 baseband firmware and the CommCenter job.
 	// The panel's readout is command-mode: display-scan follows its tearing-effect counters on INTF1, and
 	// screen { } gives the firmware's framebuffer reservation (cont_splash_region, 0x9c000000 + 0x2300000)
 	// for frames shown by address (fb_flip/fb_scanout, MiniIOMobileFramebuffer.cpp).
