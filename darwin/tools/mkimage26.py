@@ -514,6 +514,93 @@ def modem_firmware():
     print(f'mkimage26: the modem\'s firmware as /fw ({size / 1e6:.0f} MB)')
 
 
+def sdx55_modem_firmware():
+    """
+    External SDX55M modem firmware for the native CommCenter/AppleBaseband path on alioth
+    (drivers/board/alioth_mdm.c, board/alioth_baseband.cpp; boot-arg mdm_cc=1 with
+    loader boot-arg dt_baseband=1). SDX55_FW=DIR (or MODEM=1 with firmware/BOARD/modem)
+    is the private staging directory made by tools/pull-modem-fw.sh:
+
+        sdx55m/      the phone's /vendor/firmware_mnt/image/sdx55m files (sbl1.mbn ...)
+        parts/       mdm1m9kefs1.img, ... (EFS/DDR/MSADP; holds the IMEI -- never commit)
+        mdm/         TFTP /readonly/firmware/image files (modem_pr, *.jsn), direct/hashed
+        baseband/Mav17/   Apple's baseband firmware extracted from the iOS IPSW (.bbfw unpacked)
+        sahara.txt   default: tools/sdx55m-sahara.txt
+
+    Each goes into the system image's /fw/sdx55m, /fw/mdm (the kernel reads it from the ramdisk
+    via hakios_image_file()) and /usr/local/standalone/firmware/Baseband/Mav17 (+ the preboot
+    manifest-hash alias BBUpdater checks). Nothing here is published or committed.
+    """
+    src = os.environ.get('SDX55_FW')
+    if not src and os.environ.get('MODEM') == '1':
+        cand = os.path.join(REPO, 'firmware', os.environ.get('BOARD', 'alioth'), 'modem')
+        if os.path.isdir(cand):
+            src = cand
+    if not src:
+        return
+    sdx = os.path.join(src, 'sdx55m')
+    if not os.path.isfile(os.path.join(sdx, 'sbl1.mbn')):
+        raise SystemExit(f'mkimage26: SDX55_FW={src} has no sdx55m/sbl1.mbn (run tools/pull-modem-fw.sh pull)')
+    dst = os.path.join(WORK, 'fw', 'sdx55m')
+    os.makedirs(dst, exist_ok=True)
+    count = 0
+    for name in sorted(os.listdir(sdx)):
+        p = os.path.join(sdx, name)
+        if os.path.isfile(p):
+            shutil.copy2(p, os.path.join(dst, name))
+            count += 1
+    parts = os.path.join(src, 'parts')
+    if os.path.isdir(parts):
+        for name in sorted(os.listdir(parts)):
+            p = os.path.join(parts, name)
+            if os.path.isfile(p):
+                shutil.copy2(p, os.path.join(dst, name))
+                count += 1
+    sahara = os.path.join(src, 'sahara.txt')
+    if not os.path.isfile(sahara):
+        sahara = os.path.join(REPO, 'tools', 'sdx55m-sahara.txt')
+    if os.path.isfile(sahara):
+        shutil.copy2(sahara, os.path.join(dst, 'sahara.txt'))
+    mdm = os.path.join(src, 'mdm')
+    mdm_count = 0
+    if os.path.isdir(mdm):
+        mdst = os.path.join(WORK, 'fw', 'mdm')
+        shutil.copytree(mdm, mdst, dirs_exist_ok=True)
+        mdm_count = sum(len(f) for _, _, f in os.walk(mdst))
+    print(f'mkimage26: SDX55M modem firmware /fw/sdx55m ({count} files) and /fw/mdm ({mdm_count} files)')
+    bb = os.environ.get('BASEBAND_FW') or os.path.join(src, 'baseband', 'Mav17')
+    if not os.path.isdir(bb):
+        if os.environ.get('MODEM') == '1':
+            print(f'mkimage26: no Mav17 baseband firmware in {bb}; CommCenter/ABM needs it (pull-modem-fw.sh unpack-baseband)', file=sys.stderr)
+        return
+    if not os.path.isfile(os.path.join(bb, 'Info.plist')) or not any(n.endswith('.mbn') for n in os.listdir(bb)):
+        raise SystemExit(f'mkimage26: {bb} lacks Info.plist or .mbn images (Mav17; BBUpdater would declare the baseband dead)')
+    bdst = os.path.join(WORK, 'usr/local/standalone/firmware/Baseband/Mav17')
+    os.makedirs(bdst, exist_ok=True)
+    for name in sorted(os.listdir(bb)):
+        p = os.path.join(bb, name)
+        if os.path.isfile(p):
+            shutil.copy2(p, os.path.join(bdst, name))
+    # BBUpdater also checks /private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav17;
+    # the loader reports the fixed 48-byte "redwood" hash (arch/arm64/boot/src/unit.c, old alioth port).
+    bb_hash = '726564776F6F64' + '0' * 82
+    bb_hash_lc = bb_hash.lower()
+    pdst = os.path.join(WORK, 'private/preboot', bb_hash, 'usr/local/standalone/firmware/Baseband/Mav17')
+    os.makedirs(pdst, exist_ok=True)
+    for name in sorted(os.listdir(bdst)):
+        s, d = os.path.join(bdst, name), os.path.join(pdst, name)
+        if os.path.isfile(s) and not os.path.lexists(d):
+            try:
+                os.link(s, d)
+            except OSError:
+                shutil.copy2(s, d)
+    if bb_hash != bb_hash_lc:
+        link = os.path.join(WORK, 'private/preboot', bb_hash_lc)
+        if not os.path.lexists(link):
+            os.symlink(bb_hash, link)
+    print(f'mkimage26: Mav17 baseband firmware as /usr/local/standalone/firmware/Baseband/Mav17 ({len(os.listdir(bdst))} files)')
+
+
 def angels_placed():
     """
     The names of the jobs that are launch angels (System/Library/LaunchAngels of the IPSW), which go back to that
@@ -653,6 +740,7 @@ def main():
     if not minimal:
         package_prefix()
         modem_firmware()
+        sdx55_modem_firmware()
     for name in sorted(os.listdir(CACHE)):
         if name.endswith(('.symbols', '.atlas')):
             continue

@@ -337,8 +337,12 @@ for label in labels:
         if os.environ.get(name):
             job.setdefault('EnvironmentVariables', {})[name] = os.environ[name]
     # a job that is named is wanted, whatever hardware it says it is for: wifid's asks for a node "wlan" in the
-    # device tree, which the loader's tree does not have yet
-    job.pop('_LimitLoadToDeviceTree', None)
+    # device tree, which the loader's tree does not have yet. The exception is CommCenter's baseband gate when
+    # the native external-modem path is enabled (root26-darwin.sh MODEM=1/COMMCENTER=1): keep it so launchd
+    # starts CommCenter only with the loader's dt_baseband=1 (mdm_cc=1) tree, leaving a plain boot as before.
+    if not (os.environ.get('MODEM') == '1' or os.environ.get('COMMCENTER') == '1') or \
+            job.get('_LimitLoadToDeviceTree') != 'baseband':
+        job.pop('_LimitLoadToDeviceTree', None)
     # Darwin 26: launchd refuses to import a job that names a conclave unless it trusts the job, and a job of
     # ours is not one it trusts -- backboardd's and SpringBoard's were turned away ("_Conclave can only be
     # set on trusted services")

@@ -1,0 +1,27 @@
+# The external SDX55M's images for drivers/board/alioth_mdm.c (steps 4 and 5), staged as
+# /fw/sdx55m/sahara.txt in the system image beside these files (tools/pull-modem-fw.sh pull;
+# never in a shared image: the EFS partition copies hold the phone's IMEI).
+# "bhi FILE": what the modem's boot ROM is given through BHI. "ID FILE": what its SBL may ask
+# for over Sahara, from Android's /vendor/lib64/libmdmimgload.so, table for SDX55M
+# (the validated iOS 16.5 alioth port, xiongnemo/hakios-alioth devices/redmi-k40/sdx55m-sahara.txt).
+bhi sbl1.mbn
+21 sbl1.mbn
+37 multi_image.mbn
+# (Android's table says xbl_config.elf; the phone has the file as xbl_cfg.elf)
+38 xbl_cfg.elf
+36 multi_image_qti.mbn
+41 devcfg.mbn
+25 tz.mbn
+23 aop.mbn
+8 qdsp6sw.mbn
+6 apps.mbn
+# the modem's file systems and its DDR training: copies of the partitions, never written back
+16 mdm1m9kefs1.img
+17 mdm1m9kefs2.img
+20 mdm1m9kefs3.img
+29 acdb.mbn
+34 mdmddr.img
+# (the other SDX55 table has the partition msadp here: msadp.img)
+40 apdp.mbn
+33 hyp.mbn
+42 sec.elf
