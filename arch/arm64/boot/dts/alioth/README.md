@@ -124,10 +124,14 @@ window-server path), and paces both the panel and the user-space refresh from th
 `gpu_fair_ms=8` and a 587 MHz A650 OPP (`gpu { default-speed = <5>; }`) are in the default boot arguments.
 The Vsync thread call uses zero leeway with `THREAD_CALL_DELAY_SYS_CRITICAL`.
 
-GPU clock note: the current driver sends one `HFI_GX_BW_PERF_VOTE` at bring-up and holds that speed; it has no
-runtime load governor. Research on the Adreno 650 GMU interface shows a fixed 587 MHz is not required for
-function and is wasteful at idle; a boost-on-load / idle-downclock policy (or thermal cap) is the next tuning
-step, with `adreno_speed=N` available for static experiments.
+GPU clock scaling: `drivers/board/adreno.c` starts the GMU at 587 MHz, then samples completed 3D-core work
+ticks every 100 ms and sends quiet runtime `HFI_GX_BW_PERF_VOTE` updates through `HakiosGPUTick()`
+(`drivers/iokit/BoardGPU.cpp`). Idle (500 ms of <5% busy) drops directly to 305 MHz; an interaction sample
+of >=15% busy raises it to the ~490 MHz floor; >=65% busy boosts to 587 MHz, and the active level is held while
+the GPU is busy. `adreno_dcvs=0` disables the governor and `adreno_speed=N` selects a fixed OPP
+(1 = 305 MHz ... 5 = 587 MHz); the minute GPU line reports the current level and changes. On the phone the
+log shows idle settling at 305 MHz and taps/swipes boosting 305 -> 490 -> 587 MHz while 120 Hz frames keep
+arriving without underruns.
 
 The Arcturus shader seed cache can be collected without SSH: boot with `out_mb=64`, let `/hakios/bin/to_bench`
 copy `/private/var/db/arcturus-engine-cache/501` (etc.) into `/dev/hakios-out`, stop the kernel so it returns
