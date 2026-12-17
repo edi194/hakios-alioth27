@@ -14,7 +14,7 @@ Home screen on the phone (1080x2400 panel), drawn by the Adreno 650 through Arct
 
 <img src="docs/alioth27-home-battery.png" width="360" alt="iOS 27.2 home screen on alioth (Adreno 650, Metal)">
 
-## Hardware support (2026-12-16)
+## Hardware support (2026-12-17)
 
 What this alioth port actually enables today. A driver existing for another HakiOS phone does not mean it is
 wired up here.
@@ -24,7 +24,7 @@ wired up here.
 | 🔊 Audio | Not ported yet (ADSP/audio not enabled on alioth) | ❌ |
 | ♋ Cellular Data | Modem not brought up on this port yet | ❌ |
 | 🛜 Wi-Fi | QCA6390 on PCIe0 + MHI through Linux ath11k: firmware loads, scans 2.4/5 GHz, joins WPA2 networks with the phone's real MAC, and iOS 27 Settings connects (`wifi=1`; firmware local in `firmware/alioth/fw/qca6390/`) | ✅ |
-| 🔵 Bluetooth | Not ported yet | ❌ |
+| 🔵 Bluetooth | QCA6390 Bluetooth on QUPv3 SE6 UART: controller identified, phone firmware (`htbtfw20.tlv`/`htnv20.bin`) loaded at 921600 baud, handed to Darwin `bluetoothd` with HCI traffic flowing (`bt=2`; firmware local in `firmware/alioth/fw/bt_image/`) | ✅ |
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
 | 🎆 GPU | Adreno 650 through Arcturus Engine; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
 | 🖥️ Display | 1080x2400 panel; presenter scanout at 120 Hz with `fb_hz=120` | ✅ |

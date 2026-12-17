@@ -22,6 +22,12 @@ struct board_bt_controller {
 	void (*kick)(void);
 };
 
+/* kern.hakios.bt_state (board/bt_host.c), what the board's Bluetooth driver has done with the controller: 0 nothing
+ * (bt=0, or another board), 1 its bring-up under way, 2 it is Darwin's (bluetoothd may open it), 3 identified only
+ * (bt=1), -1 its bring-up failed and it is powered down. Read by BlueTool's stand-in
+ * (darwin/userland/inject_bluetool.c). */
+extern int hakios_bt_state;
+
 /* The Darwin side made, and a thread carrying packets for good: 0, or an errno (nothing is made then) */
 int board_bt_start(const struct board_bt_controller *controller);
 
@@ -33,5 +39,10 @@ void board_bt_unpublish(void);
  * end, the controller powered down */
 void hakios_bt_wcn6750_init(void);
 void hakios_bt_wcn6750_quiesce(void);
+
+/* boot-arg bt=N: the QCA6390 wired as the board's feature "bluetooth-qca6390" says (board/bt_qca6390.c); quiesce at the
+ * run's end */
+void hakios_bt_qca6390_init(void);
+void hakios_bt_qca6390_quiesce(void);
 
 #endif /* _SYS_BOARD_BT_H */

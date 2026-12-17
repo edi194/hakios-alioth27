@@ -79,6 +79,12 @@ SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, bt_trace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, trace_sysctl, "I",
     "Bluetooth: the next N packets between bluetoothd and the controller said in the log (advertising reports left out)");
 
+/* kern.hakios.bt_state: what the board's Bluetooth driver (board/bt_wcn6750.c, board/bt_qca6390.c) has done with its
+ * controller; the drivers set it (include/board/bt.h) and BlueTool's stand-in reads it. */
+int hakios_bt_state;
+SYSCTL_INT(_kern_hakios, OID_AUTO, bt_state, CTLFLAG_RD | CTLFLAG_LOCKED, &hakios_bt_state, 0,
+    "the Bluetooth controller: 0 none, 1 coming up, 2 Darwin's, 3 identified only, -1 failed");
+
 /* a packet's head in the log, while bt_trace lasts: > to the controller, < from it, = answered here, ~ sent in its place */
 static void
 trace_packet(char way, const uint8_t *p, unsigned n)

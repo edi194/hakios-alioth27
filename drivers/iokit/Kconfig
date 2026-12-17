@@ -18,7 +18,7 @@ config IOKIT_GPU
 	  driver is.
 
 config IOKIT_BLUETOOTH
-	def_bool BT_WCN_UART || BT_WCN6750
+	def_bool BT_WCN_UART || BT_WCN6750 || BT_QCA6390
 	help
 	  The registry entry bluetoothd looks for (BoardBluetooth.cpp): there when the Bluetooth driver is.
 

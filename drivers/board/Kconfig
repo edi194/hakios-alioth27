@@ -304,6 +304,16 @@ config BT_WCN6750
 	  board/bt_host.c, the board's "bluetooth-wcn6750", bt=). What ran on the phone; bt_uart.c takes the wiring from
 	  the board instead.
 
+config BT_QCA6390
+	bool "A QCA6390's Bluetooth wired as alioth has it, and Darwin's side of it"
+	default y
+	select QCOM_TLMM
+	select QCOM_RPMH
+	help
+	  The QCA6390 on serial engine 6 of the first QUP (0x998000), reset on GPIO21, awake on GPIO124: powered through
+	  the UMI RPMh rails, given htbtfw20.tlv/htnv20.bin, its in-band sleep answered, then handed to bluetoothd
+	  (board/bt_qca6390.c, board/bt_host.c, the board's "bluetooth-qca6390", bt=).
+
 endmenu
 
 menu "The emulator (QEMU)"

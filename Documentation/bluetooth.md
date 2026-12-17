@@ -2,7 +2,8 @@
 
 Bluetooth for Darwin on a Qualcomm phone whose controller is on a UART of the SoC (a WCN6750 and its kind): the
 controller powered, identified and given its firmware by the kernel, then handed to Darwin's own bluetoothd, which takes
-it for one of Apple's. Kernel: `drivers/board/bt_uart.c` (the controller), `bt_host.c` (what bluetoothd opens),
+it for one of Apple's. Kernel: `drivers/board/bt_uart.c` (a controller taking its wiring from the board),
+`bt_wcn6750.c` and `bt_qca6390.c` (redwood's WCN6750 and alioth's QCA6390), `bt_host.c` (what bluetoothd opens),
 `bt_hci.h`, `bt_qca.h`, `bt_queue.h` (the parts that are plain data), `drivers/iokit/BoardBluetooth.cpp` (the service).
 On redwood the WCN6750 runs through its own driver, `bt_wcn6750.c` (below), with this `bt_host.c`: there it pairs keyboards and game controllers.
 
@@ -136,6 +137,22 @@ never opens a channel (`bt_host_test.c`).
   runs as on a phone, and what Apple's own driver asks of it, is to be seen before this is narrowed.
 - /dev/btwake and its fellows do nothing: bluetoothd opens and writes to them, and nothing is behind them. What it
   writes is said in the log (`bt: bluetoothd wrote N bytes to /dev/btreset, the first ..`), the first forty times.
+
+## The QCA6390 as alioth has it (`bt_qca6390.c`)
+
+alioth's Bluetooth is the QCA6390's own half of its Wi-Fi chip, on serial engine 6 of the first QUP
+(`0x00998000`, wrapper `0x009c0000`), pins 16-19 as UART function 1, CTS/RFR flow control, SPI 607; reset on
+GPIO21 and awake on GPIO124. The board lists feature `bluetooth-qca6390` and `bt-qca6390 { }`; boot argument
+`bt=2`. Its supplies are shared with the QCA6390 Wi-Fi and voted through `board/lx_qca6390.inc`
+(`umi_rpmh_bluetooth_power()`: smpa6 950 mV, smpa5 1900 mV, smpc8 1350 mV, ldoa16 3025 mV).
+
+The driver asks `EDL_PATCH_GETVER` (`0xfc00`/`0x19`) at 115200 baud, switches to 921600 baud with `0xfc48`
+(`bt_baud=115200` stays at the ROM speed), sends `fw/bt_image/htbtfw20.tlv` (TLV patch, download mode 3: only
+the last segment is answered) and `htnv20.bin` (NVM made fit: tag 2 Darwin's address, tag 17 the UART's speed and
+in-band sleep off, tag 27 deep sleep off, tag 161 bit 17 cleared for the shared Wi-Fi), disables controller logging
+(`0xfc17`), sends `HCI_Reset` and hands the UART to `bt_host.c` / `bluetoothd`. On the phone the firmware load
+takes about 2.4 s at 921600 baud; `bluetoothd` attaches over `com.apple.uart.sk.bluetooth` and HCI packets,
+including the in-band sleep `SLEEP_IND`/`WAKE_IND` handshake, flow.
 
 ## The WCN6750 as redwood has it (`bt_wcn6750.c`)
 

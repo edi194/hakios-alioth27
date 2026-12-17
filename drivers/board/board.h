@@ -67,6 +67,8 @@ enum {
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_BLUETOOTH_QCA6390 = 1u << 23, /* a QCA6390's Bluetooth on serial engine 6 of the first QUP, reset pin 21,
+	                                         * awake pin 124, as alioth has it (board/bt_qca6390.c, board/bt_host.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -318,6 +320,12 @@ struct hakios_board {
 	struct {
 		uint32_t serial_engine, wrapper;
 	} bt_wcn6750;
+
+	/* a QCA6390's Bluetooth wired as alioth's (board: bt-qca6390 { }, feature "bluetooth-qca6390"): its UART's serial
+	 * engine and that engine's QUP wrapper */
+	struct {
+		uint32_t serial_engine, wrapper;
+	} bt_qca6390;
 
 	/* the speaker's two amplifiers (board: speaker { }): the I2C bus they share and what tells them apart */
 	struct {

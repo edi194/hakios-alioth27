@@ -24,6 +24,7 @@ UEFI is started with `fastboot boot`, everything runs from RAM, and a reboot bri
 | Storage, system image | `ufs=2` | Not tried; the system image is meant to be an Android DSU image (the loader's `dsu` partition) |
 | Sound, modem (SDX55), camera, NFC | | No driver on this branch yet |
 | Wi-Fi (QCA6390, PCIe0 + MHI) | `wifi-wcn6750` / `wifi=1` | Working: PCIe0/MHI bring-up, Linux ath11k firmware load, 2.4/5 GHz scan, WPA2 join with the phone's real MAC; iOS 27 Settings connect works (needs `fw/qca6390/` from the phone) |
+| Bluetooth (QCA6390, QUPv3 SE6 UART) | `bluetooth-qca6390` / `bt=2` | Working: identified (product 0x10, ROM 0x200, SoC 0x400a0200), phone firmware `htbtfw20.tlv`/`htnv20.bin` loaded at 921600 baud, handed to Darwin `bluetoothd`; BlueTool stand-in, kernel control and HCI packets work (needs `fw/bt_image/` from the phone) |
 
 `tools/boards.py status alioth` lists every feature with what it still needs.
 
@@ -89,3 +90,20 @@ On Darwin 26/27 `apple80211`'s ASSOCIATE request is 656 bytes with 32-bit `mode`
 pending, and `EVENT_ASSOC_DONE` carries the 540-byte join report with `result` at `0x214` and `result_valid` at
 `0x218`. `drivers/board/apple80211.c` handles that layout as well as Darwin 16.5's, so Settings reports a
 successful join.
+
+## Bluetooth (QCA6390)
+
+The QCA6390's Bluetooth half is on serial engine 6 of QUPv3 (`0x00998000`, wrapper `0x009c0000`) as
+`bt-qca6390 { serial-engine = <0x00998000>; wrapper = <0x009c0000>; }` in `board.dts`, with board feature
+`bluetooth-qca6390`. The driver is `drivers/board/bt_qca6390.c`: it enables the shared QUPv3 clocks, votes the
+shared RPMh rails through `umi_rpmh_bluetooth_power()` in `lx_qca6390.inc`, resets the controller with GPIO21 and
+raises awake GPIO124, asks the ROM version at 115200 baud, switches the UART to 921600 baud (unless
+`bt_baud=115200`), sends the phone's TLV patch and NVM, disables controller logging, issues HCI_Reset and hands the
+controller to Darwin's `bluetoothd` via `bt_host.c`. Boot argument `bt=2`; `bt=-1` only reads the hardware state and
+`bt=1` identifies the controller.
+
+Firmware is never committed: pull the phone's `htbtfw20.tlv` and `htnv20.bin` into
+`firmware/alioth/fw/bt_image/` (the small image copies `firmware/alioth/fw` to `/hakios/fw`). The NVM is made fit
+for this host at boot: tag 2 is Darwin's loader address, tag 17 matches the chosen UART speed and disables in-band
+sleep, tag 27 disables deep sleep, and tag 161 bit 17 is cleared so the shared QCA6390 Wi-Fi can keep joining 5 GHz
+networks.
