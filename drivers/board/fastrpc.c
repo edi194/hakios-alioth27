@@ -1,6 +1,7 @@
 /*
- * FastRPC with the audio DSP's sensors domain: what Android's sscrpcd ("sscrpcd sensorspd") does, so that the sensor
- * hub (board/ssc.c) has its registry and finds its sensors.
+ * FastRPC with the sensor DSP's sensors domain: what Android's sscrpcd ("sscrpcd sensorspd") does, so that the sensor
+ * hub (board/ssc.c) has its registry and finds its sensors. The DSP is the audio DSP on most boards and the SLPI on
+ * alioth (board/slpi.c; its FastRPC stream is 0x541 instead of 0x1803).
  * Boot-arg sensors=1 (with adsp=1): the domain served, and with it the hub's registry and its chips' configuration.
  *
  * The hub runs in a protection domain of its own on the audio DSP ("sensorspd", static: the DSP starts it). What it
@@ -44,6 +45,7 @@
 #include <sys/systm.h>
 #include <sys/board/audio.h>
 #include <sys/board/motion.h>
+#include "board.h"
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>
 
@@ -83,7 +85,42 @@ sleep_ms(uint32_t ms)
 	delay_for_interval(ms, NSEC_PER_MSEC);
 }
 
-/* ---- the DSP's view of our memory: stream 0x1803 of the SMMU (board/sound.c's way, for another stream) ---- */
+/* Which DSP the sensors' domain runs on: the SLPI on alioth (board/slpi.c), the audio DSP elsewhere (board/adsp.c). */
+static bool
+sensor_dsp_slpi(void)
+{
+	return hakios_board_has(HAKIOS_HAS_SLPI);
+}
+
+static bool
+sensor_dsp_fastrpc_open(void)
+{
+	return sensor_dsp_slpi() ? hakios_slpi_fastrpc_open() : hakios_adsp_fastrpc_open();
+}
+
+static int
+sensor_dsp_fastrpc_send(const void *message, uint32_t length)
+{
+	return sensor_dsp_slpi() ? hakios_slpi_fastrpc_send(message, length) : hakios_adsp_fastrpc_send(message, length);
+}
+
+static const uint8_t *
+sensor_dsp_fw_file(const char *name, uint64_t *size)
+{
+	return sensor_dsp_slpi() ? hakios_slpi_fw_file(name, size) : hakios_adsp_fw_file(name, size);
+}
+
+static void
+sensor_dsp_fw_free(const uint8_t *data, uint64_t size)
+{
+	if (sensor_dsp_slpi()) {
+		hakios_slpi_fw_free(data, size);
+	} else {
+		hakios_adsp_fw_free(data, size);
+	}
+}
+
+/* ---- the DSP's view of our memory: stream 0x1803 (or the SLPI's 0x541) of the SMMU (board/sound.c's way) ---- */
 
 struct block {
 	const char *name;
@@ -152,24 +189,62 @@ put(struct block *b, uint32_t offset, uint32_t value)
 #define SMMU_FSR_ALL            0xc00001fe
 #define PTE                     (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)       /* as board/sound.c's */
 
-#define FRPC_STREAM             0x1803
-#define FRPC_STREAM_BITS        (3ull << 32)    /* the stream's low bits (0x1803 & 0xf), where the DSP takes them from */
-#define FRPC_ADDRESSES          0x40000000ull   /* where our memory is in the stream's space */
+static uint32_t frpc_stream = 0x1803;           /* the DSP's SMMU stream: 0x1803 on the audio DSP, 0x541 on the SLPI */
+static uint64_t frpc_stream_bits = 3ull << 32;  /* the stream's low bits (stream & 0xf), where the DSP takes them from */
+static uint64_t frpc_addresses = 0x40000000ull; /* where our memory is in the stream's space (SLPI: 0x80000000) */
 #define POOL_PAGES              1024            /* 4 MB: the calls' arguments, and what the DSP asks for */
 #define CALL_BYTES              (512 * 1024)    /* the first of it: one call's arguments at a time */
 
 static struct {
-	bool found, on;
+	bool found, on, reclaimed;
 	uint32_t page, pages, match, context, old_smr, old_s2cr, old_sctlr;
+	uint32_t old_tcr2, old_tcr, old_mair0, old_mair1;
+	uint64_t old_ttbr0, old_ttbr1;
 	vm_offset_t tables;             /* the root, one of the second level, POOL_PAGES / 512 of the third */
 } space;
 static vm_offset_t pool;                /* POOL_PAGES of ours */
 static uint32_t pool_used = CALL_BYTES; /* what apps_mem has given the DSP, behind the calls' part */
 
+static void
+space_context_save(void)
+{
+	space.old_sctlr = get(&apps_smmu_context, SMMU_CB_SCTLR);
+	space.old_tcr2 = get(&apps_smmu_context, SMMU_CB_TCR2);
+	space.old_tcr = get(&apps_smmu_context, SMMU_CB_TCR);
+	space.old_ttbr0 = (uint64_t)get(&apps_smmu_context, SMMU_CB_TTBR0 + 4) << 32 | get(&apps_smmu_context, SMMU_CB_TTBR0);
+	space.old_ttbr1 = (uint64_t)get(&apps_smmu_context, SMMU_CB_TTBR1 + 4) << 32 | get(&apps_smmu_context, SMMU_CB_TTBR1);
+	space.old_mair0 = get(&apps_smmu_context, SMMU_CB_MAIR0);
+	space.old_mair1 = get(&apps_smmu_context, SMMU_CB_MAIR1);
+}
+
+static void
+space_context_restore(void)
+{
+	put(&apps_smmu_context, SMMU_CB_SCTLR, 0);
+	put(&apps_smmu_context, SMMU_CB_TLBIASID, space.context);
+	put(&apps_smmu_context, SMMU_CB_TLBSYNC, 1);
+	for (unsigned ms = 0; get(&apps_smmu_context, SMMU_CB_TLBSTATUS) & 1; ms++) {
+		if (ms == 100) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	put(&apps_smmu_context, SMMU_CB_TCR2, space.old_tcr2);
+	put(&apps_smmu_context, SMMU_CB_TCR, space.old_tcr);
+	put(&apps_smmu_context, SMMU_CB_TTBR0, (uint32_t)space.old_ttbr0);
+	put(&apps_smmu_context, SMMU_CB_TTBR0 + 4, (uint32_t)(space.old_ttbr0 >> 32));
+	put(&apps_smmu_context, SMMU_CB_TTBR1, (uint32_t)space.old_ttbr1);
+	put(&apps_smmu_context, SMMU_CB_TTBR1 + 4, (uint32_t)(space.old_ttbr1 >> 32));
+	put(&apps_smmu_context, SMMU_CB_MAIR0, space.old_mair0);
+	put(&apps_smmu_context, SMMU_CB_MAIR1, space.old_mair1);
+	put(&apps_smmu_context, SMMU_CB_SCTLR, space.old_sctlr);
+}
+
 static bool
 space_find(void)
 {
 	bool used[256] = { false };
+	uint32_t context_users[256] = { 0 }, covered = 0, covered_match = ~0u, covered_smr = 0, covered_s2cr = 0;
 	uint32_t scr0 = get(&apps_smmu, SMMU_SCR0), idr0 = get(&apps_smmu, SMMU_IDR0), idr1 = get(&apps_smmu, SMMU_IDR1);
 	uint32_t matches = idr0 & 0xff, contexts = idr1 & 0xff;
 
@@ -190,16 +265,50 @@ space_find(void)
 
 		if (smr >> 31) {
 			used[s2cr & 0xff] = true;
-			if (((stream ^ FRPC_STREAM) & ~mask) == 0) {
-				tell("fastrpc: match register %u covers stream %#x already (stream %#x mask %#x, s2cr %#x): it is "
-				    "somebody's, and is left alone\n", n, FRPC_STREAM, stream, mask, s2cr);
-				return false;
+			if ((s2cr >> 16 & 3) == 0) {
+				context_users[s2cr & 0xff]++;
+			}
+			if (((stream ^ frpc_stream) & ~mask) == 0) {
+				covered++;
+				covered_match = n;
+				covered_smr = smr;
+				covered_s2cr = s2cr;
 			}
 		} else if (space.match == ~0u) {
 			space.match = n;
 			space.old_smr = smr;
 			space.old_s2cr = s2cr;
 		}
+	}
+	if (covered) {
+		uint32_t kind = covered_s2cr >> 16 & 3, context = covered_s2cr & 0xff;
+
+		if (covered != 1) {
+			tell("fastrpc: %u match registers cover stream %#x: ambiguous, left alone\n", covered, frpc_stream);
+			return false;
+		}
+		if (kind == 1) {
+			tell("fastrpc: stream %#x is already let through untranslated by the boot chain; not supported\n", frpc_stream);
+			return false;
+		}
+		/* (a kernel before this one, on its way back after a panic, may have left ours set) */
+		if (kind != 0 || (covered_smr & 0x7fff) != frpc_stream || (covered_smr >> 16 & 0x7fff) != 0 || context >= contexts ||
+		    context_users[context] != 1) {
+			tell("fastrpc: the existing match for stream %#x is not one translated stream of its own: left alone\n", frpc_stream);
+			return false;
+		}
+		space.match = covered_match;
+		space.context = context;
+		space.old_smr = covered_smr;
+		space.old_s2cr = covered_s2cr;
+		apps_smmu_second.phys = apps_smmu.phys + space.page;
+		apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
+		apps_smmu_context.base = 0;
+		space_context_save();
+		space.reclaimed = space.found = true;
+		tell("fastrpc: the stream's match register %u and context %u are taken over, to be put back as found\n",
+		    space.match, space.context);
+		return true;
 	}
 	for (space.context = 0; space.context < contexts && used[space.context]; space.context++) {
 	}
@@ -209,7 +318,7 @@ space_find(void)
 	}
 	apps_smmu_second.phys = apps_smmu.phys + space.page;
 	apps_smmu_context.phys = apps_smmu.phys + (space.pages + space.context) * space.page;
-	space.old_sctlr = get(&apps_smmu_context, SMMU_CB_SCTLR);
+	space_context_save();
 	if (space.old_sctlr & 1) {
 		tell("fastrpc: context %u is switched on although no stream goes through it: left alone\n", space.context);
 		return false;
@@ -231,11 +340,11 @@ space_on(void)
 	}
 	root = (uint64_t *)space.tables;
 	second = (uint64_t *)(space.tables + 4096);
-	root[FRPC_ADDRESSES >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
+	root[frpc_addresses >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
 	for (uint32_t t = 0; t < thirds; t++) {
 		uint64_t *third = (uint64_t *)(space.tables + (2 + t) * 4096);
 
-		second[((FRPC_ADDRESSES >> 21) & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
+		second[((frpc_addresses >> 21) & 0x1ff) + t] = kvtophys((vm_offset_t)third) | 3;
 		for (unsigned page = 0; page < 512; page++) {
 			third[page] = kvtophys(pool + 4096 * (512 * t + page)) | PTE;
 		}
@@ -269,15 +378,15 @@ space_on(void)
 	put(&apps_smmu_context, SMMU_CB_SCTLR, SMMU_SCTLR_ON);
 	space.on = true;
 	put(&apps_smmu, s2cr, space.context);
-	put(&apps_smmu, smr, 1u << 31 | FRPC_STREAM);
-	if (get(&apps_smmu, smr) != (1u << 31 | FRPC_STREAM) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
+	put(&apps_smmu, smr, 1u << 31 | frpc_stream);
+	if (get(&apps_smmu, smr) != (1u << 31 | frpc_stream) || (get(&apps_smmu, s2cr) & 0x300ff) != space.context ||
 	    !(get(&apps_smmu_context, SMMU_CB_SCTLR) & 1)) {
-		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", FRPC_STREAM,
+		tell("fastrpc: THE SMMU DID NOT TAKE WHAT WAS WRITTEN: stream %#x is not going through context %u\n", frpc_stream,
 		    space.context);
 		return false;
 	}
 	tell("fastrpc: stream %#x goes through context %u of the SMMU (match register %u): %u KB of ours at %#llx for the DSP\n",
-	    FRPC_STREAM, space.context, space.match, POOL_PAGES * 4, FRPC_ADDRESSES);
+	    frpc_stream, space.context, space.match, POOL_PAGES * 4, frpc_addresses);
 	return true;
 }
 
@@ -308,15 +417,16 @@ space_off(void)
 	space_faults("at the end");
 	put(&apps_smmu, SMMU_SMR(space.match), space.old_smr);
 	put(&apps_smmu, SMMU_S2CR(space.match), space.old_s2cr);
-	put(&apps_smmu_context, SMMU_CB_SCTLR, space.old_sctlr);
+	space_context_restore();
 	space.on = false;
+	space.reclaimed = false;
 }
 
 /* Where an address of the pool is for the DSP. */
 static uint64_t
 dsp_address(vm_offset_t at)
 {
-	return FRPC_STREAM_BITS | (FRPC_ADDRESSES + (at - pool));
+	return frpc_stream_bits | (frpc_addresses + (at - pool));
 }
 
 static void
@@ -448,12 +558,12 @@ frpc_call(uint32_t handle, uint32_t scalars, struct frpc_arg *args, bool kernel,
 		.scalars = scalars, .address = dsp_address(pool), .size = (at + 4095) & ~(size_t)4095,
 	};
 	frpc.calls++;
-	error = hakios_adsp_fastrpc_send(&message, sizeof(message));
+	error = sensor_dsp_fastrpc_send(&message, sizeof(message));
 	if (error != 0) {
 		return error;
 	}
 	while (!frpc.answered) {
-		if (!frpc.wanted || !hakios_adsp_fastrpc_open()) {
+		if (!frpc.wanted || !sensor_dsp_fastrpc_open()) {
 			return ECANCELED;
 		}
 		sleep_ms(1);
@@ -477,7 +587,7 @@ static char *manifest;                  /* /fw/sensors/manifest: a path a line, 
 static uint64_t manifest_size;
 
 static struct {
-	bool used, dir;
+	bool used, dir, sink;           /* sink: opened to write; what is written is taken and dropped */
 	const uint8_t *data;            /* a file's bytes, whole */
 	uint64_t size, at;              /* its size and our place in it; a directory's: the place in the manifest */
 	char path[160];                 /* a directory's, with its slash */
@@ -519,7 +629,7 @@ file_bytes(const char *path, uint64_t *size)
 	char name[200];
 
 	snprintf(name, sizeof(name), "sensors/%s", path);
-	return hakios_adsp_fw_file(name, size);
+	return sensor_dsp_fw_file(name, size);
 }
 
 /* Whether a directory of that name (with its slash) has anything in the manifest. */
@@ -545,7 +655,7 @@ file_close(uint32_t fd)
 		return;
 	}
 	if (files[fd].data != NULL) {
-		hakios_adsp_fw_free(files[fd].data, files[fd].size);
+		sensor_dsp_fw_free(files[fd].data, files[fd].size);
 	}
 	bzero(&files[fd], sizeof(files[fd]));
 }
@@ -627,6 +737,70 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 	case 3:         /* fclose */
 		file_close(word(in, 0));
 		return 0;
+	case 5: {       /* fwrite: {fd, ...}, the bytes -> {written, eof}; only into a write sink */
+		uint32_t length = in->n > 1 ? in->b[1].length : 0, eof = 0;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used || !files[fd].sink || out_length[0] < 8) {
+			return AEE_EBADPARM;
+		}
+		files[fd].at += length;
+		files[fd].size += length;
+		memcpy(out[0], &length, 4);
+		memcpy(out[0] + 4, &eof, 4);
+		return 0;
+	}
+	case 8:         /* ftell: {fd} -> position */
+	case 10:        /* flen: {fd} -> length */
+	case 12: {      /* feof: {fd} -> eof */
+		uint64_t value;
+		uint32_t eof;
+
+		fd = word(in, 0);
+		if (fd >= FILES || !files[fd].used) {
+			return AEE_EBADPARM;
+		}
+		if (method == 8) {
+			value = files[fd].at;
+			if (out_length[0] < 4) {
+				return AEE_EBADPARM;
+			}
+			memcpy(out[0], &value, 4);
+		} else if (method == 10) {
+			value = files[fd].size;
+			if (out_length[0] < 8) {
+				return AEE_EBADPARM;
+			}
+			memcpy(out[0], &value, 8);
+		} else {
+			eof = files[fd].at >= files[fd].size;
+			if (out_length[0] < 4) {
+				return AEE_EBADPARM;
+			}
+			memcpy(out[0], &eof, 4);
+		}
+		return 0;
+	}
+	case 11:        /* rewind */
+		fd = word(in, 0);
+		if (fd < FILES && files[fd].used) {
+			files[fd].at = 0;
+		}
+		return 0;
+	case 15: {      /* print_string: the DSP's word to us */
+		uint32_t first_word = in->n > 0 ? word(in, 0) : 0;
+		(void)first_word;
+		if (in->n > 1 && in->b[1].length > 0 && in->b[1].data[in->b[1].length - 1] == 0 && opens < 1200) {
+			tell("fastrpc: the DSP says: %s\n", (const char *)in->b[1].data);
+		}
+		return 0;
+	}
+	case 23:        /* fsync */
+	case 24:        /* fremove */
+	case 29:        /* mkdir */
+	case 32:        /* ftrunc */
+	case 33:        /* frename */
+		return 0;
 	case 4: {       /* fread: {fd, size} -> {read, eof}, the bytes */
 		uint32_t size = word(in, 4), n;
 
@@ -659,18 +833,36 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		files[fd].at = (uint64_t)to;
 		return 0;
 	}
-	case 19: {      /* fopen_with_env: the variable, the delimiter, the name, the mode -> fd */
+	case 0:
+	case 19: {      /* fopen / fopen_with_env: the variable, the delimiter, the name, the mode -> fd */
 		char variable[32];
+		uint32_t name_at = method == 0 ? 1 : 3, mode_at = method == 0 ? 2 : 4;
 
-		if (!string_arg(in, 1, variable, sizeof(variable)) || !string_arg(in, 3, theirs, sizeof(theirs)) ||
-		    !string_arg(in, 4, mode, sizeof(mode)) || out_length[0] < 4) {
+		if (method == 0) {
+			variable[0] = 0;
+		} else if (!string_arg(in, 1, variable, sizeof(variable))) {
+			return AEE_EBADPARM;
+		}
+		if (!string_arg(in, name_at, theirs, sizeof(theirs)) || !string_arg(in, mode_at, mode, sizeof(mode)) ||
+		    out_length[0] < 4) {
 			return AEE_EBADPARM;
 		}
 		opens++;
 		if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+') != NULL) {
-			refusals++;
-			tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): refused, files are read only here\n", theirs, mode);
-			return AEE_EUNSUPPORTED;
+			/* (the registry it makes from the JSON files: temp.json, sns_reg_version): taken and dropped */
+			if ((slot = file_slot()) < 0) {
+				return AEE_ENOMEMORY;
+			}
+			files[slot].used = true;
+			files[slot].sink = true;
+			files[slot].at = files[slot].size = 0;
+			strlcpy(files[slot].path, theirs, sizeof(files[slot].path));
+			fd = (uint32_t)slot;
+			memcpy(out[0], &fd, 4);
+			if (opens <= 24 || opens % 200 == 0) {
+				tell("fastrpc: the DSP opens \"%s\" to write (\"%s\"): taken and dropped (file %u)\n", theirs, mode, fd);
+			}
+			return 0;
 		}
 		if (theirs[0] != '/') {
 			/* (a name on a search path: the DSP's libraries, ADSP_LIBRARY_PATH, or the audio's, ADSP_AVS_CFG_PATH) */
@@ -802,7 +994,7 @@ apps_std(uint32_t method, const struct buffers *in, uint8_t **out, const uint32_
 		}
 		bzero(out[0], 96);
 		if ((data = file_bytes(ours, &size)) != NULL) {
-			hakios_adsp_fw_free(data, size);
+			sensor_dsp_fw_free(data, size);
 			mode_bits = 0100444;
 		} else {
 			strlcat(ours, "/", sizeof(ours));
@@ -958,7 +1150,15 @@ out_sizes(uint32_t handle, uint32_t method, const struct buffers *in, uint32_t c
 	} else if (handle == 1 && method == 4 && count == 2) {  /* fread: {read, eof}, the bytes */
 		sizes[0] = 8;
 		sizes[1] = word(in, 4);
-	} else if (handle == 1 && (method == 19) && count == 1) {
+	} else if (handle == 1 && (method == 0 || method == 19) && count == 1) {
+		sizes[0] = 4;
+	} else if (handle == 1 && method == 5 && count == 1) {
+		sizes[0] = 8;
+	} else if (handle == 1 && method == 8 && count == 1) {
+		sizes[0] = 4;
+	} else if (handle == 1 && method == 10 && count == 1) {
+		sizes[0] = 8;
+	} else if (handle == 1 && method == 12 && count == 1) {
 		sizes[0] = 4;
 	} else if (handle == 1 && method == 26 && count == 1) {
 		sizes[0] = 8;
@@ -989,14 +1189,14 @@ frpc_thread(__unused void *parameter, __unused wait_result_t result)
 	int error;
 	unsigned waited;
 
-	for (waited = 0; waited < 15000 && frpc.wanted && !hakios_adsp_fastrpc_open(); waited += 10) {
+	for (waited = 0; waited < 15000 && frpc.wanted && !sensor_dsp_fastrpc_open(); waited += 10) {
 		sleep_ms(10);
 	}
-	if (!hakios_adsp_fastrpc_open()) {
+	if (!sensor_dsp_fastrpc_open()) {
 		tell("fastrpc: the DSP's channel \"fastrpcglink-apps-dsp\" is not open: the sensors' domain is not served\n");
 		goto out;
 	}
-	manifest = (char *)(uintptr_t)hakios_adsp_fw_file("sensors/manifest", &manifest_size);
+	manifest = (char *)(uintptr_t)sensor_dsp_fw_file("sensors/manifest", &manifest_size);
 	if (manifest == NULL) {
 		tell("fastrpc: no /fw/sensors/manifest in the image: the sensors' domain has no files to read\n");
 	}
@@ -1143,6 +1343,15 @@ hakios_fastrpc_dsp_up(void)
 
 	if (!PE_parse_boot_argn("sensors", &on, sizeof(on)) || on == 0 || frpc.runs) {
 		return;
+	}
+	if (sensor_dsp_slpi()) {
+		frpc_stream = 0x0541;
+		frpc_stream_bits = (uint64_t)(frpc_stream & 0xf) << 32;
+		frpc_addresses = 0x80000000ull;
+	} else {
+		frpc_stream = 0x1803;
+		frpc_stream_bits = 3ull << 32;
+		frpc_addresses = 0x40000000ull;
 	}
 	frpc.wanted = true;
 	frpc.runs = true;

@@ -125,6 +125,9 @@ hakios_drivers_init(void)
 	if (CONFIG_AUDIO_DSP) {
 		hakios_adsp_init();  /* boot-arg adsp=1: the audio DSP; sound, the microphones and the battery's details follow it */
 	}
+	if (CONFIG_SSC_SLPI) {
+		hakios_slpi_init();  /* boot-arg slpi=1: the sensor DSP; with sensors=1 its hub and registry follow it */
+	}
 	if (CONFIG_MODEM_SM7325) {
 		hakios_mpss_init();  /* boot-arg modem=1: the modem started and linked (board feature "modem-sm7325") */
 	}

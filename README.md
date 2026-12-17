@@ -26,16 +26,16 @@ wired up here.
 | 🛜 Wi-Fi | QCA6390 on PCIe0 + MHI through Linux ath11k: firmware loads, scans 2.4/5 GHz, joins WPA2 networks with the phone's real MAC, and iOS 27 Settings connects (`wifi=1`; firmware local in `firmware/alioth/fw/qca6390/`) | ✅ |
 | 🔵 Bluetooth | QCA6390 Bluetooth on QUPv3 SE6 UART: controller identified, phone firmware (`htbtfw20.tlv`/`htnv20.bin`) loaded at 921600 baud, handed to Darwin `bluetoothd` with HCI traffic flowing (`bt=2`; firmware local in `firmware/alioth/fw/bt_image/`) | ✅ |
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
-| 🎆 GPU | Adreno 650 through Arcturus Engine with demand clock scaling (305 MHz idle, ~490 MHz active floor, 587 MHz boost; `adreno_dcvs=0` / `adreno_speed=N` fix it), `gpu_fair_ms=8`; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
-| 🖥️ Display | 1080x2400 K11A command-mode panel: DSI0 switches the UEFI's 60 Hz timing to 120 Hz (DCS + tear-check + MDP 400 MHz); `display-scan` + `fb_flip`/`fb_scanout` show window-server surfaces by address through VIG0 (0 underruns, sustained ~120 fps) | ✅ |
-| 🧩 Metal / SpringBoard | iOS 27.2 (24B119) boots to the home screen; wallpaper, icons, dock and labels drawn (`iconservicesagent` and `WidgetRenderer_Default` on Metal); baked Arcturus stage cache preloads 356 entries and cuts CoreAnimation warm-up from ~53 s to ~2.6 s | ✅ |
+| 🎆 GPU | Adreno 650 through Arcturus Engine with demand clock scaling (305 MHz idle, `490 MHz active floor, 587 MHz boost; `adreno_dcvs=0` / `adreno_speed=N` fix it), `gpu_fair_ms=8`; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
+| 🖥️ Display | 1080x2400 K11A command-mode panel: DSI0 switches the UEFI's 60 Hz timing to 120 Hz (DCS + tear-check + MDP 400 MHz); `display-scan` + `fb_flip`/`fb_scanout` show window-server surfaces by address through VIG0 (0 underruns, sustained `120 fps) | ✅ |
+| 🧩 Metal / SpringBoard | iOS 27.2 (24B119) boots to the home screen; wallpaper, icons, dock and labels drawn (`iconservicesagent` and `WidgetRenderer_Default` on Metal); baked Arcturus stage cache preloads 356 entries and cuts CoreAnimation warm-up from `53 s to `2.6 s | ✅ |
 | 🧠 CPU | 7 cores (3×A55 + 4×big/prime; core 0 stays with the resident loader); EPSS frequency scaling with `cpufreq=1 cpu_gov=0` holds top rows | ✅ |
 | 👆 Touch | FocalTech FT3658U on QUP SPI; touch input works | ✅ |
 | 🔋 Battery | Real Qualcomm UEFI charger/fuel-gauge status (SOC, voltage, current, temperature, charging) in the status bar and lock screen | ✅ |
 | ⌨️ Buttons | PMIC power, volume-up and volume-down presses via SPMI; volume and power actions work | ✅ |
 | 🌏 Location | Not ported yet | ❌ |
 | 🪵 USB | Loader/fastboot USB works; kernel USB for Darwin is not ported yet | ⚠️ |
-| 🧭 Sensors | Accelerometer/orientation service not available yet | ❌ |
+| 🧭 Sensors | Sensor hub (SSC) on the SLPI over FastRPC + QRTR (`slpi=1 sensors=1`): LSM6DSO accelerometer and gyroscope, AK0991x magnetometer, TCS3701 ambient light, step counter, pick-up/raise-to-wake; device orientation works. Proximity is not exposed by SSC (alioth uses a separate ultrasonic HAL) | ✅ |
 | 🔌 Type-C Charge | Qualcomm UEFI charger firmware manages charging and reports presence/current/state; the loader passes read-only status to Darwin | ✅ |
 | 📳 Vibration motor | Not ported yet | ❌ |
 | 🔦 LED | Torch/flash not ported yet | ❌ |
@@ -50,6 +50,11 @@ frames. The stale `iconservicesagent` Metal workaround (`metal_not=iconservicesa
 
 ## What makes it work
 
+- **Sensors (SLPI / SSC)**: the sensor DSP is booted through TrustZone (relocatable `slpi.mdt`, image 12,
+  reserved memory `0x88c00000`/`0x2f00000`), GLINK/QRTR links are opened, FastRPC serves `/fw/sensors` to
+  the sensors' protection domain, and QMI service 400 streams the hub's sensors for backboardd and
+  CoreMotion (`drivers/board/slpi.c`, `drivers/board/fastrpc.c`, `drivers/board/ssc.c`; boot args
+  `slpi=1 sensors=1`).
 - **Kernel / GPU bring-up** for SM8250-AC (Adreno 650): GPUCC/GMU/SMMU/zap firmware loading,
   SMMU stream setup, 1.125 MiB GMEM, 3 CCUs, `tile_align_w = 96`, A650 magic values and early
   preamble (`drivers/board/adreno.c`, `drivers/iokit/BoardGPU.cpp`, `arch/arm64/boot/dts/alioth/`).
@@ -72,7 +77,7 @@ frames. The stale `iconservicesagent` Metal workaround (`metal_not=iconservicesa
   (PLL1 / 1.5, with MMCX vote). `arch/arm64/boot/dts/alioth/soc.dtsi` names VIG0 and CTL0, `board.dts`
   adds `display-scan` and the `0x2300000` flip reservation, so `MiniIOMobileFramebuffer` shows the window
   server's surfaces by address without a CPU copy. `drivers/board/adreno.c` scales the A650 from GPU work
-  ticks every 100 ms: 305 MHz when idle (500 ms of light samples), ~490 MHz on interaction and 587 MHz
+  ticks every 100 ms: 305 MHz when idle (500 ms of light samples), `490 MHz on interaction and 587 MHz
   when busy; `adreno_dcvs=0` or `adreno_speed=N` pins a fixed speed. `gpu_fair_ms=8` bounds other
   apps' submissions ahead of the window server. The root image carries the pre-baked
   `/hakios/share/arcturus-engine-cache` seed (pulled from a live boot with `out_mb=64` and `bench out`),

@@ -238,6 +238,17 @@ config AUDIO_DSP
 	  sensor hub on the same DSP, its registry served over FastRPC: the motion, light and proximity sensors, steps
 	  (board/ssc.c, board/fastrpc.c).
 
+config SSC_SLPI
+	bool "The sensor DSP (SLPI): the sensor hub over FastRPC and QRTR"
+	default y
+	select QCOM_SCM
+	select QCOM_SMMU
+	select QCOM_QRTR
+	help
+	  The sensor DSP (SLPI) started through TrustZone, its registry served over FastRPC and its sensor hub spoken to
+	  over QRTR: the accelerometer, gyroscope, magnetometer, light, proximity, step counter and pick-up gesture for
+	  Darwin (board/slpi.c with board/fastrpc.c and board/ssc.c, slpi=1 sensors=1).
+
 config MODEM_SM7325
 	bool "SM7325's modem: started, its file systems, the SIM, data through the IPA"
 	default y
