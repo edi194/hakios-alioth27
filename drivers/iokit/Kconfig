@@ -50,3 +50,10 @@ config IOKIT_FAIRPLAY
 	help
 	  A service named as FairPlay's driver, with its user client, for adid: every selector logged once with the shape of
 	  its arguments and refused -- the instrument for reading what adid asks (MiniFairPlay.cpp).
+
+config IOKIT_BASEBAND
+	def_bool MODEM_SDX55
+	help
+	  AppleBaseband, AppleBasebandPCIControl, AppleBasebandPCIInterface and AppleIPAppender for the external
+	  SDX55M modem, with pdp_ip0..3 over QMAP on IP_HW0 (hakios.alioth_baseband.cpp); used when MODEM_SDX55
+	  and the board feature "modem-sdx55" start the bridge (mdm_cc=1, dt_baseband=1).

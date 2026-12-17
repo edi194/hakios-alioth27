@@ -1,0 +1,154 @@
+# External SDX55M modem and native CommCenter on alioth
+
+The Redmi K40 / POCO F3 (alioth, SM8250-AC) has an external SDX55M modem on PCIe2. HakiOS does
+not use the iOS 16.5 port's en1/fake-Ethernet cellular workaround; this port goes towards the
+native CommCenter/AppleBaseband path:
+
+- PCIe2 host bridge/PHY/ATU/DBI plus the SDX55's PMX55 PON block on SPMI slave 8 and TLMM pins
+  (`drivers/board/alioth_mdm.c`, `alioth_mhi.c`, `alioth_pcie2_phy.h`).
+- The modem's stream 0x1d01 in apps SMMU through context banks and our PTE tables (the same
+  `hakios_smmu_lock` used by Wi-Fi/camera; stream from `soc.dtsi smmu { modem-stream = <0x1d01 0x0> }`).
+- MHI (BHI SBL + 10-channel MHI), Sahara image transfer, QRTR on IPCR channels 20/21, TFTP and
+  EFS-only Sahara (read and discarded, never stored), GNSS QMI LOC, and the AppleBaseband bridge.
+- `drivers/iokit/hakios.alioth_baseband.cpp` (ported from the alioth 16.5 port / UniXNU QcomBaseband):
+  publishes `AppleBaseband`, `AppleBasebandPCIControl`, `AppleBasebandPCIInterface` channels,
+  the PDP manager, `AppleIPAppender`, `pdp_ip0..3`, and bridges QMUX/QMI to the modem's QRTR
+  services over IP_HW0 (channels 100/101, QMAP mux 1..4).
+
+Board feature: `modem-sdx55` in `arch/arm64/boot/dts/alioth/board.dts`; kernel config
+`CONFIG_MODEM_SDX55` (default y). Nothing touches the modem unless a boot argument asks for it.
+
+## Private firmware staging (never committed)
+
+Put private data under `firmware/alioth/modem/` (ignored by git; never pass it to a shared
+image or commit it: `mdm1m9kefs*` holds the phone's IMEI/calibration).
+
+```sh
+# From Android (adb + Magisk su): /vendor/firmware_mnt/image/sdx55m, the EFS/DDR/MSADP
+# partitions, and TFTP /readonly/firmware/image modem_pr + *.jsn.
+tools/pull-modem-fw.sh pull
+
+# Apple baseband firmware Mav17 (from the iOS 27.x IPSW: Firmware/Mav17-*.bbfw + .plist).
+# The .bbfw is a zip of loose .mbn files + Info.plist; it is unpacked beside them.
+tools/pull-modem-fw.sh unpack-baseband /path/to/iPhone17,2_27.2_*.ipsw
+```
+
+Output layout consumed by `darwin/tools/mkimage26.py`:
+
+```
+firmware/alioth/modem/
+  sdx55m/        sbl1.mbn multi_image.mbn xbl_cfg.elf qdsp6sw.mbn apps.mbn ... (Android sdx55m)
+  parts/         mdm1m9kefs1.img mdm1m9kefs2.img mdm1m9kefs3.img mdmddr.img msadp.img
+  mdm/           TFTP /readonly/firmware/image files (direct <=80 chars, longer paths under h/<fnv1a>)
+  baseband/Mav17/ Info.plist + *.mbn
+  sahara.txt     copy of tools/sdx55m-sahara.txt (the SBL image table)
+```
+
+`mkimage26.py` with `SDX55_FW=firmware/alioth/modem` (or `MODEM=1`, which defaults to
+`firmware/alioth/modem`) stages them into the system image:
+
+- `/fw/sdx55m/` (images + partition copies + `sahara.txt`) and `/fw/mdm/` (TFTP files), read
+  through `hakios_image_file()` by the kernel (the small `root26-darwin.apfs` payload stays under
+  the loader's 63 MB limit);
+- `/usr/local/standalone/firmware/Baseband/Mav17/` and the
+  `/private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav17/`
+  hard-link copy BBUpdater checks (manifest hash is the loader's fixed 48-byte value).
+
+## Building the images
+
+```sh
+# Kernel (contains drivers/board/alioth_mdm.c, alioth_mhi.c, umi_voice_stub.c,
+# iokit/Kernel/hakios.alioth_baseband.cpp, loader dt_baseband wiring).
+bash kernel/build.sh
+
+# Small image libraries + jobs (libhakios-commcenter.dylib is built unconditionally and
+# injected into CommCenter when MODEM=1/COMMCENTER=1).
+bash darwin/userland/inj26.sh
+MODEM=1 bash darwin/userland/root26-darwin.sh
+
+# System image (SDX55 firmware + Mav17). SDX55_FW=... is optional if firmware/alioth/modem exists.
+MODEM=1 SDX55_FW=$PWD/firmware/alioth/modem \
+  LAUNCHDAEMONS=$IOS/jobs26 WORK=$IOS/image-tree-prune \
+  python3 darwin/tools/mkimage26.py --prune --metal --dsu $IOS/system27-modem.apfs
+```
+
+Without `MODEM=1`/`COMMCENTER=1` the image is unchanged (CommCenter not in the job list, no
+injection, no baseband firmware). With it, CommCenter's stock plist keeps
+`_LimitLoadToDeviceTree=baseband`, so launchd starts it only when the loader adds the baseband
+node with `dt_baseband=1`. The extra jobs are `com.apple.CommCenter`,
+`com.apple.telephonyutilities.callservicesd`, `com.apple.abm-helper`,
+`com.apple.CommCenterRootHelper`, `com.apple.CommCenterMobileHelper` and
+`com.apple.WirelessRadioManager`.
+
+## Loader wiring and boot arguments
+
+The loader (`arch/arm64/boot/src/run.c`) parses:
+
+- `dt_baseband=1`: adds `/baseband` and `/arm-io/baseband` (`device_type = "baseband"`,
+  `compatible = "baseband,sdx55"`) so MobileGestalt's HasBaseband/cellular and launchd's
+  CommCenter gate see a modem.
+- `mdm_cc=1` (or `pcie2_mhi=2`): also implies `dt_baseband=1`, sets product
+  `baseband-chipset = "mav17"`, and makes the bridge nodes `compatible = "baseband,n41"`
+  with `class = 3` and the baseband config property.
+
+Boot arguments (all opt-in; plain boots do not touch the modem):
+
+| Argument | Effect |
+| --- | --- |
+| `mdm_step=N` | N=1..6, run the low-level SDX55 steps and stop: 1 SPMI PON table, 2 power/reset (warm reset + GPIOs), 3 PCIe2 + BAR/MHI probe, 4 SMMU stream 0x1d01 + MHI ready (BHI/SBL), 5 Sahara SBL images -> mission mode, 6 QRTR/IPCR listen. |
+| `mdm_keep=0` | Stop the modem after the diagnostic steps (default keeps a modem in mission mode running). |
+| `mdm_cc=1` | Native CommCenter bridge: runs through step 6, publishes AppleBaseband IOKit services, waits for QRTR services, brings up IP_HW0, then loops serving QMI/QMAP/EFS/TFTP. Implies `dt_baseband=1`. |
+| `dt_baseband=1` | Loader-only: add the baseband device-tree nodes (above). |
+| `pcie2_mhi=2` | Alias for `mdm_cc=1` (loader sets baseband nodes). |
+| `mdm_msi=1` | Enable the modem's MSI capability (SPI 960 by default). |
+| `mdm_irq=1` | Attach the modem's MHI MSI vectors (SPI 864..870 if `mdm_irq` is set with `mdm_msi`; see source comments) to wake the listen thread. |
+| `mdm_dma_cached=1` | Use cacheable SMMU PTEs for the modem's DMA window and clean in `mdm_sync`. |
+| `mdm_idle=N` | Listen loop nap option (1..100 ms after idle seconds). |
+| `mdm_listen=S` | Diagnostic listen duration in seconds (default 60; 240 with `mdm_loc=1`). |
+| `mdm_loc=1` | Start a QMI LOC GNSS session over QRTR; exposes `kern.hakios.gnss`, `gnss_seed`, `gnss_time`, `gnss_xtra`. |
+| `mdm_xtra=0`, `mdm_time=0`, `mdm_xtra_part=N` | LOC assistance switches. |
+| `mdm_bhi_probe=N`, `mdm_bhi_corrupt=N`, `mdm_bhi_corrupt_at=N`, `mdm_ats=1`, `mdm_gen=N`, `mdm_pon_type=N` | Low-level diagnostic probes from the 16.5 port (see `alioth_mdm.c`); leave at defaults for normal runs. |
+
+A typical native test boot cmdline adds `mdm_cc=1` (which adds the baseband tree via the
+loader) or explicitly `dt_baseband=1 mdm_cc=1`. Use `loader_return_after=` large enough for
+CommCenter to start; `OSLOG=com.apple.CommCenter,com.apple.abm-helper` brings its os_log to
+the console.
+
+## Expected log lines (loader's log)
+
+Low-level diagnostics (`mdm_step=N`):
+
+```
+mdm: 1: SPMI ... PMX55 PON ...
+mdm: 2: ... warm reset ... MDM2AP_STATUS ... MDM2AP_ERRFATAL ...
+mdm: 3: PCIe2 ... SDX55 17cb:0306 ... BAR ... MHI version ...
+mdm: 4: SMMU: context N gets our tables ... match register ... sends stream 1d01 ...
+mdm: 4: MHI: ... READY ...
+mdm: 5: Sahara: ... image ... mission mode
+mdm: 6: HELLO from node ... NEW service ...
+```
+
+Native bridge (`mdm_cc=1`):
+
+```
+mdm: cc: CommCenter bridge live (N services, dms=... uim=... wda=..., IP_HW0 up)
+ALIOTH BB: ... (from hakios.alioth_baseband.cpp: AppleBaseband published, QMUX/QMI traffic counts)
+mdm: cc: IP_HW0 tx=... rx=... drop=...
+```
+
+On the way back to the loader, `alioth_mdm_quiesce()` holds PERST, restores the SMMU
+match/context, and replays the kept modem log lines (the loader log keeps only the first 256 KB
+and last 1 MB).
+
+## What is stubbed / not yet done
+
+- Call-audio Phase C (`umi_voice_audio_control.inc`, `umi_voice.inc` and the adsp/sound/mic
+  drivers) is dormant by default (`voice_audio=0`); `drivers/board/umi_voice_stub.c` makes its
+  hooks return ENOSYS/off so the bridge links. QRTR forwarding to the audio DSP is off
+  (`hakios_adsp_fwd_node() == 0`); the satellite/MHI-offload hooks are no-ops.
+- `libhakios-commcenter.dylib::inject_commcenter.c` is the 16.5 dual-SIM personality shim,
+  dormant unless `dualsim=1/2` with `mdm_cc=1`; its 16.5 GOT checks refuse to patch Darwin 27.2
+  addresses and only log the mismatch.
+- Hardware validation (PCIe2 link training, BHI/Sahara timing, SMMU grants, CommCenter/ABM
+  bring-up, QMAP data path, Mav17 matching, antenna/RF calibration) remains to be run on the
+  phone. Use `mdm_step=1..6` first, one step at a time.

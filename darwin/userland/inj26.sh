@@ -118,6 +118,11 @@ ${DYN/xnu-clang/xnu-clang++} -std=c++17 -fvisibility=hidden -dynamiclib -install
 # (components/location/inject_locationd_gnss.c; linked two-level to CoreGPS for the one Swift function it replaces)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-locationd.dylib -framework CoreFoundation -o "$O/libhakios-locationd.dylib" \
 	"$RN/../components/location/inject_locationd_gnss.c" "$RN/../components/location/tbd/CoreGPS.tbd"
+# CommCenter's dual-physical-SIM/5G personality shim (port of the alioth 16.5 source; dormant unless
+# boot-arg dualsim=1/2 with mdm_cc=1, and its 16.5 GOT checks leave Darwin 27.2 alone -- see the source).
+# Built always so a native MODEM=1 image can inject it into CommCenter (root26-darwin.sh), and so CI compiles it.
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-commcenter.dylib -framework CoreFoundation -framework Foundation \
+	-lobjc -Wl,-undefined,dynamic_lookup -o "$O/libhakios-commcenter.dylib" "$O/src/inject_commcenter.c"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

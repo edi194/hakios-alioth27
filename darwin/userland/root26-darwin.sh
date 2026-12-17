@@ -31,6 +31,14 @@ JOBS=${JOBS-"
 	com.apple.wifid
 	com.apple.mobile.lockdown
 "}
+# (MODEM=1 / COMMCENTER=1: the native external-SDX55M cellular path. CommCenter's own plist has
+# _LimitLoadToDeviceTree=baseband, which mkjobs.py keeps, so launchd starts it only when the loader's
+# boot-args carry dt_baseband=1 (the loader adds /baseband and /arm-io/baseband and mdm_cc=1 adds the
+# Mav17 chipset). Without those boot-args the jobs are present but gated, and the default image runs as
+# before -- the opt-in/fallback path.)
+if [ "${MODEM:-0}" = 1 ] || [ "${COMMCENTER:-0}" = 1 ]; then
+	JOBS="$JOBS com.apple.CommCenter com.apple.telephonyutilities.callservicesd com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.CommCenterMobileHelper com.apple.WirelessRadioManager"
+fi
 # (wifid: iOS's Wi-Fi daemon, which Settings shows Wi-Fi through; the kernel answers its Apple80211 requests,
 # bsd/dev/board/apple80211.c. Where there is no radio it starts, finds none and waits.)
 # (lockdownd: the keeper of the device's name -- Settings > General > About's name is set through it, it writes the
@@ -468,6 +476,10 @@ echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences"
 echo "/hakios/lib/libhakios-capture.dylib cameracaptured" >> $T/etc/inject.conf
 # Camera.app: its preview's picture given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
 echo "/hakios/lib/libhakios-camapp.dylib Camera" >> $T/etc/inject.conf
+# MODEM=1 / COMMCENTER=1: the dual-SIM personality shim inside CommCenter (dormant unless dualsim=1)
+if [ "${MODEM:-0}" = 1 ] || [ "${COMMCENTER:-0}" = 1 ]; then
+	echo "/hakios/lib/libhakios-commcenter.dylib CommCenter" >> $T/etc/inject.conf
+fi
 # locationd: its Mescal signer refused before it asks fairplayd, which never answers here and would hold one of
 # locationd's silos, and every client behind it, for good (src: components/location/inject_locationd.c)
 echo "/hakios/lib/liblocationd-silo.dylib locationd" >> $T/etc/inject.conf

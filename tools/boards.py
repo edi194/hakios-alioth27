@@ -103,7 +103,7 @@ SOC_SCHEMA = {
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True), 'tiles': ([int], False), 'tile_of': ([int], False)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
-             'camera_stream': ([int], False), 'sensor_stream': ([int], False)},
+             'camera_stream': ([int], False), 'sensor_stream': ([int], False), 'modem_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
                **{key: (int, True) for key in CAMCC_OFFSETS + CAMCC_SOURCES},
                **{key: ([int], True) for key in CAMCC_LISTS + tuple(CAMCC_PLLS)}},
@@ -200,9 +200,11 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'),
-                 'bluetooth-qca6390': ('pins', 'clocks', 'rpmh')}
+                 'bluetooth-qca6390': ('pins', 'clocks', 'rpmh'),
+                 'modem-sdx55': ('pins', 'clocks', 'spmi', 'rpmh', 'smmu')}
 # ... and the stream of the SMMU that a part's DMA comes in on: [stream ID, mask], from the device tree's iommus
-STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream', 'slpi': 'sensor_stream'}
+STREAM_OF = {'speaker-aw88261': 'audio_stream', 'wifi-wcn6750': 'wifi_stream', 'camera-sm7325': 'camera_stream',
+             'slpi': 'sensor_stream', 'modem-sdx55': 'modem_stream'}
 WRITES_TO_PMIC = ('bluetooth-wcn-uart', 'torch-pm8350c', 'camera-sm7325')    # ... these through the arbiter's channels as well
 # The boot arguments that start a feature's driver, as a porter is to try them: the level that only looks
 # first where there is one. (Documentation/boot-args.md has every argument; a test holds these names to it.)
@@ -232,6 +234,7 @@ FEATURE_BOOTARGS = {
     'modem-sm7325': 'modem=1',
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
     'bluetooth-qca6390': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
+    'modem-sdx55': 'mdm_step=1..6 (looks and boots the external SDX55M); mdm_cc=1 with dt_baseband=1 is native CommCenter',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem')
@@ -648,7 +651,7 @@ def load_soc(path, problems):
                          'both or neither')
     smmu = data.get('smmu')
     if isinstance(smmu, dict):
-        for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'sensor_stream'):
+        for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'sensor_stream', 'modem_stream'):
             if key in smmu and (len(smmu[key]) != 2 or any(not 0 <= v <= 0x7fff for v in smmu[key])):
                 problems.add(f'{shown(path)} [smmu]', f'{key} is a stream ID and its mask (the device tree\'s iommus), '
                              'two numbers of 15 bits')
@@ -1107,7 +1110,8 @@ def table_text(socs, boards):
                     '\t\t},']
         if 'smmu' in soc:
             streams = ''.join(f', .{key} = {{ {soc["smmu"][key][0]:#x}, {soc["smmu"][key][1]:#x} }}'
-                              for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'sensor_stream') if key in soc['smmu'])
+                              for key in ('audio_stream', 'wifi_stream', 'camera_stream', 'sensor_stream', 'modem_stream')
+                              if key in soc['smmu'])
             out.append(f'\t\t.smmu = {{ .apps = {soc["smmu"]["apps"]:#010x}{streams} }},')
         ipc = soc.get('ipc')
         if ipc:

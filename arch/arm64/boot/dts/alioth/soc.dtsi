@@ -81,6 +81,7 @@
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
 		wifi-stream = <0x1c01 0x0>;     // for "wifi-wcn6750" with radio-model 1: QCA6390 PCIe (alioth's CNSS stream; exact match)
 		sensor-stream = <0x0541 0x0>;    // for "slpi": the SLPI's FastRPC stream (qcom,msm_fastrpc_compute_cb13, iommus <&apps_smmu 0x541 0>)
+		modem-stream = <0x1d01 0x0>;     // for "modem-sdx55": the SDX55M on PCIe2 (kona-pcie.dtsi iommu-map <0x100 &apps_smmu 0x1d01 1>)
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 	};
 

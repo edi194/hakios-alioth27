@@ -259,6 +259,19 @@ config MODEM_SM7325
 	  registration, the IPA's data path behind en1, the GNSS receiver through QMI LOC (board/mpss.c, board/ipa.c,
 	  board/nas.c, board/cell.c, board/loc.c, the board's "modem-sm7325", modem=1).
 
+config MODEM_SDX55
+	bool "The Redmi K40 / POCO F3's external SDX55M modem on PCIe2"
+	default y
+	select QCOM_TLMM
+	select QCOM_RPMH
+	select QCOM_SPMI
+	select QCOM_SMMU
+	help
+	  The external SDX55M modem behind PCIe2, its PMX55 power-on block, TLMM pins and SMMU stream, MHI and
+	  Sahara, and the AppleBaseband/CommCenter bridge over QRTR/IPCR (board/alioth_mdm.c, board/alioth_mhi.c,
+	  iokit/Kernel/hakios.alioth_baseband.cpp; boot-arg mdm_step=1..6, mdm_cc=1 with dt_baseband=1 and
+	  MODEM=1 firmware; the board's "modem-sdx55").
+
 config SPEAKER_AMPS
 	bool "A look at the speaker amplifiers on I2C"
 	default y

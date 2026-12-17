@@ -35,6 +35,7 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `touch-ft5x06` | `pins { }` | `touch-i2c { }`: `sda`, `scl`, `interrupt`, `reset`, `address`, `contacts`, `coordinates` | `touchscreen=-1 looks; touchscreen=1` |
 | `bluetooth-wcn6750` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-wcn6750 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
 | `bluetooth-qca6390` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-qca6390 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
+| `modem-sdx55` | `pins { }`; `clocks { }`; `spmi { }`; `rpmh { }`; `smmu { }`: `modem-stream` | nothing | `mdm_step=1..6 (looks and boots the external SDX55M); mdm_cc=1 with dt_baseband=1 is native CommCenter` |
 | `slpi` | `rpmh { }`; `ipc { }`; `smmu { }`: `sensor-stream` | `slpi { }`: `firmware`, `memory`, `memory-size` | `slpi=1 sensors=1` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
