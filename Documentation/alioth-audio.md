@@ -9,7 +9,7 @@ what is missing, and the order in which the missing parts can be built and teste
 | Milestone | State |
 | --- | --- |
 | M1 ADSP | **Works on the phone** (2026-12-18): `adsp=1` brought the DSP up and linked it -- our GLINK host queue made (16384 bytes), the descriptor and both queues found, 8 APR services, node 5, 5408 ms after the kernel began. The firmware is in the system image's `/fw`. |
-| M2 capture | the `lpass { }` blocks and `mic-wcd938x` committed. The HCTL value is to confirm with `mic=1`; nothing has run on the phone. |
+| M2 capture | On the phone (2026-12-18): `mic=1` read the LPASS blocks cleanly; `mic=2 mic_step=1` survived the codec reset (GPIO32 in its own TLMM tile); `mic=2 mic_step=3` brought the SoundWire link up and enumerated the codec's TX device `0xd01170223`. The full `mic=2` and `mic=3` are next. |
 | M3 MI2S playback | `sound-port`, per-pin mux functions, the MI2S AFE path and a MI2S host scenario committed. No amplifiers yet. |
 | M4 CS35L41 | not started; the 16.5 reference and the port order are in section 7. |
 | M5/M6 Darwin and calls | depend on M4. |
@@ -317,6 +317,11 @@ part comes last. None of them was run on the phone in this task.
 - Success: codec chip ID and TX device `0x000d01170223`; `mic:` levels change when the room is
   noisy; the recording has a signal; no register mismatch.
 - This is the safest audible-free path and should come before any speaker work.
+- Phone evidence, 2026-12-18: `mic=1` read the macros, SWR and HCTL without abort;
+  `mic=2 mic_step=1` set the codec's reset at TLMM offset 0x420000 (the south tile) and the pins, and was clean;
+  `mic=2 mic_step=3`: `the SoundWire link IS UP (COMP_STATUS 0x1)` and
+  `the codec's TX device is device 1 on the bus (ID 0xd01170223, status 1) after 0 ms`.
+  The TX master is a 1.5.1 one (COMP_HW_VERSION 0x1050001): the HCTL workaround is for 1.6 and later only.
 
 ### M3 -- playback port without amplifiers
 
