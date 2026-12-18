@@ -282,6 +282,9 @@ put(struct block *b, const char *name, uint32_t offset, uint32_t value)
 #define ITEM_SMP2P_OURS         429
 #define ITEM_SMP2P_THEIRS       443
 #define ITEM_CRASH_REASON       423
+#define ITEM_GLINK_DESCRIPTOR   478
+#define ITEM_GLINK_OUR_QUEUE    479
+#define ITEM_GLINK_THEIR_QUEUE  480
 
 static const volatile uint8_t *smem;
 
@@ -1413,19 +1416,19 @@ static struct block smem_lock = { "shared memory's lock", 0, 0x1000 }; /* where:
 
 /* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()). */
 static bool
-our_item_make(uint32_t partition)
+smem_private_item_make(uint32_t partition, uint32_t item, uint32_t bytes)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (bytes + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
 	lck_mtx_lock(&hakios_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
-	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
-	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
+	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item, item_size, need_bytes);
+	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock for item %u", step, item);
 	for (uint32_t ms = 0; ms <= 1000; ms++) {
 		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
 		owner = rd(smem_lock.base + LOCK_OWNER);
@@ -1445,9 +1448,12 @@ our_item_make(uint32_t partition)
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
-		    entry.size > header.size) {
+		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.size > header.size) {
 			break;
+		}
+		if (entry.item == item) {
+			printf("adsp: %u: item %u appeared while the allocation lock was held: nothing is written\n", step, item);
+			goto out;
 		}
 		at += sizeof(entry) + entry.padding_header + entry.size;
 	}
@@ -1460,9 +1466,9 @@ our_item_make(uint32_t partition)
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - bytes);
 	smem_poke(partition + at + 12, 0);
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
@@ -1473,6 +1479,64 @@ out:
 	printf("adsp: %u: the lock is released (it reads %u)\n", step, rd(smem_lock.base + LOCK_OWNER));
 	lck_mtx_unlock(&hakios_smem_alloc_lock);
 	return made;
+}
+
+/* An old allocation whose padding does not match its item's size: corrected only when that is safe. */
+static bool
+smem_private_item_repair_padding(uint32_t partition, uint32_t item, uint32_t bytes)
+{
+	struct smem_partition header;
+	struct smem_entry entry;
+	const uint32_t item_size = (bytes + 7) & ~7u, expected_padding = item_size - bytes;
+	uint32_t owner = ~0u, at;
+	bool repaired = false;
+
+	lck_mtx_lock(&hakios_smem_alloc_lock);
+	need(&smem_lock);
+	for (uint32_t ms = 0; ms <= 1000; ms++) {
+		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
+		owner = rd(smem_lock.base + LOCK_OWNER);
+		if (owner == LOCK_US) {
+			break;
+		}
+		sleep_ms(1);
+	}
+	if (owner != LOCK_US) {
+		printf("adsp: %u: cannot inspect item %u: shared-memory lock stays with processor %u\n", step, item, owner);
+		goto out;
+	}
+	if (!smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.free_cached ||
+	    header.free_cached > header.size) {
+		printf("adsp: %u: cannot inspect item %u: the partition's marks make no sense\n", step, item);
+		goto out;
+	}
+	for (at = sizeof(header); at < header.free_uncached;) {
+		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.size > header.size) {
+			break;
+		}
+		if (entry.item == item) {
+			if (entry.size != item_size || entry.padding_header != 0 || entry.padding_data > entry.size) {
+				printf("adsp: %u: item %u cannot be repaired safely: allocation %u bytes, padding %u/%u\n", step, item,
+				    entry.size, entry.padding_header, entry.padding_data);
+				goto out;
+			}
+			if (entry.padding_data != expected_padding) {
+				printf("adsp: %u: correcting item %u padding from %u to %u bytes; its allocation remains %u bytes\n", step,
+				    item, entry.padding_data, expected_padding, entry.size);
+				smem_poke(partition + at + 8, expected_padding | (uint32_t)entry.padding_header << 16);
+				hakios_barrier();
+			}
+			repaired = true;
+			break;
+		}
+		at += sizeof(entry) + entry.padding_header + entry.size;
+	}
+out:
+	if (owner == LOCK_US) {
+		wr(smem_lock.base + LOCK_OWNER, 0);
+	}
+	lck_mtx_unlock(&hakios_smem_alloc_lock);
+	return repaired;
 }
 
 static void glink_reset(void);
@@ -1495,7 +1559,7 @@ step_our_item(void)
 		printf("adsp: %u: item %u is there, at %#lx: a kernel before this one made it, and it is used again\n", step,
 		    ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
 	} else {
-		if (!our_item_make(partition)) {
+		if (!smem_private_item_make(partition, ITEM_SMP2P_OURS, sizeof(struct smp2p))) {
 			return false;
 		}
 		our_item = our_item_find();
@@ -1532,6 +1596,39 @@ step_our_item(void)
 	show_words("our item reads back", &ours);
 	tell("adsp: %u: our SMP2P item at %#lx: magic %#x, stop entry %d\n", step, SMEM_PHYS + our_item, ours.magic,
 	    smp2p_entry(&ours, OUR_ENTRY_STOP));
+	{
+		uint32_t queue_size = 0, queue = smem_item(ITEM_GLINK_OUR_QUEUE, &queue_size);
+
+		if (queue != 0) {
+			if (queue_size != 0x4000) {
+				tell("adsp: %u: GLINK's host queue (item %u) reads as %u bytes; checking its private allocation\n", step,
+				    ITEM_GLINK_OUR_QUEUE, queue_size);
+				if (!smem_private_item_repair_padding(partition, ITEM_GLINK_OUR_QUEUE, 0x4000)) {
+					return false;
+				}
+				queue = smem_item(ITEM_GLINK_OUR_QUEUE, &queue_size);
+				if (queue == 0 || queue_size != 0x4000) {
+					tell("adsp: %u: GLINK's host queue (item %u) remains the wrong size (%u; expected 16384)\n", step,
+					    ITEM_GLINK_OUR_QUEUE, queue_size);
+					return false;
+				}
+			}
+			tell("adsp: %u: GLINK's host queue (item %u) is already there, at %#lx, %u bytes\n", step,
+			    ITEM_GLINK_OUR_QUEUE, SMEM_PHYS + queue, queue_size);
+		} else {
+			if (!smem_private_item_make(partition, ITEM_GLINK_OUR_QUEUE, 0x4000)) {
+				return false;
+			}
+			queue = smem_item(ITEM_GLINK_OUR_QUEUE, &queue_size);
+			if (queue == 0 || queue_size != 0x4000) {
+				tell("adsp: %u: GLINK's host queue (item %u) did not read back at 16384 bytes\n", step,
+				    ITEM_GLINK_OUR_QUEUE);
+				return false;
+			}
+			tell("adsp: %u: made GLINK's host queue (item %u), at %#lx, %u bytes\n", step, ITEM_GLINK_OUR_QUEUE,
+			    SMEM_PHYS + queue, queue_size);
+		}
+	}
 	glink_reset();
 	return true;
 }
@@ -1690,9 +1787,6 @@ step_start(void)
 
 /* ---- GLINK (board/wifi.c; items 478 to 480 of our partition with the audio DSP) ------------------- */
 
-#define ITEM_GLINK_DESCRIPTOR   478
-#define ITEM_GLINK_OUR_QUEUE    479
-#define ITEM_GLINK_THEIR_QUEUE  480
 #include "glink_queue.h"             /* the descriptor's words, and the arithmetic of the two queues' marks */
 
 #define GLINK_INTENT_REUSE      1u
