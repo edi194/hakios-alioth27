@@ -3068,6 +3068,11 @@ loc_tick(void)
 		return 0;
 	}
 	if (loc.step < 2 && !loc.dms_found) {
+		static bool said;
+		if (!said) {
+			said = true;
+			say("mdm: 7: loc: step %u waits for DMS (found %d); LOC is %u:%u\n", loc.step, loc.dms_found, loc.node, loc.port);
+		}
 		return 0;                                       /* (DMS is announced in the same list: wait for it) */
 	}
 	if (loc.waiting != 0) {
@@ -3532,7 +3537,7 @@ ipcr_handle(const uint8_t *bytes, uint32_t length)
 			loc.node = s.node;
 			loc.port = s.port;
 		}
-		if (!mdm_cc && s.service == DMS_SERVICE && !loc.dms_found) {
+		if ((!mdm_cc || loc.wanted) && s.service == DMS_SERVICE && !loc.dms_found) {
 			loc.dms_found = true;
 			loc.dms_node = s.node;
 			loc.dms_port = s.port;
