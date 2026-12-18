@@ -306,6 +306,49 @@ no_frames(void)
 	CHECK(!tdm_clock_runs(), "a bit clock without frames is no interface running: %s", log_text);
 }
 
+/* A board whose sound goes to a MI2S port: one mux number per pin (the data line's differs), one pin left out,
+ * and no amplifier driver. The board table is the test's own: hakios_board() is asked for this one row. */
+static const struct hakios_board mi2s_board = {
+	.name = "mi2s-test",
+	.pins = { .tlmm = 0x0f100000 },
+	.smmu = { .apps = SMMU_AT },
+	.speaker = { .sda = 119, .scl = 120, .address = { 0x40, 0x41 }, .interrupt = { 113, 112 },
+		.sound_pin = { 133, 135, 0xff, 137 }, .sound_function = 1, .sound_function_count = 3,
+		.sound_functions = { 1, 1, 0, 3 }, .sound_port = 0x1004 },
+};
+
+static void
+mi2s_port(void)
+{
+	found = &mi2s_board;
+	looked = true;
+	pause_ms = 0;                  /* (the announcements would wait for the loader's log) */
+	start();
+	pins_on();
+	CHECK(written_cfg[133] == 1 && written_cfg[135] == 1 && written_cfg[137] == 1 && written_cfg[255] == 0,
+	    "three pins set up and the fourth left out: %u %u %u %u", written_cfg[133], written_cfg[135], written_cfg[137],
+	    written_cfg[255]);
+	CHECK((pin_regs[0x1000 * 133 / 4] >> 2 & 0xf) == 1 && (pin_regs[0x1000 * 135 / 4] >> 2 & 0xf) == 1 &&
+	    (pin_regs[0x1000 * 137 / 4] >> 2 & 0xf) == 3, "each pin's own function: %#x %#x %#x",
+	    pin_regs[0x1000 * 133 / 4], pin_regs[0x1000 * 135 / 4], pin_regs[0x1000 * 137 / 4]);
+	toggling[0] = 133;
+	toggling[1] = 135;
+	CHECK(tdm_clock_runs(), "the clock at the MI2S pins: %s", log_text);
+	/* the DSP: the interface, the clock, the port's start, then the stop and the clock off */
+	dsp_put = dsp_asked = 0;
+	for (unsigned i = 0; i < 5; i++) {
+		dsp_will(DSP_RESULT, 0);
+	}
+	CHECK(afe_on(), "the port started: %s", log_text);
+	CHECK(PORT == 0x1004 && CLOCK_MI2S_IBIT == 0x104, "the MI2S port and its clock: %#x %#x", PORT, CLOCK_MI2S_IBIT);
+	CHECK(dsp_heard[0].service == APR_SVC_AFE && dsp_heard[0].opcode == AFE_PORT_CMD_SET_PARAM_V2,
+	    "the interface on the port: %u %#x", dsp_heard[0].service, dsp_heard[0].opcode);
+	CHECK(dsp_heard[1].opcode == AFE_SVC_CMD_SET_PARAM, "the bit clock: %#x", dsp_heard[1].opcode);
+	CHECK(dsp_heard[2].opcode == AFE_PORT_CMD_DEVICE_START, "its start: %#x", dsp_heard[2].opcode);
+	CHECK(!group_on, "no TDM group for a MI2S port");
+	afe_off();
+}
+
 /* ---- the SMMU: the DSP's view of the buffers ---------------------------------------------------------------- */
 
 #define AUDIO           0x1801u         /* the made-up SoC's audio-stream */
@@ -837,6 +880,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
 		{ "the_boards_pins", the_boards_pins, 1 }, { "the_clock_watched_at_the_boards_pins", the_clock_watched_at_the_boards_pins, 1 },
 		{ "not_at_the_first_phones", not_at_the_first_phones, 1 }, { "no_frames", no_frames, 1 },
+		{ "mi2s_port", mi2s_port, 1 },
 		{ "smmu_set_up", smmu_set_up, 1 }, { "smmu_let_through", smmu_let_through, 1 },
 		{ "smmu_left_alone", smmu_left_alone, 8 }, { "smmu_faults_said", smmu_faults_said, 1 },
 		{ "the_streams_events", the_streams_events, 1 }, { "the_dsps_answers", the_dsps_answers, 1 },

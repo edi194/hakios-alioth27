@@ -4,6 +4,16 @@ Darwin 27.2 (iOS 27.2, 24B119) on alioth, SM8250-AC (Snapdragon 870). This docum
 research result on branch `audio-research`: what the hardware is, what the tree already has,
 what is missing, and the order in which the missing parts can be built and tested.
 
+## Implementation status on this branch (2026-12-18)
+
+| Milestone | State |
+| --- | --- |
+| M1 ADSP | board data and the `adsp` feature committed. The DSP firmware still has to be staged in the system image; the DSP has not been run on the phone. |
+| M2 capture | the `lpass { }` blocks and `mic-wcd938x` committed. The HCTL value is to confirm with `mic=1`; nothing has run on the phone. |
+| M3 MI2S playback | `sound-port`, per-pin mux functions, the MI2S AFE path and a MI2S host scenario committed. No amplifiers yet. |
+| M4 CS35L41 | not started; the 16.5 reference and the port order are in section 7. |
+| M5/M6 Darwin and calls | depend on M4. |
+
 ## 0. Short version
 
 - Darwin's audio server runs on the port and loads `HakiosAudio.driver`: the handoff logs have
