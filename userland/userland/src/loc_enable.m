@@ -9,11 +9,15 @@
  * The two calls are CoreLocation's private class methods (+[CLLocationManager
  * setLocationServicesEnabled:] and +[CLLocationManager setAuthorizationStatusByType:
  * forBundleIdentifier:]); the second needs this program's entitlements (loc_enable.entitlements).
+ * An authorization is given only for an application LaunchServices knows (it may still be starting
+ * at boot), and the answer is read back: the status it had, then the one it has a moment later.
  */
 #import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 @interface CLLocationManager (HakiosPrivate)
 + (void)setLocationServicesEnabled:(BOOL)enabled;
@@ -21,7 +25,35 @@
 + (int)authorizationStatusForBundleIdentifier:(NSString *)bundleIdentifier;
 @end
 
+@interface LSApplicationProxy : NSObject
++ (instancetype)applicationProxyForIdentifier:(NSString *)identifier;
+@property (readonly) NSURL *bundleURL;
+@end
+
 #define ALLOWED_WHEN_IN_USE 4
+
+/* is the application installed as LaunchServices knows it? Asked every 2 s, 60 s at most: an
+   authorization for a bundle it does not know goes nowhere */
+static bool
+installed(NSString *bundle)
+{
+	Class proxy = NSClassFromString(@"LSApplicationProxy");
+
+	if (proxy == Nil) {
+		return true;
+	}
+	for (int waited = 0; waited < 60; waited += 2) {
+		LSApplicationProxy *application = [proxy applicationProxyForIdentifier:bundle];
+
+		if (application.bundleURL != nil) {
+			printf("loc_enable: %s is installed (asked for %d s)\n", bundle.UTF8String, waited);
+			return true;
+		}
+		sleep(2);
+	}
+	printf("loc_enable: %s is not known to LaunchServices after 60 s\n", bundle.UTF8String);
+	return false;
+}
 
 int
 main(int argc, char **argv)
@@ -39,18 +71,32 @@ main(int argc, char **argv)
 			return 1;
 		}
 		[CLLocationManager setLocationServicesEnabled:on];
-		printf("loc_enable: Location Services %s\n", on ? "on" : "off");
+		for (int waited = 0; waited < 10 && [CLLocationManager locationServicesEnabled] != on; waited++) {
+			usleep(500000);
+		}
+		printf("loc_enable: Location Services %s (asked %s)\n",
+		    [CLLocationManager locationServicesEnabled] ? "on" : "off", on ? "on" : "off");
+		dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
 		for (int i = first; i < argc; i++) {
 			NSString *bundle = [NSString stringWithUTF8String:argv[i]];
+			int before, now;
 
-			if (![CLLocationManager respondsToSelector:@selector(setAuthorizationStatusByType:forBundleIdentifier:)]) {
+			if (![CLLocationManager respondsToSelector:@selector(setAuthorizationStatusByType:forBundleIdentifier:)] ||
+			    ![CLLocationManager respondsToSelector:@selector(authorizationStatusForBundleIdentifier:)]) {
 				printf("loc_enable: no setAuthorizationStatusByType:forBundleIdentifier: here\n");
 				break;
 			}
+			if (!installed(bundle)) {
+				continue;
+			}
+			before = [CLLocationManager authorizationStatusForBundleIdentifier:bundle];
 			[CLLocationManager setAuthorizationStatusByType:ALLOWED_WHEN_IN_USE forBundleIdentifier:bundle];
-			int status = [CLLocationManager respondsToSelector:@selector(authorizationStatusForBundleIdentifier:)] ?
-			    [CLLocationManager authorizationStatusForBundleIdentifier:bundle] : -1;
-			printf("loc_enable: %s allowed while in use (status now %d)\n", argv[i], status);
+			now = before;
+			for (int waited = 0; waited < 20 && now == before; waited++) {
+				usleep(500000);
+				now = [CLLocationManager authorizationStatusForBundleIdentifier:bundle];
+			}
+			printf("loc_enable: %s allowed while in use: status %d -> %d\n", argv[i], before, now);
 		}
 		fflush(stdout);
 	}
