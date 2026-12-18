@@ -69,6 +69,7 @@ extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_bt_qca6390_quiesce(void);
 extern void hakios_backlight_quiesce(void);
 extern void hakios_display_quiesce(void);   /* iokit/Kernel/MiniIOMobileFramebuffer.cpp: flipping undone */
+extern void hakios_usb_quiesce(void);       /* the USB controller stopped, its port back as it was found */
 extern void hakios_thermal_quiesce(void);
 extern void hakios_scmi_perf_quiesce(void);
 extern void hakios_camera_quiesce(void);
@@ -92,6 +93,19 @@ void loader_checkpoint(uint64_t n);
 char     loader_log[LOADER_LOG_SIZE] __attribute__((aligned(64)));
 uint32_t loader_log_len;
 static bool     loader_return_entered;
+
+/*
+ * A live copy of the console, in a ring, for a driver that carries it out of the phone while
+ * Darwin runs (the USB serial port): a reader takes loader_log_tee_total (how many characters
+ * have been written), then copies from (total - what it wants) on, and knows a character was
+ * overwritten already when the total has moved past the ring since. Written under the log's
+ * lock; the total is the only thing a reader orders against, with acquire/release.
+ */
+#define LOADER_LOG_TEE_SIZE (1024 * 1024)
+char loader_log_tee[LOADER_LOG_TEE_SIZE];
+volatile uint64_t loader_log_tee_total;
+extern const uint32_t loader_log_tee_size;
+const uint32_t loader_log_tee_size = LOADER_LOG_TEE_SIZE;
 
 /* One L1 table and one L2 table are enough to map a single 2 MB block. */
 static uint64_t loader_l1[512] __attribute__((aligned(4096)));
@@ -338,6 +352,13 @@ loader_log_put_locked(char c)
 {
 	if (!loader_log_linear && !loader_keep_replaying) {
 		loader_keep_char(c);
+	}
+	/* the live copy (a ring): only the reader's order against loader_log_tee_total matters */
+	{
+		uint64_t total = loader_log_tee_total;
+
+		loader_log_tee[total & (LOADER_LOG_TEE_SIZE - 1)] = c;
+		__atomic_store_n(&loader_log_tee_total, total + 1, __ATOMIC_RELEASE);
 	}
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
@@ -639,6 +660,7 @@ loader_return(void)
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
 	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
+	hakios_usb_quiesce();          /* the USB controller stopped if the kernel drove it, its DMA ended */
 	hakios_thermal_quiesce();       /* the processors' groups back at the rows they were found at */
 	hakios_scmi_perf_quiesce();     /* ... and, where the firmware sets them (SCMI), at the levels they were found at */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */

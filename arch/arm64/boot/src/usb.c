@@ -19,6 +19,8 @@ static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download
 static int download_ramdisk_append; /* ... "oem ramdisk append": after what is there (an image over 4 GB, in pieces) */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
 static int usb_connected;
+static int usb_rx_queued;            /* a receive left with the controller for the next command */
+static int usb_up;                  /* start_ex went through: the link is the loader's (until a run is lent it) */
 
 static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
 static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
@@ -63,6 +65,9 @@ usb_start(void)
 	static usb_device_descriptor_set set;
 	void *event;
 
+	if (usb_up) {
+		return 1;
+	}
 	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
 		/* Stock Qualcomm UEFI uses its private protocol and event to enable device mode. */
 		if (!EFI_ERROR(BS->create_event_ex(0x200 /* EVT_NOTIFY_SIGNAL */, 8 /* TPL_CALLBACK */, usb_dummy_notify, NULL,
@@ -88,12 +93,61 @@ usb_start(void)
 		print("usb: start failed %x\n", s);
 		return 0;
 	}
-	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
-	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
-		print("usb: no transfer buffers\n");
+	if (usb_rx_buf == NULL || usb_tx_buf == NULL) {
+		if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
+		    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
+			print("usb: no transfer buffers\n");
+			return 0;
+		}
+	}
+	usb_connected = 0;
+	usb_rx_queued = 0;
+	usb_up = 1;
+	print("usb: started\n");
+	return 1;
+}
+
+/*
+ * The USB controller lent to a kernel that drives it (usb=2..9, the kernel on another core): the
+ * firmware's device side is stopped, and the kernel's own driver takes the controller from
+ * scratch. The loader keeps the descriptors and the transfer buffers; usb_take_back() starts the
+ * link again when the kernel is back. Returns 1 when the controller was the loader's and is now
+ * stopped (the kernel may have it), 0 when there was nothing to lend.
+ */
+int usb_release(void);
+int usb_take_back(void);
+
+int
+usb_release(void)
+{
+	efi_status s;
+
+	if (USB == NULL || !usb_up || USB->stop == NULL) {
 		return 0;
 	}
-	print("usb: started\n");
+	s = USB->stop();
+	usb_up = 0;
+	usb_connected = 0;
+	usb_rx_queued = 0;
+	print("usb: stopped for the kernel (%x): it has the controller until the run ends\n", (uint64_t)s);
+	return 1;
+}
+
+/* The kernel is back: whatever it left in the controller is stopped, and the loader's link started again. */
+int
+usb_take_back(void)
+{
+	if (USB == NULL || usb_up) {
+		return 0;
+	}
+	if (USB->stop != NULL) {
+		(void)USB->stop();
+	}
+	if (!usb_start()) {
+		print("usb: THE LINK DID NOT COME BACK: the phone has to be restarted\n");
+		return 0;
+	}
+	print("usb: the link is the loader's again\n");
 	return 1;
 }
 

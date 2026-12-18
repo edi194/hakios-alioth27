@@ -31,6 +31,8 @@ entropy(uint8_t *out, unsigned length)
  * written to the log partition. Returns 0 if the kernel could not be started.
  */
 static int starts_with(const char *s, const char *prefix);
+int usb_release(void);          /* usb.c: the controller lent to the kernel, and taken back */
+int usb_take_back(void);
 
 /*
  * A core of the last kernel the firmware still says is on (the check at the end of run_kernel()): it runs that kernel's
@@ -803,6 +805,30 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	}
 	print("jumping to %x\n", entry_va + slide);
 	flush_log();
+	/*
+	 * A kernel that asks for usb=2..9 drives the USB controller itself (the DWC3 in device mode,
+	 * bsd/dev/board/usb.c): the firmware's device side is stopped here, the kernel is told so
+	 * (usbfree=1), and the link is started again when the kernel is back. Only when the kernel runs
+	 * on another core: with the kernel on this one the loader does not run during the run at all,
+	 * and the kernel takes the controller by itself (bootcpu=0).
+	 */
+	int usb_lent = 0;
+	if (kernel_mpidr != this_mpidr) {
+		for (const char *c = ba->commandLine; *c; c++) {
+			if (starts_with(c, "usb=") && (c == ba->commandLine || c[-1] == ' ') && c[4] >= '2' && c[4] <= '9' &&
+			    (c[5] == 0 || c[5] == ' ')) {
+				usb_lent = usb_release();
+				break;
+			}
+		}
+		if (usb_lent != 0) {
+			for (const char *a = " usbfree=1"; *a && n < BOOT_LINE_LENGTH - 1; a++) {
+				ba->commandLine[n++] = *a;
+			}
+			ba->commandLine[n] = 0;
+			print("usb: lent to the kernel for this run: %s\n", ba->commandLine);
+		}
+	}
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
@@ -844,6 +870,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 			if (status == OTHER_CPU_HUNG) {
 				/* the kernel still has that core; what it logged can be had all the same */
+				if (usb_lent != 0) {
+					usb_lent = 0;
+					(void)usb_take_back();  /* the kernel may still hold the controller: tried, and said if not */
+				}
 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
 				    (uint64_t)SILENCE_SECONDS);
 				set_result("hung", loader_ctx[CTX_LOG_LEN], 0);
@@ -852,6 +882,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				return 1;
 			} else if (status != 0) {
 				/* the kernel was told it would be on that core (return path, device tree): no second try */
+				if (usb_lent != 0) {
+					usb_lent = 0;
+					(void)usb_take_back();
+				}
 				if (status == OTHER_CPU_NOT_STARTED) {
 					print("core %x was started but never arrived\n", kernel_mpidr);
 					cores_left_on = 1;      /* (it may yet: into a window the next kernel would be copied into) */
@@ -879,6 +913,11 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (block_write_requested) {
 		print("ufs: %d writes into darwin, %d bytes, read back the same; %d refused\n", block_writes,
 		    block_write_bytes, block_writes_refused);
+	}
+	if (usb_lent != 0) {
+		/* the kernel drove the controller: the loader's link started again (or it says it did not) */
+		usb_lent = 0;
+		(void)usb_take_back();
 	}
 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not -- the core it ran on as
 	 * well, when that was not this one (it turns itself off after it has come back: a moment is given to it) */

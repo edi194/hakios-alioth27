@@ -12,7 +12,10 @@
 
 #include "fakekernel.h"
 
+#pragma GCC diagnostic ignored "-Wformat"
+
 extern char log_text[];
+int tsleep(void *chan, int pri, const char *wmesg, int timo);
 
 /* the addresses of the test phone (workbench/devices/phone-usb/soc.dtsi) */
 #define GCC_BASE        0x00100000u
@@ -57,13 +60,25 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 }
 
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+void selrecord(struct proc *p, struct selinfo *s, void *wql) { (void)p; (void)s; (void)wql; }
+void selwakeup(struct selinfo *s) { (void)s; }
+int tsleep(void *chan, int pri, const char *wmesg, int timo) { (void)chan; (void)pri; (void)wmesg; (void)timo; return 0; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
+
+/* the console tee the serial port reads (osfmk/arm64/loader_return.c in the kernel) */
+char loader_log_tee[4 * 1024 * 1024];
+volatile uint64_t loader_log_tee_total;
+const uint32_t loader_log_tee_size = sizeof(loader_log_tee);
 
 /* (the driver's includes are the kernel's: the fake kernel answers for them) */
 #define KERNEL 1
 #define HAKIOS_MMIO_TEST 1
 #include "board/board.c"
 #include "board/usb.c"
+/* (the DWC3 core has functions of its own called rd() and wr(): the macros of the kernel for its registers end here) */
+#undef rd
+#undef wr
+#include "board/usb_dwc3.c"
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -166,7 +181,7 @@ translation(void)
 	boot_args = "usb=1";
 	hakios_usb_init();
 	CHECK(logged("type 0 (translation), context 5"), "the match translates: %s", log_text);
-	CHECK(logged("usb:   CBAR5 0x10000 CBA2R0x1"), "its context bank: %s", log_text);
+	CHECK(logged("usb:   CBAR5 0x10000 CBA2R 0x1"), "its context bank: %s", log_text);
 	CHECK(logged("usb:   CB5 SCTLR 0x1 TCR 0x2f"), "and that bank's attributes: %s", log_text);
 }
 
@@ -181,6 +196,31 @@ no_match(void)
 	hakios_usb_init();
 	CHECK(logged("usb: no SMMU match takes stream 0"), "said: %s", log_text);
 	CHECK(logged("NOWHERE (unmatched streams fault)"), "and where the DMA would go: %s", log_text);
+}
+
+static void
+loader_keeps_it(void)
+{
+	phone("phone-usb");
+	reset_model();
+	boot_args = "usb=2 bootcpu=7";
+	hakios_usb_init();
+	CHECK(logged("the loader keeps a core of its own (bootcpu=7) and serves its link on this controller: left to it"),
+	    "with the loader on core 0 and no usbfree=1, the controller is not taken: %s", log_text);
+	CHECK(unexpected_writes == 0, "and nothing is written");
+}
+
+static void
+power_off_takeover(void)
+{
+	phone("phone-usb");
+	reset_model();
+	*reg(model_gcc, 0xf004) = 0;            /* the controller's power domain off: its registers would abort */
+	boot_args = "usb=2 bootcpu=7 usbfree=1";
+	hakios_usb_init();
+	CHECK(logged("the controller is not powered, clocked and in device mode as the firmware leaves it: not taken"),
+	    "said: %s", log_text);
+	CHECK(dwc_reads == 0 && unexpected_writes == 0, "the controller registers were not read, and nothing written");
 }
 
 static void
@@ -199,6 +239,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "power_off", power_off },
 		{ "translation", translation }, { "no_match", no_match }, { "board_without_the_part", board_without_the_part },
+		{ "loader_keeps_it", loader_keeps_it }, { "power_off_takeover", power_off_takeover },
 	};
 
 	if (argc < 2) {
