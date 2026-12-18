@@ -116,19 +116,19 @@
 		domain-cores = <4 3 1>;         // A55 x4, A77 x3, the A77 prime core (the cpu@ nodes' qcom,freq-domain)
 	};
 
-	// The low-power audio subsystem's blocks on the microphones' path, for the feature "mic-wcd938x". From the
-	// SoC's -audio.dtsi (the vendor's). tools/boards.py new finds the addresses and leaves the section commented
-	// out, with the SoundWire pins to fill in.
-	// lpass {
-		// tx-macro = <0x03220000>;     // tx-macro@3220000 (qcom,tx-macro): the codec macro of the capture side
-		// va-macro = <0x03370000>;     // va-macro@3370000 (qcom,va-macro)
-		// tx-swr = <0x03230000>;       // the SoundWire master under the TX macro (qcom,swr-mstr): its reg
-		// tx-swr-hctl = <0x...>;       // TO FILL IN: ... and its hardware control register, its qcom,swrm-hctl-reg
-		// lpi = <0x033c0000>;          // the subsystem's own pins: lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
-		// lpi-slew = <0x0355a000>;     // ... and that node's qcom,slew-reg
-		// swr-tx-pins = <0x...>;       // TO FILL IN: the TX SoundWire master's pins among them, its clock first, then its data
-		// swr-tx-slew = <0x...>;       // TO FILL IN: each pin's field in that slew register (the vendor's pinctrl-lpi.c)
-	// };
+	// The low-power audio subsystem blocks on the microphone path, for the feature "mic-wcd938x",
+	// from the phone device tree (tx/rx SoundWire masters, TX and VA macros, LPI pin controller).
+	// tx-swr-hctl is not in the alioth DTB: this is the same-SoC template value, to confirm by mic=1.
+	lpass {
+		tx-macro = <0x03220000>;     // tx-macro@3220000 (qcom,tx-macro): the codec macro of the capture side
+		va-macro = <0x03370000>;     // va-macro@3370000 (qcom,va-macro)
+		tx-swr = <0x03230000>;       // the SoundWire master under the TX macro (qcom,swr-mstr): its reg
+		tx-swr-hctl = <0x032a90a8>; // ... and its hardware control register (to verify)
+		lpi = <0x033c0000>;          // the subsystem pins: lpi_pinctrl@33c0000 (qcom,lpi-pinctrl)
+		lpi-slew = <0x0355a000>;     // ... and its qcom,slew-reg
+		swr-tx-pins = <0 1 2>;       // the TX SoundWire master pins: clock, then its data lines
+		swr-tx-slew = <0 2 4>;       // each pin field in that slew register (the vendor pinctrl-lpi.c)
+	};
 
 	// What the loader (arch/arm64/boot/) tells the kernel of the machine, for boards with a loader { } section.
 	platform {
