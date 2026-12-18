@@ -688,15 +688,25 @@ static id (*original_copy_sources)(id, SEL, int);
 static id
 shared_provider(id self, SEL selector)
 {
-	say("hakios: cameracaptured: the shared source backings provider is asked\n");
-	return original_shared_provider(self, selector);
+	id provider = original_shared_provider(self, selector);
+	id backings = provider != NULL ? ((id (*)(id, SEL))objc_msgSend)(provider, sel_registerName("sourceBackings")) : NULL;
+	long count = backings != NULL ? ((long (*)(id, SEL))objc_msgSend)(backings, sel_registerName("count")) : -1;
+
+	say("hakios: cameracaptured: the shared source backings provider is asked: %s, %ld backing(s)\n",
+	    provider != NULL ? object_getClassName(provider) : "nil", count);
+	return provider;
 }
 
 static id
 shared_manager(id self, SEL selector)
 {
-	say("hakios: cameracaptured: the shared source manager is asked\n");
-	return original_shared_manager(self, selector);
+	id manager = original_shared_manager(self, selector);
+
+	say("hakios: cameracaptured: the shared source manager is asked: %s, copy sources %s\n",
+	    manager != NULL ? object_getClassName(manager) : "nil",
+	    manager != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, sel_registerName("respondsToSelector:"),
+	    sel_registerName("copySourcesWithType:")) ? "yes" : "no");
+	return manager;
 }
 
 static id
