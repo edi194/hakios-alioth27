@@ -90,6 +90,22 @@
 		codec-reset = <32>;
 	};
 
+	// The sound path to the two Cirrus CS35L41 amplifiers: I2C SE3 (GPIO119 data, GPIO120 clock),
+	// shared reset GPIO114, interrupts GPIO113 (@0x40, left/"RCV") and GPIO112 (@0x41, right).
+	// Playback is the tertiary MI2S RX, AFE port 0x1004: GPIO133 bit clock (mux 1), GPIO135
+	// frame sync (mux 1), GPIO137 data out (mux 3). No speaker-aw88261 feature: the amplifiers
+	// themselves are not driven yet (Documentation/alioth-audio.md).
+	speaker {
+		sda = <119>;
+		scl = <120>;
+		addresses = <0x40 0x41>;
+		interrupts = <113 112>;
+		sound-pins = <133 135 0xff 137>;
+		sound-function = <1>;
+		sound-functions = <1 1 0 3>;
+		sound-port = <0x1004>;
+	};
+
 	// The PM8150's real-time clock (rtc@6000 on SID 0), as on munch
 	rtc {
 		peripheral = <0x060>;
