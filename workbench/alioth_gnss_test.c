@@ -128,9 +128,9 @@ main(void)
 	CHECK(hakios_alioth_gnss_position(&modem, &p) == 1, "a fix without the optional fields");
 	CHECK(p.speed == -1 && p.course == -1 && p.utc_ms == 0 && p.altitude == 0 && p.vertical_accuracy == 0, "defaults");
 
-	/* an intermediate report is a fix; a timed-out session's is not */
+	/* an intermediate report is no fix (an estimate, its uncertainty huge); a timed-out session's is not either */
 	report(4, 1);
-	CHECK(hakios_alioth_gnss_position(&modem, &p) == 1 && p.session_status == 1, "in progress");
+	CHECK(hakios_alioth_gnss_position(&modem, &p) == 0 && !p.valid && p.session_status == 1, "in progress");
 	report(4, 3);
 	CHECK(hakios_alioth_gnss_position(&modem, &p) == 0, "timeout");
 	report(4, 7);

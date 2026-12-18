@@ -108,9 +108,13 @@ The phone test is the coordinating agent's; this is what to boot and what to loo
    BUILD=24B119 bash darwin/userland/inj26.sh
    MESCAL=1 MODEM=1 RC_JOBS=darwin/userland/rc.jobs.location-test bash darwin/userland/root26-darwin.sh
    python3 arch/arm64/boot/mkpayload.py -o "$IOS/run27-location.bin" \
-       kernel=/home/build/work/xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 \
-       ramdisk="$IOS/root26-darwin.apfs" --cmdline 'cpus=7 serial=0 loader_return_after=1800 launchd_unsecure_cache=1 ufs=2 root_apfs=ufs_dsu bootcpu=7 gpu=1 metal=1 touchscreen=1 cpufreq=1 cpu_gov=0 gpu_recover=1 buttons=1 battery=1 fb_hz=120 wifi=1 bt=2 gpu_fair_ms=8 slpi=1 sensors=1 sbx=2 backlight=2 arcturus_hud=0 mdm_step=6 mdm_loc=1'
+       kernel=/home/build/work/xnu-12377-hakios/BUILD/obj/mach.development.bcm2837 \
+       ramdisk="$IOS/root26-darwin.apfs" --cmdline 'cpus=7 serial=0 loader_return_after=1800 launchd_unsecure_cache=1 ufs=2 root_apfs=ufs_dsu bootcpu=7 gpu=1 metal=1 touchscreen=1 cpufreq=1 cpu_gov=0 gpu_recover=1 buttons=1 battery=1 fb_hz=120 wifi=1 bt=2 gpu_fair_ms=8 slpi=1 sensors=1 sbx=2 backlight=2 arcturus_hud=0 mdm_pon_type=7 mdm_msi=1 mdm_irq=1 mdm_auto_restart_ms=4000 mdm_step=6 mdm_loc=1 mdm_listen=240'
    ```
+   `mdm_step=6` alone did not bring the modem's BHI up (`BHI DID NOT TAKE THE IMAGE`): `mdm_pon_type=7
+   mdm_msi=1 mdm_irq=1` are what worked. `mdm_listen` is how long the modem thread runs; the GNSS
+   session's own window is 240 s. With `mdm_cc=1`, `mdm_loc=1` is not usable yet (the two boot
+   argument parses are being made to share).
    `rc.jobs.location-test` makes locationd's stderr log (`location_status debug`), starts
    `loc_enable 1 com.apple.Maps` (Location Services on, and Maps allowed while in use, as Settings
    does it) and `location_status loop 10 &` (below); the standard prefix starts `xtra_fetch`.
@@ -129,6 +133,31 @@ The phone test is the coordinating agent's; this is what to boot and what to loo
 5. After the test, stop the modem and reboot to Android (`fastboot -s xnuloader oem stop`, then
    `reboot`), as for every test.
 
+## What the phone has shown
+
+2026-12-18, the first GNSS test whose session started (kernel of `alioth-integration` at `7760b375`,
+this branch's root and test job; `mdm_pon_type=7 mdm_msi=1 mdm_irq=1 mdm_auto_restart_ms=4000
+mdm_step=6 mdm_loc=1 mdm_listen=110`, no `mdm_cc=1`):
+
+- the modem came up (`BHI took the image`, mission mode), QRTR had 50 services and LOC was at node 3
+  port 75;
+- the session ran: DMS low power (5 -> 1), INFORM_CLIENT_REVISION, `STARTED (accepted)`,
+  INJECT_UTC_TIME; LOC has 141 messages (0x35, 0xa7, 0x38 and 0x39 among them) and the engine was on;
+- XTRA was fetched and given: 61,150 bytes in 60 parts of 1024 with message 0xa7, 60 taken, 0 refused,
+  `alioth_gnss_xtra: 3` -- 71 s after the reset, so only ~40 s of the 110 s run had it;
+- every position report was IN PROGRESS (status 1) with an accuracy of 9,999,000 m -- the engine's
+  "no measurement" value, ~10,000 km -- and every satellite report had 0 satellites: nothing was
+  heard, so there was no fix (`NO FIX ... 0 FIXES`).
+
+What it means: the LOC session, the receiver's engine and XTRA all work; nothing was heard in that
+run. A cold receiver needs tens of seconds with the sky in view and can take minutes indoors: the
+reference port (iOS 16.5, this phone) took 716 s for its first fix indoors with no help, 41-63 s
+with all of it. This run gave the engine 110 s, 40 of them with XTRA. A full 240 s session near a
+window (or outdoors) is the next test; 0 satellites is not yet a fault.
+
+gpsd's device was not seen in this run (no `#hkgnss` line): locationd did not start it, or it did
+not get to log. The locationd -> gpsd -> kernel path is the next layer after the receiver.
+
 ## `location_status`
 
 `/hakios/bin/location_status` (`userland/userland/src/location_status.c`) reads the kernel's numbers
@@ -143,7 +172,9 @@ works with no modem fix. The position is never printed, as the kernel driver nev
 
 ## Risks and next steps
 
-- GNSS depends on the modem bring-up being stable; it is being fixed in its own branch.
+- GNSS needs the modem up (`mdm_pon_type=7 mdm_msi=1 mdm_irq=1`) and the sky; a first fix can take
+  minutes indoors.
+- gpsd's device has not been seen yet; locationd's request for GNSS is the next thing to check.
 - A Wi-Fi position depends on Apple's service; if it does not answer, only GNSS and the seed are left.
 - The locationd patches are for one build (24B119); a different locationd is left unpatched by design.
 - TCC prompts in SpringBoard have not been tested yet.
