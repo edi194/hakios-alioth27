@@ -4219,6 +4219,16 @@ darwin_session(void)
 				darwin_longest_lines = darwin_now.frame_lines;  /* (the last written has taken over: none other is to come) */
 			}
 			(void)place_written(writing, next);
+			/*
+			 * The address for the frame after this one, written now as cam=4 writes it
+			 * (after the frame's done): a write at the frame's start (RUP) was not
+			 * taken by the write master, and the second frame never came (WM0 still
+			 * at the first buffer, the RDI's bytes counted whole).
+			 */
+			if (next >= 0) {
+				ife_set_address(FRAME_ADDRESSES + (uint64_t)next * ring_place_bytes);
+				ife_update();
+			}
 		}
 		if (sof) {
 			place_started(&writing, &next);
