@@ -2648,6 +2648,20 @@ static uint32_t gnss_seed_new, gnss_time_new;          /* (set by the sysctls, t
 static uint64_t gnss_time_at;                          /* (since_reset_ms() when the time was written)*/
 static unsigned gnss_seeds_given, gnss_times_given;
 
+/*
+ * The writers of the seed and the time: gpsd, whose device library gives them (components/location/gnss_device.cpp),
+ * and gpsd is _gpsd, not root -- com.apple.gpsd.plist's UserName, uid 267 in the system image's /etc/passwd -- or root.
+ * They are assistance, not control: the generic driver's kern.hakios.gnss_inject is CTLFLAG_ANYBODY.
+ */
+#define GPSD_UID 267
+static bool
+gnss_writer(void)
+{
+	kauth_cred_t cred = kauth_cred_get();
+
+	return kauth_cred_issuser(cred) || kauth_cred_getuid(cred) == GPSD_UID;
+}
+
 static int
 gnss_seed_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -2658,7 +2672,7 @@ gnss_seed_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2
 
 		return SYSCTL_OUT(req, &given, sizeof(given));
 	}
-	if (!kauth_cred_issuser(kauth_cred_get())) {
+	if (!gnss_writer()) {
 		return EPERM;
 	}
 	if (arg2) {

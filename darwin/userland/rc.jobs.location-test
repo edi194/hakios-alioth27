@@ -1,0 +1,3 @@
+/bin/ps -A
+/hakios/bin/loc_enable 1 com.apple.Maps &
+/hakios/bin/location_status loop 10 &
