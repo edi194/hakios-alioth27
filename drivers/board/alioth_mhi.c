@@ -1071,6 +1071,24 @@ alioth_mhi_tx_room(const struct alioth_mhi *host, unsigned number)
 	return 0;
 }
 
+void
+alioth_mhi_report_channels(struct alioth_mhi *host)
+{
+	if (host == NULL || host->io == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+		struct alioth_mhi_channel *c = &host->open[i];
+
+		if (!c->open) {
+			continue;
+		}
+		say(host, "MHI: channel %u dir %u slot %u", c->number, c->direction, c->slot);
+		say(host, "MHI:   elements %u ring wp/rp %llx/%llx", c->ring.elements, c->ring.wp, c->ring.rp);
+		say(host, "MHI:   done %u failed %u db %u", c->done, c->failed, c->db_mode ? 1 : 0);
+	}
+}
+
 int
 alioth_mhi_wait_ee(struct alioth_mhi *host, uint32_t ee, unsigned timeout_ms)
 {
