@@ -9,9 +9,10 @@
  *   oslog 'eventMessage CONTAINS "exception"'
  * One line per event: time, process[pid], type, subsystem:category, message.
  *
- * oslog --boot: from the start of the run (a line of rc.jobs), for what happens once, as the system comes up, and is
- * gone by the time anyone can log in: with boot-arg oslog=NAME[,NAME...] the events of the processes whose name
- * contains one of the NAMEs go to /private/var/tmp/oslog-boot.txt; without the boot-arg it does nothing.
+ * oslog --boot[ --modem]: from the start of the run (a line of rc.jobs), for what happens once, as the system comes up,
+ * and is gone by the time anyone can log in: with boot-arg oslog=NAME[,NAME...] the events of the processes whose name
+ * contains one of the NAMEs go to /dev/console; without the boot-arg it does nothing. --modem keeps only the modem's
+ * own lines (CommCenter, abm-helper), as the DAD debugging read them.
  */
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -119,7 +120,7 @@ main(int argc, char **argv)
 				[stream setFilterPredicate:predicate];
 			}
 			[stream setEventHandler:^(id<OSLogEventProxy> e) {
-				if (argc > 1 && strcmp(argv[1], "--boot") == 0) {
+				if (argc > 1 && strcmp(argv[1], "--boot") == 0 && argc > 2 && strcmp(argv[2], "--modem") == 0) {
 					const char *p = e.process.UTF8String ?: "";
 					if (strcmp(p, "CommCenter") != 0 && strcmp(p, "abm-helper") != 0) return;
 					const char *sub = e.subsystem.UTF8String ?: "";
