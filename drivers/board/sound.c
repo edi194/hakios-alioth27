@@ -145,8 +145,11 @@ get(struct block *b, const char *name, uint32_t offset)
 	uint32_t value;
 
 	if (b->base == 0) {
+		say("sound: mapping %s at %#x (%u bytes)\n", b->name, b->phys, b->size);
 		b->base = ml_io_map(b->phys, b->size);
 	}
+	/* said before the read as well: one that does not come back leaves this as the log's last line */
+	say("sound: reading %s %s (%#x)\n", b->name, name, b->phys + offset);
 	value = rd(b->base + offset);
 	say("sound: %s %s (%#x) = %#x\n", b->name, name, b->phys + offset, value);
 	return value;
@@ -575,6 +578,7 @@ space_find(void)
 		return false;
 	}
 	space.match = ~0u;
+	say("sound: looking through %u match registers for the audio stream %#x\n", matches, AUDIO_STREAM);
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(n)), s2cr = rd(apps_smmu.base + SMMU_S2CR(n));
 		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
@@ -690,6 +694,7 @@ space_on(void)
 	put(&apps_smmu_context, "fsr", SMMU_CB_FSR, SMMU_FSR_ALL);
 	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, space.context);
 	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+	say("sound: waiting for the SMMU to forget old translations\n");
 	for (unsigned ms = 0; rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS) & 1; ms++) {
 		if (ms == 100) {
 			say("sound: the SMMU does not finish forgetting old translations\n");
@@ -745,14 +750,22 @@ static bool
 shared_get(unsigned user)
 {
 	if (space_users == 0) {
+		say("sound: nothing else uses the DSP's memory: setting it up (%u KB)\n", SHARED_BYTES / 1024);
+		say("sound: the DSP's buffers are %s\n", buffer == 0 ? "to be made" : "made");
 		if (buffer == 0 && kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			buffer = 0;
 			say("sound: no memory for the DSP's buffers\n");
 			return false;
 		}
+		say("sound: the DSP's buffers are at %#lx\n", (unsigned long)buffer);
+		say("sound: the SMMU: %s\n", space.passed ? "the audio stream passes untranslated" :
+		    space.found ? "the audio stream and context are known" : "looking for a free stream and context");
 		if (!space.found && !space.passed && !space_find()) {
 			return false;
+		}
+		if (!space.passed && !space.on) {
+			say("sound: setting the audio stream up in the SMMU\n");
 		}
 		if (!space.passed && !space.on && !space_on()) {
 			space.found = false;    /* (the next try looks for free ones again, as after space_off()) */
@@ -789,6 +802,7 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 {
 	bool ok;
 
+	say("sound: the microphone's memory: taking the SMMU lock\n");
 	/*
 	 * The SMMU lock is the Wi-Fi's, the modem's and the sound's as well, and one of them stuck under it
 	 * would leave the microphone waiting for ever, saying nothing: it is given up on after two seconds.
@@ -800,7 +814,9 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 		}
 		sleep_ms(1);
 	}
+	say("sound: the SMMU lock is taken\n");
 	ok = shared_get(1);
+	say("sound: the microphone's memory is %s: giving the SMMU lock back\n", ok ? "taken" : "NOT taken");
 	lck_mtx_unlock(&hakios_smmu_lock);
 	if (ok) {
 		*memory = buffer + BUFFER_BYTES;

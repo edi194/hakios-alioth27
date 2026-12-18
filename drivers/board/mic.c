@@ -131,6 +131,9 @@ step(const char *what)
 	at_step = what;
 	step_began = mach_absolute_time();
 	step_count++;
+	if (what != NULL) {
+		say("mic: step: %s\n", what);
+	}
 }
 
 static void
