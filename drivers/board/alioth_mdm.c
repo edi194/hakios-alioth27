@@ -4915,15 +4915,22 @@ step_cc(void)
 		unsigned did = 0;
 		uint32_t ev_before = mhi.events;
 		uint32_t ev_delta;
-		bool hit_budget;
+		bool hit_budget, wedged = false;
 
 		if (!sat_arm_tried && iphw_open && since_reset_ms() >= sat_arm_at_ms) {
 			sat_arm_tried = true;
 			hakios_mdm_sat_arm("cellular ready: bridge live + IP_HW0 up + 15s");
 		}
 		err = cc_service_drain(&did);
+		if (err == 0 && umi_bb_wds_wedged()) {
+			wedged = true;
+			err = EIO;
+		}
 		if (err != 0) {
-			say("mdm: cc: MHI fault (%d); stopping link\n", err);
+			if (wedged)
+				say("mdm: cc: WDS has not answered since the Stop: taking the link down for a restart\n");
+			else
+				say("mdm: cc: MHI fault (%d); stopping link\n", err);
 			break;
 		}
 		ev_delta = mhi.events - ev_before;

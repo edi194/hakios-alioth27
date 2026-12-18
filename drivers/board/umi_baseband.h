@@ -46,6 +46,9 @@ int umi_modem_state(void);
 int umi_modem_restart(void);
 /* Full restarts performed since boot, for the periodic summary. */
 unsigned umi_modem_restarts(void);
+/* umi_modem.c/bridge: WDS has not answered since a Stop for BB_WDS_WEDGE_MS: the driver leaves the
+ * CommCenter loop so the link is taken down and the modem brought up again. 1 when so. */
+int umi_bb_wds_wedged(void);
 /* umi_modem.c: the transport died. Called on the modem thread after it has stopped the link, before the restart: the
  * bridge drops the X55's QRTR services, pools ABM's QMI clients, drops queued frames and answers what it owes ABM, so
  * nothing keeps pointing at a link that no longer exists. From then until umi_bb_modem_ready() every QMUX request from

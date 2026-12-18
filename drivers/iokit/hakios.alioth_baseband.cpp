@@ -206,12 +206,16 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 #define BB_WDS_HELD 8u
 #define BB_WDS_HELD_BYTES 192u
 #define BB_WDS_START_MS 30000u
+#define BB_WDS_WEDGE_MS 3000u
 struct bb_wds_held_entry { uint8_t used, channel; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
 static struct bb_wds_held_entry bb_wds_held[BB_WDS_HELD];
 static uint32_t bb_wds_held_head, bb_wds_held_count;
 static bool bb_wds_start_busy, bb_wds_serial = true;
 static uint32_t bb_wds_start_port, bb_wds_start_at;
 static uint16_t bb_wds_start_txn;
+// A WDS request the X55 never answered (the Stop after a call is what wedges it): the driver is asked to
+// take the link down and bring the modem up again, which is a real restart now that DMA is reused.
+static volatile uint32_t bb_wds_wedged_at;
 static bb_pdp_if bb_pdp_ifaces[CBP_INTERFACES];
 static uint32_t bb_pdp_next;
 // IP_HW0 is raw IP over QMAP (5): set by the kernel (umi_bb_link) and kept unless ABM's own WDA request changes it.
@@ -839,6 +843,16 @@ bb_wds_start_release(uint32_t port, uint16_t txn, const char *why)
   bb_wds_start_go = true;
 }
 
+// The driver (alioth_mdm.c) asks this while the link runs: a WDS request has been unanswered long enough
+// that the modem is taken down and brought up again.
+extern "C" int
+umi_bb_wds_wedged(void)
+{
+  const uint32_t at = __atomic_load_n(&bb_wds_wedged_at, __ATOMIC_RELAXED);
+
+  return at != 0 && bb_now_ms() - at >= BB_WDS_WEDGE_MS;
+}
+
 // A request cbq_from_host could not route (a client ABM no longer has, a service the X55 does not announce): answered.
 static void bb_answer_unrouted(uint32_t qmux, const uint8_t *f, uint32_t len)
 {
@@ -1382,6 +1396,12 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     // overlap it; during teardown they can only fail, so they are answered here with 0xf (info
     // unavailable, what the X55 itself returned after an answered Stop).
     if (msg == CBP_STOP) {
+      uint32_t hlen = 0;
+      const uint8_t *handle = cbd_find(sdu, n, 0x01, &hlen);
+      static uint32_t stops_said;
+      if (stops_said++ < 8)
+        BB_LOG("WDS stop: cid %u txn %u mux %u family %u handle %u\n", r.cid, cbd_rd16(sdu + 1), bb_pdp_clients[slot].mux,
+               bb_pdp_clients[slot].family, handle && hlen == 4u ? cbd_rd32(handle) : 0xffffffffu);
       bb_wds_stop_at[slot] = bb_now_ms();
       /* a start still waiting for the gate is answered here: the Stop comes first now */
       for (uint32_t i = 0, j = bb_wds_held_head; i < bb_wds_held_count; i++, j++) {
@@ -2858,6 +2878,7 @@ extern "C" void umi_bb_modem_ready(void)
   for (uint32_t i = 0; i < CBQ_MAX_SERVERS; i++) servers += bb_qmux.server[i].present;
   bb_modem_ready = true;
   bb_transport_lost = false;   // QMI answers again: ABM's next GetClientId must be served
+  bb_wds_wedged_at = 0;        // a fresh link: the WDS wedge of the one before is gone
   bb_control.in_reset = 0;
   const bool hello = bb_hello_wanted;
   bb_hello_wanted = false;
@@ -2889,6 +2910,7 @@ extern "C" void umi_bb_modem_lost(void)
   IOLockLock(bb_lock);
   bb_modem_ready = false;
   bb_transport_lost = true;    // from here on ABM's QMUX requests are dropped, not answered
+  bb_wds_wedged_at = 0;
   bb_control.in_reset = 1;
   bb_link_ok = false;
   bzero(bb_wda_ul, sizeof bb_wda_ul);
@@ -3299,6 +3321,12 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
            late.txn, late.cid, late.logical_port);
     if (cbq_client_find(&bb_qmux, late.channel, late.service, late.cid) == (int)(late.logical_port - CBQ_PORT_BASE))
       bb_answer_error(late.channel, late.service, late.cid, late.txn, late.message, UBP_ERR_INTERNAL, "X55 silent");
+    // A Stop that is never answered is the wedge: a Start can be slow (attach), a Stop cannot.
+    if (late.service == CBD_SVC_WDS && late.message == CBP_STOP && bb_wds_wedged_at == 0) {
+      bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
+      BB_LOG("WDS wedged: no answer to the Stop txn %u cid %u; the modem is restarted in %u ms\n", late.txn, late.cid,
+             BB_WDS_WEDGE_MS);
+    }
   }
   IOLockUnlock(bb_lock);
   for (uint32_t i = 0; i < n; i++) {
