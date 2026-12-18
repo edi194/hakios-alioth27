@@ -8,7 +8,7 @@ what is missing, and the order in which the missing parts can be built and teste
 
 | Milestone | State |
 | --- | --- |
-| M1 ADSP | board data and the `adsp` feature committed. The DSP firmware still has to be staged in the system image; the DSP has not been run on the phone. |
+| M1 ADSP | **Works on the phone** (2026-12-18): `adsp=1` brought the DSP up and linked it -- our GLINK host queue made (16384 bytes), the descriptor and both queues found, 8 APR services, node 5, 5408 ms after the kernel began. The firmware is in the system image's `/fw`. |
 | M2 capture | the `lpass { }` blocks and `mic-wcd938x` committed. The HCTL value is to confirm with `mic=1`; nothing has run on the phone. |
 | M3 MI2S playback | `sound-port`, per-pin mux functions, the MI2S AFE path and a MI2S host scenario committed. No amplifiers yet. |
 | M4 CS35L41 | not started; the 16.5 reference and the port order are in section 7. |
@@ -297,6 +297,16 @@ part comes last. None of them was run on the phone in this task.
 - Success: `adsp:` lines say the DSP came up and the services were listed, no panic, and the
   run returns to the loader.
 - If it fails: `adsp_step=1..11` shows which step; do not start sound yet.
+
+- Phone evidence, 2026-12-18 (the main agent, `run27-audio-research-adsp.bin`):
+  `adsp: 6: made GLINK's host queue (item 479), at 0x80acf198, 16384 bytes`;
+  `adsp: 8: GLINK found after 0 ms: descriptor 0x1d3310, ours 0x1cf198 of 16384 bytes, the DSP's 0x1d3340 of 16384`;
+  `adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), 5408 ms after the kernel began on it
+  (the root's waited for included): node 5, 8 services; it stays on`.
+  The battery manager was not opened by the DSP (`PMIC_RTR_ADSP_APPS`): a separate service, not the DSP's start.
+- What it took, in the kernel: the ADSP image is a **relocatable MDT** (its segments from 0x89500000 are moved to
+  the 0x8bb00000 carveout); its hash block is not at the offset the header names; and the **GLINK host queue**
+  (item 479) is the kernel's to allocate before the DSP starts.
 
 ### M2 -- capture (microphones)
 
