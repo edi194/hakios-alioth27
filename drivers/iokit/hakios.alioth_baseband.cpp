@@ -199,6 +199,19 @@ static struct cbp_client bb_pdp_clients[CBQ_MAX_CLIENTS];
 static uint32_t bb_pdp_owners[CBQ_MAX_CLIENTS];
 static enum wds_binding bb_wds_bindings[CBQ_MAX_CLIENTS];
 static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Network was sent (bb_lock)
+// One WDS Start Network to the X55 at a time: its WDS blocks on the first start (no answer at all) and answers the ones
+// behind it "device not ready" (0x1a); several in flight ended with the modem resetting. Starts of other clients wait
+// here, in order, until the one in flight is answered (or a Stop on its port is). After 30 s without an answer the
+// waiting ones are answered here instead of sent. wds_serial=0 turns it off.
+#define BB_WDS_HELD 8u
+#define BB_WDS_HELD_BYTES 192u
+#define BB_WDS_START_MS 30000u
+struct bb_wds_held_entry { uint8_t used, channel; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
+static struct bb_wds_held_entry bb_wds_held[BB_WDS_HELD];
+static uint32_t bb_wds_held_head, bb_wds_held_count;
+static bool bb_wds_start_busy, bb_wds_serial = true;
+static uint32_t bb_wds_start_port, bb_wds_start_at;
+static uint16_t bb_wds_start_txn;
 static bb_pdp_if bb_pdp_ifaces[CBP_INTERFACES];
 static uint32_t bb_pdp_next;
 // IP_HW0 is raw IP over QMAP (5): set by the kernel (umi_bb_link) and kept unless ABM's own WDA request changes it.
@@ -753,6 +766,74 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
   return true;
 }
 
+// ------------------------------------------------------------------ the WDS start gate (bb_lock held)
+// The X55's WDS takes one Start Network at a time: the first gets no answer while it is busy, the next ones
+// "device not ready" (0x1a), and several in flight were followed by the modem's reset. So starts of other
+// clients wait, in order, until the one in flight is answered (or its port's Stop is), or BB_WDS_START_MS pass.
+static bool bb_wds_start_go;   // a start finished: send the next held one from umi_bb_poll
+static void
+bb_wds_start_dispatch(void)
+{
+  static uint32_t said;
+  if (!bb_wds_start_go)
+    return;
+  bb_wds_start_go = false;
+  while (!bb_wds_start_busy && bb_wds_held_count) {
+    struct bb_wds_held_entry &q = bb_wds_held[bb_wds_held_head % BB_WDS_HELD];
+    struct cbq_result r;
+    bb_wds_held_head = (bb_wds_held_head + 1u) % BB_WDS_HELD;
+    bb_wds_held_count--;
+    if (!q.used)
+      continue;
+    memset(&r, 0, sizeof r);
+    r.kind = CBQ_TO_MODEM;
+    r.local_port = q.local_port; r.node = q.node; r.port = q.port;
+    r.channel = q.channel; r.service = CBD_SVC_WDS; r.cid = (uint8_t)q.cid;
+    bb_wds_start_busy = true;
+    bb_wds_start_port = q.local_port;
+    bb_wds_start_txn = q.txn;
+    bb_wds_start_at = bb_now_ms();
+    q.used = 0;
+    if (said++ < 16)
+      BB_LOG("WDS start gate: sending the held start cid %u txn %u (%u still waiting)\n", q.cid, q.txn, bb_wds_held_count);
+    if (!bb_forward(r, q.sdu, q.len))
+      bb_wds_start_busy = false;
+  }
+}
+
+// 1 when the start was put in the queue (the caller sends nothing).
+static bool
+bb_wds_start_hold(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
+{
+  if (!bb_wds_serial)
+    return false;
+  if (bb_wds_held_count >= BB_WDS_HELD || n > BB_WDS_HELD_BYTES) {
+    bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), cbd_rd16(sdu + 3), 0x0fu, "WDS start queue full");
+    return true;
+  }
+  struct bb_wds_held_entry &q = bb_wds_held[(bb_wds_held_head + bb_wds_held_count) % BB_WDS_HELD];
+  q.used = 1; q.channel = (uint8_t)r.channel; q.txn = cbd_rd16(sdu + 1);
+  q.local_port = r.local_port; q.node = r.node; q.port = r.port; q.cid = r.cid; q.len = n;
+  memcpy(q.sdu, sdu, n);
+  bb_wds_held_count++;
+  static uint32_t said;
+  if (said++ < 16)
+    BB_LOG("WDS start held: cid %u txn %u (%u waiting behind the one in flight)\n", r.cid, q.txn, bb_wds_held_count);
+  return true;
+}
+
+static void
+bb_wds_start_release(uint32_t port, uint16_t txn, const char *why)
+{
+  if (!bb_wds_start_busy || port != bb_wds_start_port || (txn && txn != bb_wds_start_txn))
+    return;
+  static uint32_t said;
+  if (said++ < 16)
+    BB_LOG("WDS start gate: txn %u %s after %u ms\n", bb_wds_start_txn, why, bb_now_ms() - bb_wds_start_at);
+  bb_wds_start_busy = false;
+  bb_wds_start_go = true;
+}
+
 // A request cbq_from_host could not route (a client ABM no longer has, a service the X55 does not announce): answered.
 static void bb_answer_unrouted(uint32_t qmux, const uint8_t *f, uint32_t len)
 {
@@ -1276,12 +1357,43 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     }
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
+    if (msg == WDS_BIND_SUBSCRIPTION) {
+      uint32_t len = 0;
+      const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
+      static uint32_t said;
+      if (said++ < 8)
+        BB_LOG("WDS host bind subscription %u cid %u\n", v && len == 1u ? v[0] : 0xffffu, r.cid);
+    }
+    if (msg == CBP_START) {
+      uint32_t len = 0;
+      const uint8_t *profile = cbd_find(sdu, n, 0x31, &len);
+      static uint32_t said;
+      if (said++ < 16)
+        BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
+               bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
+    }
+    // One start in flight: the others wait (see the gate above).
+    if (msg == CBP_START && bb_wds_serial && (bb_wds_start_busy || bb_wds_held_count) && bb_wds_start_hold(r, sdu, n))
+      break;
+    if (msg == CBP_START && bb_wds_serial && !bb_wds_start_busy) {
+      bb_wds_start_busy = true;
+      bb_wds_start_port = r.local_port;
+      bb_wds_start_txn = cbd_rd16(sdu + 1);
+      bb_wds_start_at = bb_now_ms();
+    }
     // A Stop Network is being processed by the X55: send nothing else on this client until it answers,
     // or 5 s pass. The post-Stop 0x2d/0x5569/0x5568 (the SIM swap's reconfiguration) are what used to
     // overlap it; during teardown they can only fail, so they are answered here with 0xf (info
     // unavailable, what the X55 itself returned after an answered Stop).
     if (msg == CBP_STOP) {
       bb_wds_stop_at[slot] = bb_now_ms();
+      /* a start still waiting for the gate is answered here: the Stop comes first now */
+      for (uint32_t i = 0, j = bb_wds_held_head; i < bb_wds_held_count; i++, j++) {
+        struct bb_wds_held_entry &q = bb_wds_held[j % BB_WDS_HELD];
+        if (!q.used || q.local_port != r.local_port) continue;
+        q.used = 0;
+        bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "WDS stop before start");
+      }
     } else if (bb_pdp_clients[slot].stop_pending && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
       bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), msg, 0x0fu, "WDS Stop pending");
       break;
@@ -1294,6 +1406,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         binding = WDS_EXPLICIT;
       else if (action == WDS_BIND_AFTER_MUX && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
         binding = WDS_FALLBACK;
+    } else if (msg == CBP_START) {
+      bb_wds_start_release(r.local_port, cbd_rd16(sdu + 1), "not sent");
     }
     break;
   }
@@ -2696,6 +2810,9 @@ extern "C" void umi_bb_publish(void)
   int apnlocal = 0;
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
+  int wdsserial = 1;
+  bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
+  BB_LOG("WDS start gate %s (wds_serial)\n", bb_wds_serial ? "on: one Start Network to the X55 at a time" : "off");
   IOService *provider = IOService::getResourceService();
   int made = 0;
   bb_nub_service = provider ? bb_publish<AppleBaseband>(provider, ~0u, "/baseband") : nullptr;
@@ -2780,6 +2897,14 @@ extern "C" void umi_bb_modem_lost(void)
     answered++;
     bb_answer_error(e.channel, e.service, e.cid, e.txn, e.message, UBP_ERR_INTERNAL, "X55 link lost");
   }
+  while (bb_wds_held_count) {
+    struct bb_wds_held_entry &q = bb_wds_held[bb_wds_held_head % BB_WDS_HELD];
+    bb_wds_held_head = (bb_wds_held_head + 1u) % BB_WDS_HELD;
+    bb_wds_held_count--;
+    bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), UBP_ERR_INTERNAL, "X55 link lost");
+  }
+  bb_wds_start_busy = false;
+  bb_wds_start_go = false;
   uint32_t queued = 0;
   while (bb_tx_count) {
     IOFreeData(bb_txq[bb_tx_head].data, bb_txq[bb_tx_head].len);
@@ -2972,6 +3097,12 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
       IOLockUnlock(bb_lock);
       return 1;
     }
+    // The X55 finished the start the gate waits for (even past its own timeout: the answer may be late), or
+    // it answered a Stop on that port: the next held start may go.
+    if (r.service == CBD_SVC_WDS && message == CBP_START)
+      bb_wds_start_release(dst_port, (uint16_t)txn, "answered");
+    else if (r.service == CBD_SVC_WDS && message == CBP_STOP)
+      bb_wds_start_release(dst_port, 0, "after the stop");
     if (!ubp_answer(&bb_pending, dst_port, txn, &e)) {
       // Already answered here (timeout) or never asked: ABM must not get a second answer.
       if (bb_req_lines++ < BB_REQ_LINES)
@@ -3095,6 +3226,21 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   // before bb_lock because the ifnet walk takes ifnet locks and may sleep (Z_WAITOK).
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   IOLockLock(bb_lock);
+  if (bb_wds_start_busy && bb_now_ms() - bb_wds_start_at >= BB_WDS_START_MS) {
+    // The X55 never answered the start in flight: do not hand it another one (it is what ended in the modem
+    // resetting); answer the waiting ones here so the host's own retry can decide.
+    BB_LOG("WDS start gate: no answer in %u ms; %u waiting starts answered here, not sent\n", BB_WDS_START_MS, bb_wds_held_count);
+    bb_wds_start_busy = false;
+    bb_wds_start_go = false;
+    while (bb_wds_held_count) {
+      struct bb_wds_held_entry &q = bb_wds_held[bb_wds_held_head % BB_WDS_HELD];
+      bb_wds_held_head = (bb_wds_held_head + 1u) % BB_WDS_HELD;
+      bb_wds_held_count--;
+      if (!q.used) continue;
+      bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "X55 WDS busy");
+    }
+  }
+  bb_wds_start_dispatch();
   ims_apply_switch();
   /* D3 (v30 diag): IMSA stops answering 6-20 s into a VoLTE attempt, 60-95 s before the whole PCIe
    * function leaves the bus (v29t/u/v). umi_ims.inc times a request out inside ims_poll; sampling the
