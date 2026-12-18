@@ -765,6 +765,83 @@ hook_source_manager(void)
 	    "manager with backings %d, copy sources %d\n", init, getter, shared, manager, with_backings, copied);
 }
 
+/*
+ * The model-specific camera plists. CMCapture makes the source info
+ * dictionaries from AVCaptureSession.plist of the phone's model
+ * (FigCaptureGetModelSpecificName, csu_createSourceInfoDictionariesFromAVCaptureSessionPlist...):
+ * the image has iOS/AVCaptureSession.plist (no AVCaptureDevices) and
+ * N104/AVCaptureSession.plist (with them), and no directory for this phone.
+ * Our copy in the small image is given instead, and every such lookup is said.
+ */
+#define CAMERA_PLIST_DIR        "/hakios/fw/camera"
+
+typedef CFURLRef (*bundle_resource_fn)(CFBundleRef, CFStringRef, CFStringRef, CFStringRef);
+static bundle_resource_fn original_bundle_resource;
+
+static bool
+camera_plist(CFStringRef name, CFStringRef type, char *out, size_t size)
+{
+	char n[64] = "", t[32] = "";
+
+	if (name != NULL) {
+		CFStringGetCString(name, n, sizeof(n), kCFStringEncodingUTF8);
+	}
+	if (type != NULL) {
+		CFStringGetCString(type, t, sizeof(t), kCFStringEncodingUTF8);
+	}
+	if ((strcmp(n, "AVCaptureSession") != 0 && strcmp(n, "CameraSetup") != 0) || strcmp(t, "plist") != 0) {
+		return false;
+	}
+	snprintf(out, size, "%s/%s.plist", CAMERA_PLIST_DIR, n);
+	return true;
+}
+
+static CFURLRef
+bundle_resource(CFBundleRef bundle, CFStringRef name, CFStringRef type, CFStringRef subdir)
+{
+	char path[128];
+
+	if (camera_plist(name, type, path, sizeof(path))) {
+		CFStringRef file = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
+		CFURLRef url = file != NULL ? CFURLCreateWithFileSystemPath(NULL, file, kCFURLPOSIXPathStyle, false) : NULL;
+
+		if (file != NULL) {
+			CFRelease(file);
+		}
+		say("hakios: cameracaptured: the camera plist given from %s\n", path);
+		return url;
+	}
+	return original_bundle_resource(bundle, name, type, subdir);
+}
+
+/* dyld hands the calls to CFBundleCopyResourceURL to the function above (__DATA,__interpose) */
+#define DYLD_INTERPOSE(_replacement, _replacee) 	__attribute__((used)) static struct { const void *replacement; const void *replacee; } 	_interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { 		(const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee };
+
+extern CFURLRef CFBundleCopyResourceURL(CFBundleRef, CFStringRef, CFStringRef, CFStringRef);
+DYLD_INTERPOSE(bundle_resource, CFBundleCopyResourceURL)
+
+/* the same for NSBundle's two lookups */
+typedef id (*bundle_url_fn)(id, SEL, id, id);
+static bundle_url_fn original_bundle_url[2];
+
+static id
+bundle_url(id self, SEL selector, id name, id type)
+{
+	char path[128];
+
+	if (camera_plist((CFStringRef)name, (CFStringRef)type, path, sizeof(path))) {
+		CFStringRef file = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
+		CFURLRef url = file != NULL ? CFURLCreateWithFileSystemPath(NULL, file, kCFURLPOSIXPathStyle, false) : NULL;
+
+		if (file != NULL) {
+			CFRelease(file);
+		}
+		say("hakios: cameracaptured: the camera plist given from %s\n", path);
+		return (id)url;
+	}
+	return original_bundle_url[selector == sel_registerName("URLForResource:withExtension:") ? 0 : 1](self, selector, name, type);
+}
+
 static void
 camera_init(void)
 {
@@ -821,6 +898,22 @@ camera_init(void)
 	}
 	hook_source_registration();
 	hook_source_manager();
+	{
+		static const char *const names[2] = { "URLForResource:withExtension:", "URLForResource:withExtension:subdirectory:" };
+
+		original_bundle_resource = (bundle_resource_fn)dlsym(RTLD_NEXT, "CFBundleCopyResourceURL");
+	if (original_bundle_resource != NULL) {
+			say("hakios: cameracaptured: the bundle resource lookup is watched for the camera plists\n");
+		}
+		for (int i = 0; i < 2; i++) {
+			Class cls = objc_getClass("NSBundle");
+			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(names[i])) : NULL;
+
+			if (m != NULL && original_bundle_url[i] == NULL && strcmp(method_getTypeEncoding(m), "@@:@@") == 0) {
+			original_bundle_url[i] = (bundle_url_fn)method_setImplementation(m, (IMP)bundle_url);
+			}
+		}
+	}
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
 	 * makes of them: logged now (names and types), so the next hook knows what to replace.
