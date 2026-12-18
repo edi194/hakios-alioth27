@@ -1,0 +1,21 @@
+# Home screen test: RC_JOBS=darwin/userland/rc.jobs.ui-savant-home
+# Boot with oslog=WidgetRenderer,WeatherWidget,weatherd,chronod,CalendarWidgetExtension (optionally metal_fps=1).
+# No application is opened: the home screen's Weather and Calendar widgets are left to draw themselves, and the
+# job answers the Weather widget's first-use location alert (Allow While Using App) if it is up, then goes home.
+# The Wi-Fi network is joined by the kernel from firmware/alioth/fw/network (never committed).
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/xpc_wake com.apple.weatherd.weatherkit com.apple.weatherd.database &
+/hakios/bin/sapd_tail 20 >> /dev/console &
+# the lock screen up, then the home screen with its widgets
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 20
+# the Weather widget's location alert (Allow While Using App is at half the width, three fifths down);
+# with no alert this is a tap on the home screen, and the home gesture after it undoes what it may have opened
+/hakios/bin/rwtouch tap 0.5 0.6 wait 5 swipe 0.5 0.995 0.5 0.55 150 wait 15
+# page right and back, so the widgets are drawn again, then stay on the home screen
+/hakios/bin/rwtouch swipe 0.85 0.5 0.15 0.5 250 wait 2 swipe 0.15 0.5 0.85 0.5 250 wait 15
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A
