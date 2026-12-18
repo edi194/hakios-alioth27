@@ -127,9 +127,9 @@ main(int argc, char **argv)
 				[stream setFilterPredicate:predicate];
 			}
 			[stream setEventHandler:^(id<OSLogEventProxy> e) {
-				if (modem) {
-					const char *p = e.process.UTF8String ?: "";
-					if (strcmp(p, "CommCenter") != 0 && strcmp(p, "abm-helper") != 0) return;
+				const char *p = e.process.UTF8String ?: "";
+				if (modem || (boot && (strcmp(p, "CommCenter") == 0 || strcmp(p, "abm-helper") == 0))) {
+					/* (the modem's noise filter: another process the boot-arg names is printed as it comes) */
 					const char *sub = e.subsystem.UTF8String ?: "";
 					const char *cat = e.category.UTF8String ?: "";
 					const char *msg = e.composedMessage.UTF8String ?: "";
