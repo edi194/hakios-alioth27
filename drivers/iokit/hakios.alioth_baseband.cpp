@@ -898,6 +898,11 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
   if (ims_pdp_observe(slot, sdu, n))
     BB_LOG("pdp: WDS type %u message 0x%x txn %u mux %u family %u active %u error %u address-fields %u\n",
       sdu[0], cbd_rd16(sdu + 3), cbd_rd16(sdu + 1), c.mux, c.family, c.active, sdu[0] == 2 ? cbd_error(sdu, n) : 0, c.settings);
+  if (sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && !cbd_error(sdu, n)) {
+    static uint32_t said;
+    if (said++ < 8)
+      BB_LOG("WDS start answer: cid %u mux %u family %u handle %u\n", cid, c.mux, c.family, c.handle);
+  }
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     uint32_t reason_size = 0, verbose_size = 0;
@@ -1173,6 +1178,24 @@ static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
   BB_LOG("WDS req msg 0x%x len %u tlvs=[%s]\n", msg, n, desc);
 }
 
+// The X55's WDS indications, header and TLV types only (0x8c Extended IP Config arrives right after a Stop).
+static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
+{
+  static uint32_t logged;
+  if (logged >= 24 || !cbd_sdu_ok(sdu, n)) return;
+  char desc[128];
+  uint32_t used = 0, end = 7u + cbd_rd16(sdu + 5);
+  desc[0] = 0;
+  for (uint32_t at = 7u; at + 3u <= end && used + 10u < sizeof desc;) {
+    const uint32_t l = cbd_rd16(sdu + at + 1);
+    if (at + 3u + l > end) break;
+    used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x:%u", used ? " " : "", sdu[at], l);
+    at += 3u + l;
+  }
+  logged++;
+  BB_LOG("WDS ind msg 0x%x len %u tlvs=[%s]\n", cbd_rd16(sdu + 3), n, desc);
+}
+
 // wds_apn_local=1 (off by default; 2026-12-08, issue #6 by @quanliew28): iOS's attach-APN push after a hand edit in
 // Settings > Cellular > Cellular Data Network -- WDS Modify Profile (0x28) naming profile index 255 (TLV 0x01 = type /
 // 255) with Apple's extension TLVs (0xa1..0xf0) -- is refused by the X55 (error 0x51), and CommCenter then resets the
@@ -1391,10 +1414,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
     }
-    // A Stop Network is being processed by the X55: send nothing else on this client until it answers,
-    // or 5 s pass. The post-Stop 0x2d/0x5569/0x5568 (the SIM swap's reconfiguration) are what used to
-    // overlap it; during teardown they can only fail, so they are answered here with 0xf (info
-    // unavailable, what the X55 itself returned after an answered Stop).
+    // A Stop Network is being processed by the X55: its Apple-private status notifications (0x55xx) are
+    // answered here with 0xf (info unavailable, what the X55 itself returned after an answered Stop) for
+    // 5 s, so they do not overlap it. Standard requests (0x2d Get Current Settings, the teardown's own read)
+    // still go to the X55: holding them back may be what keeps its WDS from finishing the Stop.
     if (msg == CBP_STOP) {
       uint32_t hlen = 0;
       const uint8_t *handle = cbd_find(sdu, n, 0x01, &hlen);
@@ -1410,7 +1433,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         q.used = 0;
         bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "WDS stop before start");
       }
-    } else if (bb_pdp_clients[slot].stop_pending && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
+    } else if (bb_pdp_clients[slot].stop_pending && (msg & 0xff00u) == 0x5500u && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
       bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), msg, 0x0fu, "WDS Stop pending");
       break;
     }
@@ -3150,7 +3173,10 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
   if (r.kind == CBQ_TO_HOST && r.channel < CBQ_CHANNELS) {
     voice_note("rx", r, sdu, size);
     ims_note("rx", r, sdu, size);
-    if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
+    if (r.service == CBD_SVC_WDS) {
+      bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
+      if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
+    }
     if (r.service == BB_SVC_WDA) {
       bb_wda_answer(sdu, size);
       const uint32_t wslot = dst_port - CBQ_PORT_BASE;

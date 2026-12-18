@@ -4927,10 +4927,12 @@ step_cc(void)
 			err = EIO;
 		}
 		if (err != 0) {
-			if (wedged)
+			if (wedged) {
+				alioth_mhi_report_channels(&mhi);
 				say("mdm: cc: WDS has not answered since the Stop: taking the link down for a restart\n");
-			else
+			} else {
 				say("mdm: cc: MHI fault (%d); stopping link\n", err);
+			}
 			break;
 		}
 		ev_delta = mhi.events - ev_before;
