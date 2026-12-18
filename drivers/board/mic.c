@@ -1120,7 +1120,7 @@ adc1_on(void)
 
 static uint32_t smic_input = 1;         /* boot-arg mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) */
 static bool dec_taken, va_mic_taken;
-static unsigned bolero_version;         /* 20 or 21: the digital codec's own core ID (bolero_soc_codec_probe()) */
+static unsigned bolero_version;         /* 20, 21, or 10 for a 1.x: the digital codec's own core ID (bolero_soc_codec_probe()) */
 static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as it was found */
 
 /*
@@ -1144,10 +1144,13 @@ bolero_look(void)
 {
 	uint32_t id0 = get(&va_macro, "CORE_ID_0", VA_CORE_ID_0) & 0xff, id1 = get(&va_macro, "CORE_ID_1", VA_CORE_ID_1) & 0xff;
 
-	bolero_version = id0 == 0x01 && id1 == 0x0f ? 20 : id0 == 0x02 && id1 == 0x0e ? 21 : 0;
-	say("mic: the digital codec is bolero %s\n", bolero_version == 20 ? "2.0" : bolero_version == 21 ? "2.1" : "OF AN UNKNOWN VERSION");
+	bolero_version = id0 == 0x01 && id1 == 0x0f ? 20 : id0 == 0x02 && id1 == 0x0e ? 21 : 10;
+	/* (alioth: kona's bolero is a 1.x, its core ID other than 2.0's and 2.1's; its SoundWire mics' clock dividers are
+	 * left as reset has them, as mainline Linux leaves them on sm8250) */
+	say("mic: the digital codec is bolero %s (core ID %#x %#x)\n",
+	    bolero_version == 20 ? "2.0" : bolero_version == 21 ? "2.1" : "1.x", id0, id1);
 	if (bolero_version != 21) {
-		return bolero_version == 20;
+		return true;
 	}
 	for (unsigned i = 0; i < 3; i++) {
 		found_va_mic[i] = get(&va_macro, "SWR_MIC_CTL (as found)", VA_SWR_MIC_CTL0 + 4 * i);

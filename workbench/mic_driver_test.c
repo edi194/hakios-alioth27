@@ -830,17 +830,17 @@ bolero_2_0(void)
 	    at(TX_AT + TX_SWR_MIC0_CTL));
 }
 
-/* an ID of neither, or half of one: not taken, said, nothing written */
+/* an ID of neither 2.0 nor 2.1: a 1.x (alioth's is 00 0f), taken, said, nothing written */
 static void
-bolero_unknown(void)
+bolero_1x(void)
 {
-	static const uint32_t ids[][2] = { { 0x03, 0x0e }, { 0x01, 0x0e }, { 0x02, 0x0f }, { 0x00, 0x00 } };
+	static const uint32_t ids[][2] = { { 0x00, 0x0f }, { 0x03, 0x0e }, { 0x00, 0x00 } };
 
 	for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
 		macros(ids[i][0], ids[i][1], 0x00);
-		CHECK(!bolero_look(), "%02x %02x: not taken", ids[i][0], ids[i][1]);
+		CHECK(bolero_look(), "%02x %02x: taken as 1.x", ids[i][0], ids[i][1]);
 	}
-	CHECK(strstr(log_text, "the digital codec is bolero OF AN UNKNOWN VERSION") != NULL, "said: %s", log_text);
+	CHECK(strstr(log_text, "the digital codec is bolero 1.x") != NULL, "said: %s", log_text);
 	CHECK(write_count == 0, "nothing written: %u", write_count);
 }
 
@@ -1193,7 +1193,7 @@ main(int argc, char **argv)
 		{ "adc1_turned_on", adc1_turned_on }, { "the_codec_left_as_it_is", the_codec_left_as_it_is },
 		{ "the_codec_does_not_take_it", the_codec_does_not_take_it }, { "the_ring_darwin_reads", the_ring_darwin_reads },
 		{ "reads_at_the_edges", reads_at_the_edges }, { "the_dsps_read_events", the_dsps_read_events },
-		{ "bolero_2_1", bolero_2_1 }, { "bolero_2_0", bolero_2_0 }, { "bolero_unknown", bolero_unknown },
+		{ "bolero_2_1", bolero_2_1 }, { "bolero_2_0", bolero_2_0 }, { "bolero_1x", bolero_1x },
 		{ "decimator_filter_moved", decimator_filter_moved }, { "decimator_filter_in_place", decimator_filter_in_place },
 		{ "an_unanswered_start_stopped", an_unanswered_start_stopped },
 		{ "an_unanswered_clock_turned_off", an_unanswered_clock_turned_off },
