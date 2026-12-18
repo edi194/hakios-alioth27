@@ -77,6 +77,7 @@ enum {
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 	HAKIOS_HAS_MODEM_SDX55   = 1u << 24,  /* an external SDX55M modem on PCIe2, its SMMU stream and MHI/QRTR
 	                                         * (board/alioth_mdm.c, board/alioth_mhi.c, board/sdx55) */
+	HAKIOS_HAS_USB_DWC3     = 1u << 28,  /* a Synopsys DWC3 USB controller, wired as usb { } says (board/usb.c) */
 };
 
 /* how the panel's light is set (bsd/dev/board/backlight.c) */
@@ -115,6 +116,11 @@ struct hakios_board {
 		uint32_t dispcc, dispcc_mdss_gdscr, dispcc_mdss_ahb_cbcr;
 		uint32_t dispcc_mdss_pclk0_cbcr, dispcc_mdss_mdp_cbcr;  /* only looked at (display_probe=1); 0: not known */
 	} clocks;
+
+	/* the USB controller (soc: usb { }): a DWC3's window; the Qualcomm wrapper is 0xf8800 into it */
+	struct {
+		uint32_t controller;
+	} usb;
 
 	/* the display controller (soc: display { }) */
 	struct {

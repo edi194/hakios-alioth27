@@ -1,0 +1,15 @@
+/dts-v1/;
+
+// A test phone with a USB controller (soc.dtsi beside this file): for the tests of the USB
+// driver's look (workbench/usb_driver_test.c). Addresses where no real chip has them.
+/ {
+	name = "phone-usb";
+	description = "Test phone with a DWC3 USB controller";
+	soc = "soc-usb";
+
+	features = "usb-dwc3";
+
+	backlight {
+		type = "soft";
+	};
+};

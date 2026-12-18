@@ -102,6 +102,7 @@ SOC_SCHEMA = {
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, True),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True), 'tiles': ([int], False), 'tile_of': ([int], False)},
+    'usb': {'controller': (int, True)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False), 'sensor_stream': ([int], False), 'modem_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
@@ -191,7 +192,7 @@ KEY_WITH_UNDERSCORE = re.compile(r'(?<![\w.])(' + '|'.join(sorted(
     {key for schema in (SOC_SCHEMA, BOARD_SCHEMA) for section, keys in schema.items() for key in list(keys) + [section]
      if '_' in key} | {key for key in CAMERA_SENSOR if '_' in key}, key=len, reverse=True)) + r')(?![\w(=])')
 # what a feature needs of the SoC file: a board cannot list a feature its SoC has no addresses for
-FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',),
+FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virtio': ('virtio',), 'cpufreq-scmi': ('scmi_perf',), 'cpufreq-epss': ('cpufreq',), 'display-scan': ('display',), 'buttons-pmic': ('spmi',), 'usb-dwc3': ('usb', 'clocks', 'smmu'),
                  'torch-pm8350c': ('spmi',), 'torch-pm8150l': ('spmi',), 'ddr-rpmh': ('rpmh',),
                  'camera-sm7325': ('spmi', 'pins', 'clocks', 'rpmh', 'smmu', 'camera'),
                  'gpu-a660': ('adreno', 'clocks', 'rpmh'),
@@ -241,6 +242,7 @@ FEATURE_BOOTARGS = {
     'bluetooth-wcn6750': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
     'bluetooth-qca6390': 'bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin',
     'modem-sdx55': 'mdm_step=1..6 (looks and boots the external SDX55M); mdm_cc=1 with dt_baseband=1 is native CommCenter',
+    'usb-dwc3': 'usb=1 looks; usb=2 takes the controller for a serial port',
 }
 # features that are a driver of one part as one phone has it wired, by the first word of their names
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem', 'nfc')
@@ -1087,6 +1089,9 @@ def table_text(socs, boards):
                        f'.ee = {spmi.get("ee", 0)}'
                        + (f', .channel_map = {spmi["channel_map"]:#010x}' if spmi.get('channel_map') else '')
                        + (f', .bus = {spmi["bus"]}' if spmi.get('bus') else '') + ' },')
+        usb = soc.get('usb')
+        if usb:
+            out.append(f'		.usb = {{ .controller = {usb["controller"]:#010x} }},')
         adreno = soc.get('adreno')
         if adreno:
             out += ['\t\t.adreno = {',

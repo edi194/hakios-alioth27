@@ -162,6 +162,15 @@ config BACKLIGHT
 	  running (MDSS DSI 2.2 and later), or darkened in software (board/backlight.c, backlight=). Automatic brightness
 	  and the thermal cap on it too.
 
+config USB_DWC3
+	bool "The USB controller (a Synopsys DWC3): a look, and a serial port for the kernel"
+	default y
+	help
+	  The USB 3.0 DRD controller as a device (board/usb.c): usb=1 reads its power, clocks, identity,
+	  role, device state and what the apps SMMU does with its stream, writing nothing; usb=2 makes
+	  it a CDC ACM serial port that carries the kernel's log and /dev/hakios-usb, when the
+	  controller is the kernel's (the loader has lent it, or the kernel has every core).
+
 config TORCH
 	bool "The flashlight on the PMIC's flash LED"
 	default y

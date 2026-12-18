@@ -39,6 +39,8 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `slpi` | `rpmh { }`; `ipc { }`; `smmu { }`: `sensor-stream` | `slpi { }`: `firmware`, `memory`, `memory-size` | `slpi=1 sensors=1` |
 | `haptic-aw8697` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset`, `interrupt`, `f0-calibration` | `haptic=N` |
 | `torch-pm8150l` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
+| `nfc-sn100u` | `pins { }` | `nfc { }`: `sda`, `scl`, `ven`, `firm`, `interrupt`, `clkreq`, `address` | `nfc=1 looks; nfc=2 is the reader for programs` |
+| `usb-dwc3` | `usb { }`; `clocks { }`; `smmu { }` | nothing | `usb=1 looks; usb=2 takes the controller for a serial port` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not
