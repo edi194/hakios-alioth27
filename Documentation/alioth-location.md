@@ -111,9 +111,9 @@ The phone test is the coordinating agent's; this is what to boot and what to loo
        kernel=/home/build/work/xnu-12377-hakios/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837 \
        ramdisk="$IOS/root26-darwin.apfs" --cmdline 'cpus=7 serial=0 loader_return_after=1800 launchd_unsecure_cache=1 ufs=2 root_apfs=ufs_dsu bootcpu=7 gpu=1 metal=1 touchscreen=1 cpufreq=1 cpu_gov=0 gpu_recover=1 buttons=1 battery=1 fb_hz=120 wifi=1 bt=2 gpu_fair_ms=8 slpi=1 sensors=1 sbx=2 backlight=2 arcturus_hud=0 mdm_step=6 mdm_loc=1'
    ```
-   `rc.jobs.location-test` starts `loc_enable 1 com.apple.Maps` (Location Services on, and Maps
-   allowed while in use, as Settings does it) and `location_status loop 10 &` (below); the standard
-   prefix starts `xtra_fetch`.
+   `rc.jobs.location-test` makes locationd's stderr log (`location_status debug`), starts
+   `loc_enable 1 com.apple.Maps` (Location Services on, and Maps allowed while in use, as Settings
+   does it) and `location_status loop 10 &` (below); the standard prefix starts `xtra_fetch`.
 2. Boot it, open Maps (or Settings > Privacy & Security > Location Services), allow the prompt,
    wait one to three minutes. GNSS wants the sky; indoors only a seed or Wi-Fi will do.
 3. On the console, in order:

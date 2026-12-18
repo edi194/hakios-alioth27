@@ -12,10 +12,12 @@
  *   - the two daemons' logs: gpsd's device (/var/db/gpsd/hakios_gnss.log), locationd's notes and its stderr
  *     (/private/var/root/hakios_locationd.log, locd.err).
  *
- * usage: location_status [state] [tail] [loop [SECONDS]] [seed LAT LON HACC]
+ * usage: location_status [state] [tail] [loop [SECONDS]] [debug] [seed LAT LON HACC]
  *   state            the kernel's numbers (the default when nothing is given)
  *   tail             the new lines of the logs
  *   loop [SECONDS]   state and tail every SECONDS (10) until the run ends
+ *   debug            make /private/var/root/locd.debug, so locationd's stderr goes to locd.err (run it
+ *                    before locationd starts: a test boot's job)
  *   seed LAT LON HACC
  *                    write a position hint (source Wi-Fi, as locationd's assistance position is) and a time
  *                    hint, to show the kernel takes them (root; a test boot only)
@@ -173,12 +175,22 @@ main(int argc, char **argv)
 				return 1;
 			}
 			i += 3;
+		} else if (strcmp(argv[i], "debug") == 0) {
+			FILE *f = fopen("/private/var/root/locd.debug", "w");
+			bool made = f != NULL;
+
+			if (made) {
+				fputs("1\n", f);
+				fclose(f);
+			}
+			printf("location_status: %s\n", made ? "locationd's stderr will go to /private/var/root/locd.err" :
+			    "no /private/var/root/locd.debug");
 		} else if (strcmp(argv[i], "tail") == 0) {
 			tail_wanted = 1;
 		} else if (strcmp(argv[i], "state") == 0) {
 			state_wanted = 1;
 		} else {
-			printf("usage: location_status [state] [tail] [loop [SECONDS]] [seed LAT LON HACC]\n");
+			printf("usage: location_status [state] [tail] [loop [SECONDS]] [debug] [seed LAT LON HACC]\n");
 			return 2;
 		}
 	}
