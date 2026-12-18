@@ -789,7 +789,17 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 {
 	bool ok;
 
-	lck_mtx_lock(&hakios_smmu_lock);
+	/*
+	 * The SMMU lock is the Wi-Fi's, the modem's and the sound's as well, and one of them stuck under it
+	 * would leave the microphone waiting for ever, saying nothing: it is given up on after two seconds.
+	 */
+	for (unsigned waited = 0; !lck_mtx_try_lock(&hakios_smmu_lock); waited++) {
+		if (waited >= 2000) {
+			say("sound: the SMMU lock is not given back in 2000 ms: the microphone's memory is not taken\n");
+			return false;
+		}
+		sleep_ms(1);
+	}
 	ok = shared_get(1);
 	lck_mtx_unlock(&hakios_smmu_lock);
 	if (ok) {

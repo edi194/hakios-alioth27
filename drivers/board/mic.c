@@ -59,6 +59,7 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <libkern/OSAtomic.h>
 #include <kern/kalloc.h>
@@ -81,7 +82,8 @@ static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, an
 
 static uint32_t level;
 static uint32_t path_step;              /* boot-arg mic_step=1..3 (a test): stop mic=2 after that part of the path */
-static bool running;
+static volatile bool running;
+static volatile bool stopping;          /* the run ends (hakios_mic_dsp_down()) */
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -109,6 +111,57 @@ say(const char *format, ...)
 	printf("%s", line);
 	strlcpy(kept[kept_count++ % KEPT_LINES], line, sizeof(kept[0]));
 	return length;
+}
+
+/*
+ * The step the bring-up is at, watched from a thread call (as adreno's watch is): a step that does not
+ * come back -- a register access the bus never answers, a lock nobody gives back, a wait with no end --
+ * leaves the log silent, and the thread in it cannot say so itself. Fixed text only, with a count of the
+ * steps taken: the watcher reads them while they are written.
+ */
+#define WATCH_MS        10000
+static const char *volatile at_step;
+static volatile uint32_t step_count;
+static uint64_t step_began;
+static thread_call_t watch_call;
+
+static void
+step(const char *what)
+{
+	at_step = what;
+	step_began = mach_absolute_time();
+	step_count++;
+}
+
+static void
+watch_again(void)
+{
+	uint64_t interval;
+
+	nanoseconds_to_absolutetime((uint64_t)WATCH_MS * NSEC_PER_MSEC, &interval);
+	thread_call_enter_delayed(watch_call, mach_absolute_time() + interval);
+}
+
+static void
+watch_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	static const char *said;
+	static uint32_t said_count;
+	const char *at = at_step;
+	uint64_t now = mach_absolute_time(), ns = 0;
+
+	if (at != NULL && now > step_began) {
+		absolutetime_to_nanoseconds(now - step_began, &ns);
+		if (ns >= (uint64_t)WATCH_MS * NSEC_PER_MSEC && (at != said || step_count != said_count)) {
+			said = at;
+			said_count = step_count;
+			say("mic: WATCHDOG: at \"%s\" for %llu ms: that step has not come back (a register access, a lock, a wait)\n", at,
+			    ns / NSEC_PER_MSEC);
+		}
+	}
+	if (running && !stopping) {
+		watch_again();
+	}
 }
 
 /* A line that says all went as it should: not said again in Darwin's later recordings (mic=4), where it is the same each time. */
@@ -1024,6 +1077,8 @@ datapath_on(void)
 	uint8_t current = 0, bank, rate = main_timing ? 1 : 0;
 	uint32_t frame;
 
+	step("the SoundWire banks and port 1");
+
 	/* wcd938x_codec_enable_adc(): the codec's TX clock rate in the bank about to be used */
 	if (!swr_read(codec_device, SWRS_SCP_CONTROL, &current)) {
 		return false;
@@ -1087,6 +1142,16 @@ datapath_on(void)
 static bool
 adc1_on(void)
 {
+	uint8_t volume = 0;
+
+	step("the codec's MIC BIAS1 and ADC1");
+	/*
+	 * "ADC1 Volume" is a control of 0 to 20 (wcd938x.c's SOC_SINGLE_TLV): 20 is the end of its range, not a
+	 * value to write; 6 is what Xiaomi's mixer path sets. What it holds now is said, so the log shows both.
+	 */
+	if (swr_read(codec_device, WCD_ANA_TX_CH1, &volume)) {
+		say("mic: the codec's ADC1 Volume (0x%04x) as found: %u of 20\n", WCD_ANA_TX_CH1, volume & 0x1f);
+	}
 	return codec_bits(WCD_CDC_DIG_CLK_CTL, 0xf0, 0xf0) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
@@ -1132,6 +1197,12 @@ static const uint32_t dec_regs[] = {
 	TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CFG0, TX1_PATH_SEC2, TX1_PATH_CTL,
 };
 static uint32_t found_dec[sizeof(dec_regs) / sizeof(dec_regs[0])], found_va_mic[3];
+/*
+ * Decimator 0's registers, read only and never written: with decimator 1's above they tell which path
+ * the codec's ADC really comes out of (0x108/0x480 are MUX1's and TX DEC1's; 0x100/0x104 and
+ * 0x400/0x404/0x40c/0x418/0x42c are MUX0's and TX DEC0's).
+ */
+static const uint32_t dec0_regs[] = { 0x100, 0x104, 0x400, 0x404, 0x40c, 0x418, 0x42c };
 
 /*
  * Which bolero this is: its core ID, as bolero_soc_codec_probe() reads it (01 0F: 2.0, 02 0E: 2.1),
@@ -1167,10 +1238,15 @@ dec1_on(void)
 {
 	uint32_t cfg0;
 
+	step("the decimator's registers as found");
 	for (size_t i = 0; i < sizeof(dec_regs) / sizeof(dec_regs[0]); i++) {
 		found_dec[i] = get(&tx_macro, "(as found)", dec_regs[i]);
 	}
+	for (size_t i = 0; i < sizeof(dec0_regs) / sizeof(dec0_regs[0]); i++) {
+		(void)get(&tx_macro, "decimator 0's (read only)", dec0_regs[i]);
+	}
 	dec_taken = true;
+	step("the mixer controls and the decimator's PMU");
 	if (!put_bits(&tx_macro, "TX1_TX_PATH_CFG0: an analog mic", TX1_PATH_CFG0, 0x80, 0x00) ||
 	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX1_CFG0: SWR_MIC0" : "ADC_MUX1_CFG0: ANOTHER INPUT (mic_input)", TX_ADC_MUX1_CFG0,
 	    0x0f, smic_input & 0x0f) ||
@@ -1184,6 +1260,7 @@ dec1_on(void)
 		return false;
 	}
 	cfg0 = get(&tx_macro, "TX1_TX_PATH_CFG0", TX1_PATH_CFG0);
+	step("the decimator's high-pass");
 	hpf_cut_off = (cfg0 & 0x60) >> 5;
 	if (hpf_cut_off != 2 && !put_bits(&tx_macro, "TX1_TX_PATH_CFG0: high-pass 150 Hz", TX1_PATH_CFG0, 0x60, 2u << 5)) {
 		return false;
@@ -1198,6 +1275,7 @@ dec1_on(void)
 		}
 	}
 	/* the gain, written again after the decimator is on ("TX_DEC1 Volume" 84: 0 dB) */
+	step("the decimator's gain");
 	if (!put(&tx_macro, "TX1_TX_VOL_CTL: 0 dB", TX1_VOL_CTL, get(&tx_macro, "TX1_TX_VOL_CTL", TX1_VOL_CTL), 0xff)) {
 		return false;
 	}
@@ -1205,6 +1283,7 @@ dec1_on(void)
 		return true;
 	}
 	/* bolero 2.0 only: the SoundWire mics' clocks */
+	step("the SoundWire mics' clocks (bolero 2.0)");
 	return put_bits(&tx_macro, "TOP_CSR_SWR_CTRL", TX_TOP_CSR_SWR_CTRL, 0x01, 0x01) &&
 	       put_bits(&tx_macro, "SWR_MIC0_CTL", TX_SWR_MIC0_CTL, 0x0e, 0x0c) &&
 	       put_bits(&tx_macro, "SWR_MIC1_CTL", TX_SWR_MIC1_CTL, 0x0e, 0x0c) &&
@@ -1401,6 +1480,7 @@ dsp_path_on(void)
 	uint32_t bytes = 0;
 	bool answered;
 
+	step("the DSP's memory for the periods");
 	if (!hakios_audio_dsp_memory(&mic_memory, &mic_address, &bytes) || bytes < MIC_PERIODS * 4096) {
 		say("mic: no memory the DSP can see\n");
 		return false;
@@ -1410,6 +1490,7 @@ dsp_path_on(void)
 	map.high = (uint32_t)(mic_address >> 32);
 	map.size = MIC_PERIODS * 4096;
 	hakios_adsp_apr_events_second(mic_events);
+	step("mapping the periods for the DSP (ASM)");
 	if (!command("our periods for the microphone, mapped for the DSP", APR_SVC_ASM, ASM_CMD_SHARED_MEM_MAP_REGIONS, &map,
 	    sizeof(map), ASM_CMDRSP_SHARED_MEM_MAP_REGIONS, &answer)) {
 		if (unanswered) {
@@ -1422,6 +1503,7 @@ dsp_path_on(void)
 	say("mic: our %u KB at %#llx are the DSP's handle %#x\n", MIC_PERIODS * 4, mic_address, mic_map_handle);
 	/* (open before it is asked for: a stream the DSP did not answer for may be open all the same, and is closed) */
 	mic_stream_open = true;
+	step("opening the stream (session 2, for reading)");
 	answered = hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_OPEN_READ_V3, &reading, sizeof(reading),
 	    APR_WAIT_MS, &answer);
 	if (!answered || answer.opcode != APR_BASIC_RSP_RESULT || answer.words[1] != 0) {
@@ -1429,6 +1511,7 @@ dsp_path_on(void)
 		return false;
 	}
 	say("mic: the stream (session 2), opened for reading 16-bit linear PCM, no processing: done\n");
+	step("the stream's format (1 channel, 16 bits, 48 kHz)");
 	answered = hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_SET_ENCDEC_PARAM, &encoder, sizeof(encoder),
 	    APR_WAIT_MS, &answer);
 	if (!answered || answer.opcode != APR_BASIC_RSP_RESULT || answer.words[1] != 0) {
@@ -1436,6 +1519,7 @@ dsp_path_on(void)
 		return false;
 	}
 	say("mic: the stream's format: 1 channel of 16 bits at 48 kHz: done\n");
+	step("a device path from the port (ADM)");
 	answered = hakios_adsp_apr(APR_SVC_ADM, MIC_PORT, 0, ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), APR_WAIT_MS, &answer);
 	if (!answered) {
 		held("a device path from the port");
@@ -1450,6 +1534,7 @@ dsp_path_on(void)
 	route.copp[0] = (uint16_t)mic_copp;
 	say("mic: the device path from port %#x is open: COPP %u (live recording, no processing, 1 channel, 16 bits, 48 kHz)\n",
 	    MIC_PORT, mic_copp);
+	step("routing the device path to session 2");
 	return command("the device path routed to session 2", APR_SVC_ADM, ADM_CMD_MATRIX_MAP_ROUTINGS_V5, &route, sizeof(route), 0,
 	           NULL);
 }
@@ -1464,12 +1549,14 @@ dsp_port_on(void)
 	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, 1u << 1 };
 	uint16_t start[2] = { MIC_PORT, 0 };
 
+	step("the port's format (TX_CDC_DMA_TX_3)");
 	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config),
 	    "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 1")) {
 		return false;
 	}
 	/* (on before it is asked for: a start the DSP did not answer may have been done, and is stopped) */
 	mic_port_on = true;
+	step("starting the port 0xb037");
 	return command("the port 0xb037, started", APR_SVC_AFE, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
 }
 
@@ -1524,7 +1611,6 @@ static uint64_t ring_read;                      /* frames taken from it (one rea
 static bool ring_primed;                        /* the reader is RING_KEEP behind; false after it ran dry */
 static uint64_t ring_skipped, ring_dry;         /* frames skipped, reads that found too little: said when Darwin stops */
 static volatile uint32_t darwin_wants;             /* the device is open */
-static volatile bool stopping;                  /* the run ends (hakios_mic_dsp_down()) */
 
 static void
 ring_put(const int16_t *samples, uint32_t count)
@@ -1638,6 +1724,7 @@ listen(bool for_darwin)
 	} else {
 		say("mic: LISTENING: %u reads of 20 ms given to the DSP; for %u s\n", MIC_PERIODS, mic_secs);
 	}
+	step(NULL);             /* (listening is long by design: the watchdog is not for it) */
 	for (;;) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now);
 		elapsed_ms = now / NSEC_PER_MSEC;
@@ -1762,6 +1849,7 @@ listen(bool for_darwin)
 static void
 undo(void)
 {
+	step("undo: what was started is stopped, what was written put back");
 	dsp_off();
 	dec1_off();
 	va_mic_off();
@@ -1779,12 +1867,14 @@ undo(void)
 static bool
 path_up(void)
 {
+	step("the LPASS's votes and clocks");
 	if (!clocks_on()) {
 		say("mic: the clocks were not all given: the blocks are not touched\n");
 		return false;
 	}
 	say("mic: the codec's reset on gpio%u: TLMM offset %#x (the tile the SoC file puts it in), then the pins\n", RESET_PIN,
 	    TLMM_CFG_RESET);
+	step("the codec's reset and the SoundWire pins");
 	if (!reset_release() || !pins_on()) {
 		return false;
 	}
@@ -1792,6 +1882,7 @@ path_up(void)
 		say("mic: stops after the codec's reset and the pins (mic_step=1)\n");
 		return true;
 	}
+	step("the TX macro's clocks and the SoundWire master");
 	if (!tx_clocks_on() || !master_on()) {
 		return false;
 	}
@@ -1799,6 +1890,7 @@ path_up(void)
 		say("mic: stops after the SoundWire master's start (mic_step=2)\n");
 		return true;
 	}
+	step("the codec's TX device on the bus");
 	sleep_ms(5);    /* ("5 ms for SoundWire's auto-enumeration", wcd938x_bind()) */
 	if ((codec_device = codec_wait()) == 0) {
 		return false;
@@ -1807,6 +1899,7 @@ path_up(void)
 		say("mic: stops after the codec's enumeration (mic_step=3)\n");
 		return true;
 	}
+	step("the codec's registers");
 	swr_write(0xf, SWRS_SCP_INT_STATUS_MASK_1, 0x04, 0xf);  /* (swrm_runtime_resume(): broadcast) */
 	sleep_ms(10);
 	if (!quiet) {
@@ -1815,9 +1908,36 @@ path_up(void)
 	if (level < 3) {
 		return true;
 	}
-	/* the stream and path, the port's format and start, the codec's widgets */
-	return bolero_look() && codec_init() && dsp_path_on() && dsp_port_on() && dec1_on() && (!adc_on || adc1_on()) &&
-	       datapath_on();
+	/*
+	 * One at a time, each named before it: a step that does not come back leaves its name as the log's
+	 * last line (and the watchdog says it after ten seconds), where a chain of && told nothing.
+	 */
+	step("the digital codec's version (bolero)");
+	if (!bolero_look()) {
+		return false;
+	}
+	step("the codec's init (wcd938x_init_reg)");
+	if (!codec_init()) {
+		return false;
+	}
+	step("the DSP's stream and path");
+	if (!dsp_path_on()) {
+		return false;
+	}
+	step("the DSP's codec DMA port");
+	if (!dsp_port_on()) {
+		return false;
+	}
+	step("the TX macro's decimator 1");
+	if (!dec1_on()) {
+		return false;
+	}
+	step("the codec's MIC BIAS1 and ADC1");
+	if (adc_on && !adc1_on()) {
+		return false;
+	}
+	step("the SoundWire data path");
+	return datapath_on();
 }
 
 /*
@@ -1902,6 +2022,7 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 			/* (the run ended before this began: nothing is brought up after hakios_mic_dsp_down() has undone it) */
 			say("mic: the run has ended: nothing brought up\n");
 		} else if (level == 1) {
+			step("the look");
 			if (clocks_on()) {
 				sleep_ms(10);
 				look();
@@ -1956,6 +2077,12 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_tap", &tap, sizeof(tap));
 	mic_secs = mic_secs < 1 ? 1 : mic_secs > 600 ? 600 : mic_secs;
 	running = true;
+	if (watch_call == NULL) {
+		watch_call = thread_call_allocate_with_options(watch_tick, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);
+	}
+	if (watch_call != NULL) {
+		watch_again();
+	}
 	if (kernel_thread_start(mic_thread, NULL, &thread) != KERN_SUCCESS) {
 		running = false;
 		return;
