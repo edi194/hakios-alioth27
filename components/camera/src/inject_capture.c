@@ -526,6 +526,80 @@ replace_class_method(const char *class_name, const char *selector, const char *t
 	return true;
 }
 
+/*
+ * The source's attributes, as they are: deviceType, position and sourceType are int16 fields of the
+ * FigCaptureSourceAttributes object (i16@0:8), and AVCaptureFigVideoDevice makes its devices of them.
+ * Logged, not changed (yet): what cameracaptured gives a back and a front source is what the next step
+ * is decided from -- the device list Camera sees is empty.
+ */
+typedef int (*attribute_getter)(id, SEL);
+static attribute_getter original_device_type, original_position, original_source_type;
+
+static const char *
+object_text(id object)
+{
+	static char buffers[4][128];
+	static unsigned n;
+	char *buffer = buffers[n++ % 4];
+	const char *text = NULL;
+
+	if (object != NULL) {
+		SEL responds = sel_registerName("respondsToSelector:"), utf8 = sel_registerName("UTF8String");
+
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, utf8)) {
+			text = ((const char *(*)(id, SEL))objc_msgSend)(object, utf8);
+		}
+	}
+	if (text == NULL) {
+		return "?";
+	}
+	strlcpy(buffer, text, sizeof(buffers[0]));
+	return buffer;
+}
+
+static id
+attribute_of(id object, const char *name)
+{
+	SEL selector = sel_registerName(name);
+
+	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), selector) ?
+	    ((id (*)(id, SEL))objc_msgSend)(object, selector) : NULL;
+}
+
+static void
+show_attribute(id self, const char *what, int value)
+{
+	say("hakios: cameracaptured: source attribute %s = %d (port %s, uniqueID %s)\n", what, value, object_text(attribute_of(self, "portType")),
+	    object_text(attribute_of(self, "uniqueID")));
+}
+
+static int
+device_type(id self, SEL selector)
+{
+	int value = original_device_type(self, selector);
+
+	show_attribute(self, "deviceType", value);
+	return value;
+}
+
+static int
+position(id self, SEL selector)
+{
+	int value = original_position(self, selector);
+
+	show_attribute(self, "position", value);
+	return value;
+}
+
+static int
+source_type(id self, SEL selector)
+{
+	int value = original_source_type(self, selector);
+
+	show_attribute(self, "sourceType", value);
+	return value;
+}
+
 static void
 camera_init(void)
 {
@@ -567,6 +641,19 @@ camera_init(void)
 	    (IMP)no_prewarm, NULL);
 	preview_path();
 	register_hevc_encoder();
+	{
+		IMP was;
+
+		if (replace("FigCaptureSourceAttributes", "deviceType", "i@:", (IMP)device_type, &was)) {
+			original_device_type = (attribute_getter)was;
+		}
+		if (replace("FigCaptureSourceAttributes", "position", "i@:", (IMP)position, &was)) {
+			original_position = (attribute_getter)was;
+		}
+		if (replace("FigCaptureSourceAttributes", "sourceType", "i@:", (IMP)source_type, &was)) {
+			original_source_type = (attribute_getter)was;
+		}
+	}
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
 	 * makes of them: logged now (names and types), so the next hook knows what to replace.
