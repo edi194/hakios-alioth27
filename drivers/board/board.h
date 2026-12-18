@@ -352,6 +352,9 @@ struct hakios_board {
 		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
 		uint8_t sound_pin[4];           /* the sound's own pins: bit clock, frame sync, data in, data out */
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
+		uint8_t sound_function_count;   /* 0: sound_function for every pin; else sound_functions[i] for pin i */
+		uint8_t sound_functions[4];     /* each pin's function, where one number cannot say it (MI2S data lines) */
+		uint32_t sound_port;            /* 0: the TDM interface below; else the AFE port (a MI2S RX: 0x1004) */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
 	} speaker;
 
