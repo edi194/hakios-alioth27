@@ -1530,6 +1530,8 @@ step_our_item(void)
 		return false;
 	}
 	show_words("our item reads back", &ours);
+	tell("adsp: %u: our SMP2P item at %#lx: magic %#x, stop entry %d\n", step, SMEM_PHYS + our_item, ours.magic,
+	    smp2p_entry(&ours, OUR_ENTRY_STOP));
 	glink_reset();
 	return true;
 }
@@ -1571,11 +1573,13 @@ step_start(void)
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
+		tell("adsp: %u: RPMh did not take the request for the DSP's rails\n", step);
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
 	rails_asked = true;
 	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
+		tell("adsp: %u: the always-on processor did not take the image-loaded message\n", step);
 		rails(0);
 		rails_asked = false;
 		lck_mtx_unlock(&dsp_lock);
@@ -1583,6 +1587,7 @@ step_start(void)
 	}
 	result = scm("to authenticate the audio DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
 	    &answer);
+	tell("adsp: %u: TrustZone to authenticate and start the DSP: call %d, answer %#llx\n", step, result, answer);
 	doorbell.since = started = now_us();
 	image_written = false;
 	if (result != 0 || answer != 0) {
@@ -1596,7 +1601,7 @@ step_start(void)
 	}
 	dsp_started = true;
 	lck_mtx_unlock(&dsp_lock);
-	printf("adsp: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET; watching for %u s\n", step,
+	tell("adsp: %u: TrustZone has authenticated the image and let the DSP out of reset; watching for %u s\n", step,
 	    wait_seconds);
 	limit = started + wait_seconds * 1000000ull;
 	for (;;) {
@@ -1614,6 +1619,9 @@ step_start(void)
 			if (changes++ < 40) {
 				show_words(when, &words);
 			}
+			if (!have) {
+				tell("adsp: %u: the DSP's SMP2P item appears at +%llu ms\n", step, (now - started) / 1000);
+			}
 			last = words;
 			have = spoke = true;
 			dsp_listen(&words);
@@ -1621,13 +1629,13 @@ step_start(void)
 			if ((state & DSP_READY) && ready_at == 0) {
 				ready_at = now;
 				limit = now + 3000000ull;
-				printf("adsp: %u: THE AUDIO DSP SAYS IT IS UP: \"slave-kernel\" says %#x, %llu.%03llu ms after TrustZone started "
-				    "it\n", step, state, (now - started) / 1000, (now - started) % 1000);
+				tell("adsp: %u: the DSP says it is up: \"slave-kernel\" says %#x, %llu.%03llu ms after TrustZone started it\n",
+				    step, state, (now - started) / 1000, (now - started) % 1000);
 			}
 			if ((state & DSP_HANDOVER) && !handed_over) {
 				handed_over = true;
-				printf("adsp: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is "
-				    "given back\n", step, (now - started) / 1000, (now - started) % 1000);
+				tell("adsp: %u: the DSP has asked for its own power (bit 2) at +%llu.%03llu ms: ours is given back\n", step,
+				    (now - started) / 1000, (now - started) % 1000);
 				lck_mtx_lock(&dsp_lock);
 				if (rails_asked) {
 					rails(0);
@@ -1636,15 +1644,15 @@ step_start(void)
 				lck_mtx_unlock(&dsp_lock);
 			}
 			if (state & DSP_FATAL) {
-				printf("adsp: %u: THE AUDIO DSP SAYS IT HAS GIVEN UP\n", step);
+				tell("adsp: %u: the DSP says it has given up\n", step);
 				show_crash_reason();
 				break;
 			}
 		}
 		sleep_us(200);
 	}
-	printf("adsp: %u: the watch is over after %llu ms; its doorbells heard: GLINK %u, SMP2P %u\n", step,
-	    (now_us() - started) / 1000, doorbell.glink, doorbell.smp2p);
+	tell("adsp: %u: the watch is over after %llu ms; its doorbells heard: GLINK %u, SMP2P %u; state %#x\n", step,
+	    (now_us() - started) / 1000, doorbell.glink, doorbell.smp2p, state);
 	show_partition();
 	if (our_item != 0 && smem_peek(our_item, &words, sizeof(words))) {
 		show_words("our item (429) now", &words);
@@ -1674,7 +1682,7 @@ step_start(void)
 		return false;
 	}
 	if (ready_at == 0) {
-		printf("adsp: %u: %s\n", step, spoke ? "THE AUDIO DSP RUNS BUT HAS NOT SAID \"UP\"" : "NOT A WORD FROM THE AUDIO DSP");
+		tell("adsp: %u: %s\n", step, spoke ? "the DSP runs but has not said UP" : "not a word from the DSP");
 		show_crash_reason();
 	}
 	return ready_at != 0;
@@ -3166,14 +3174,27 @@ step_queues(void)
 	uint32_t head, tail;
 
 	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
-	if (!glink_find()) {
-		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
+	unsigned tried;
+	for (tried = 0; tried < 200; tried++) {
+		if (glink_find()) {
+			break;
+		}
+		if (tried == 0 || tried % 50 == 0) {
+			tell("adsp: %u: GLINK not there yet (%u ms): descriptor %#x, ours %#x of %u bytes, the DSP's %#x of %u\n", step,
+			    tried * 10, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
+		}
+		sleep_ms(10);
+	}
+	if (tried == 200) {
+		tell("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
 		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
 		return false;
 	}
+	tell("adsp: %u: GLINK found after %u ms: descriptor %#x, ours %#x of %u bytes, the DSP's %#x of %u\n", step, tried * 10,
+	    glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
 	head = smem_word(glink.descriptor + GLINK_THEIR_HEAD);
 	tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
-	printf("adsp: %u: our queue: %u bytes at %#lx, written to %#x, read by the DSP to %#x; the DSP's: %u bytes at %#lx, written "
+	tell("adsp: %u: our queue: %u bytes at %#lx, written to %#x, read by the DSP to %#x; the DSP's: %u bytes at %#lx, written "
 	    "to %#x, read by us to %#x\n", step, glink.ours_size, SMEM_PHYS + glink.ours, smem_word(glink.descriptor + GLINK_OUR_HEAD),
 	    smem_word(glink.descriptor + GLINK_OUR_TAIL), glink.theirs_size, SMEM_PHYS + glink.theirs, head, tail);
 	for (uint32_t at = 0, shown = 0; at + sizeof(message) <= head && head < glink.theirs_size && tail == 0 && shown < 8; shown++) {
