@@ -80,6 +80,7 @@ static LCK_GRP_DECLARE(mic_lock_group, "hakios-mic");
 static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, and given back */
 
 static uint32_t level;
+static uint32_t path_step;              /* boot-arg mic_step=1..3 (a test): stop mic=2 after that part of the path */
 static bool running;
 
 static int say(const char *format, ...) __printflike(1, 2);
@@ -389,6 +390,8 @@ static struct block tx_hctl = { "the TX SoundWire master's HCTL", 0, 0x1000 };  
 #define HCTL                    (hakios_board()->lpass.tx_swr_hctl & 0xfffu)            /* ... and where in it that is */
 static struct block lpi = { "the LPASS pins", 0, 0x10000 };
 static struct block tlmm = { "the pin controller", 0, 0x100000 };       /* where: the SoC file's pins { }, at the start */
+#define HAKIOS_TLMM tlmm.base
+#include "tlmm.h"                       /* a pin's offset, in the tile the SoC file puts it in */
 /* the TX SoundWire's pins (the SoC file's lpass { } swr-tx-pins): the clock without a pull, the data lines pulled down */
 #define SWR_PINS                (hakios_board()->lpass.swr_tx_pin_count)
 #define SWR_PIN(i)              ((unsigned)hakios_board()->lpass.swr_tx_pins[i])
@@ -397,8 +400,8 @@ static struct block tlmm = { "the pin controller", 0, 0x100000 };       /* where
 
 /* The codec's reset: which of the SoC's pins it is on is the board's mic { } (the codec node's reset-gpios). */
 #define RESET_PIN               ((uint32_t)hakios_board()->mic.codec_reset)
-#define TLMM_CFG_RESET          (0x1000 * RESET_PIN)
-#define TLMM_IO_RESET           (0x1000 * RESET_PIN + 4)
+#define TLMM_CFG_RESET          ((uint32_t)tlmm_pin_offset(RESET_PIN))
+#define TLMM_IO_RESET           (TLMM_CFG_RESET + 4u)
 
 /* "gpio83 " and what is said of it (for one line at a time: the text is the last asked for) */
 static const char *
@@ -496,6 +499,7 @@ static void
 blocks_from_board(void)
 {
 	tlmm.phys = hakios_board()->pins.tlmm;
+	tlmm.size = (uint32_t)tlmm_size();      /* from the west block to the last one the SoC file names */
 	tx_macro.phys = hakios_board()->lpass.tx_macro;
 	va_macro.phys = hakios_board()->lpass.va_macro;
 	tx_swr.phys = hakios_board()->lpass.tx_swr;
@@ -1767,12 +1771,29 @@ path_up(void)
 		say("mic: the clocks were not all given: the blocks are not touched\n");
 		return false;
 	}
-	if (!reset_release() || !pins_on() || !tx_clocks_on() || !master_on()) {
+	say("mic: the codec's reset on gpio%u: TLMM offset %#x (the tile the SoC file puts it in), then the pins\n", RESET_PIN,
+	    TLMM_CFG_RESET);
+	if (!reset_release() || !pins_on()) {
 		return false;
+	}
+	if (level == 2 && path_step == 1) {
+		say("mic: stops after the codec's reset and the pins (mic_step=1)\n");
+		return true;
+	}
+	if (!tx_clocks_on() || !master_on()) {
+		return false;
+	}
+	if (level == 2 && path_step == 2) {
+		say("mic: stops after the SoundWire master's start (mic_step=2)\n");
+		return true;
 	}
 	sleep_ms(5);    /* ("5 ms for SoundWire's auto-enumeration", wcd938x_bind()) */
 	if ((codec_device = codec_wait()) == 0) {
 		return false;
+	}
+	if (level == 2 && path_step == 3) {
+		say("mic: stops after the codec's enumeration (mic_step=3)\n");
+		return true;
 	}
 	swr_write(0xf, SWRS_SCP_INT_STATUS_MASK_1, 0x04, 0xf);  /* (swrm_runtime_resume(): broadcast) */
 	sleep_ms(10);
@@ -1896,6 +1917,7 @@ hakios_mic_dsp_up(void)
 	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	PE_parse_boot_argn("mic_step", &path_step, sizeof(path_step));
 	if (!hakios_board_has(HAKIOS_HAS_MIC_WCD938X)) {
 		/* the codec, its pins and its SoundWire wiring below are one phone's */
 		say("mic: disabled: this board's board.dts lists no \"mic-wcd938x\"\n");
