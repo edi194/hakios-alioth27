@@ -2962,7 +2962,11 @@ extern "C" void umi_bb_del_server(uint32_t service, uint32_t node, uint32_t port
   if (service == UCI_SERVICE && cellinfo.node == node && cellinfo.port == port) {
     cellinfo_finish(3); cellinfo.pending = false; cellinfo.port = 0; cellinfo.sampled = false; cellinfo.release = true;
   }
-  if (service == CBD_SVC_WDS) { bzero(bb_pdp_clients, sizeof bb_pdp_clients); bzero(bb_wds_bindings, sizeof bb_wds_bindings); }
+  if (service == CBD_SVC_WDS) {
+    bzero(bb_pdp_clients, sizeof bb_pdp_clients); bzero(bb_wds_bindings, sizeof bb_wds_bindings);
+    bb_wds_held_head = bb_wds_held_count = 0;
+    bb_wds_start_busy = false; bb_wds_start_go = false;
+  }
   IOLockUnlock(bb_lock);
   BB_LOG("X55 service %u left (node %u port %u)\n", service, node, port);
 }
@@ -3278,6 +3282,11 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   while (r < 16 && (port = cbq_next_release(&bb_qmux))) {
     released[r++] = port;
     ubp_forget(&bb_pending, port);
+    // a start still waiting for the gate on a client that is gone is not sent
+    for (uint32_t i = 0, j = bb_wds_held_head; i < bb_wds_held_count; i++, j++) {
+      struct bb_wds_held_entry &q = bb_wds_held[j % BB_WDS_HELD];
+      if (q.used && q.local_port == port) q.used = 0;
+    }
   }
   struct ubp_entry late;
   while (ubp_expired(&bb_pending, bb_now_ms(), &late)) {
