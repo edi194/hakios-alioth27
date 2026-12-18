@@ -26,6 +26,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,28 @@ now_ms(void)
 
 	gettimeofday(&tv, NULL);
 	return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+/* SpringBoard's own state, as its Darwin notifications carry it (raw: the lock screen, a blanked screen) */
+static void
+springboard_state(void)
+{
+	const char *names[] = { "com.apple.springboard.lockstate", "com.apple.springboard.hasBlankedScreen" };
+	uint64_t states[2] = { 0, 0 };
+	bool any = false;
+
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		int token;
+
+		if (notify_register_check(names[i], &token) == NOTIFY_STATUS_OK) {
+			any = notify_get_state(token, &states[i]) == NOTIFY_STATUS_OK || any;
+			notify_cancel(token);
+		}
+	}
+	if (any) {
+		printf("location_status: SpringBoard: lock state %llu, screen blanked %llu\n",
+			(unsigned long long)states[0], (unsigned long long)states[1]);
+	}
 }
 
 static void
@@ -96,6 +119,25 @@ static struct {
 	{ "/var/xtra.log", 0 },
 };
 
+/* locationd's stderr is mostly not about location (accessories, Core Data): left out, so that what is
+   (authorization, Wi-Fi, GNSS) is not pushed off the console by it */
+static bool
+noise(const char *path, const char *line)
+{
+	static const char *const words[] = { "ExternalAccessory", "CoreData", "IAPApp", "IAPD", "IAP2D",
+		"implemented in both" };
+
+	if (strcmp(path, "/private/var/root/locd.err") != 0) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+		if (strstr(line, words[i]) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 tails(void)
 {
@@ -112,7 +154,7 @@ tails(void)
 			continue;
 		}
 		if (fstat(fd, &st) != 0 || st.st_size < files[i].at ||
-		    lseek(fd, files[i].at, SEEK_SET) < 0) {
+			lseek(fd, files[i].at, SEEK_SET) < 0) {
 			close(fd);
 			continue;
 		}
@@ -125,9 +167,11 @@ tails(void)
 		for (ssize_t k = 0; k < got && lines < 60; k++) {
 			if (buffer[k] == '\n') {
 				buffer[k] = 0;
-				printf("location_status: %s: %s\n", files[i].path, buffer + consumed);
+				if (!noise(files[i].path, buffer + consumed)) {
+					printf("location_status: %s: %s\n", files[i].path, buffer + consumed);
+					lines++;
+				}
 				consumed = k + 1;
-				lines++;
 			}
 		}
 		files[i].at += consumed;
@@ -197,6 +241,7 @@ main(int argc, char **argv)
 	do {
 		if (state_wanted) {
 			kernel_state();
+			springboard_state();
 		}
 		if (tail_wanted || loop) {
 			tails();

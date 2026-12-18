@@ -8,6 +8,8 @@
 	<true/>
 	<key>com.apple.locationd.status</key>
 	<true/>
+	<key>com.apple.locationd.effective_bundle</key>
+	<true/>
 	<key>com.apple.locationd.authorizeapplications</key>
 	<true/>
 </dict>
