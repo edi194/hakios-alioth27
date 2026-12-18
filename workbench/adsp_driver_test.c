@@ -621,7 +621,7 @@ a_relocatable_image(void)
 	*(uint16_t *)(header + 42) = 32;                /* e_phentsize */
 	*(uint16_t *)(header + 44) = 3;                 /* e_phnum */
 	s.type = 0;                                    /* the hash block, right after the table */
-	s.offset = 52 + 3 * 32;
+	s.offset = 0x1000;                             /* as the phone's own header: not the file's offset */
 	s.file_size = 16;
 	s.flags = 2u << 24;
 	memcpy(header + 52 + 32, &s, sizeof(s));
