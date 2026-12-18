@@ -44,6 +44,15 @@ in_camcc(vm_offset_t address)
 	return address >= CAMCC_AT && address < CAMCC_AT + sizeof(camcc_memory);
 }
 
+/* (and the IFE, for the scenarios of its two layouts: memory that keeps what is written, and a reset that its status reports) */
+#define IFE_AT          0x31000000ul
+static uint32_t ife_memory[0x4000 / 4];
+static bool ife_reset;
+
+static bool in_ife(vm_offset_t address);
+static uint32_t ife_model_rd(vm_offset_t address);
+static void ife_model_wr(vm_offset_t address, uint32_t value);
+
 /*
  * (and RPMh's sequencer, for the scenarios of the camera's votes: the TCS it sends through, the second, which
  * a trigger sends and RPMh answers in the interrupt status, unless it is deaf; or busy, never idle)
@@ -108,6 +117,9 @@ hakios_test_rd(vm_offset_t address)
 	if (in_rsc(address)) {
 		return rsc_rd((uint32_t)(address - RSC_AT));
 	}
+	if (in_ife(address)) {
+		return ife_model_rd(address);
+	}
 	return arbiter ? spmi_model_rd(address) : 0;
 }
 
@@ -134,6 +146,10 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 		if ((long)(address - CAMCC_AT) != camcc_deaf) {
 			camcc_memory[(address - CAMCC_AT) / 4] = value;
 		}
+		return;
+	}
+	if (in_ife(address)) {
+		ife_model_wr(address, value);
 		return;
 	}
 	if (arbiter) {
@@ -170,6 +186,41 @@ struct fake_lock hakios_smmu_lock = { PTHREAD_MUTEX_INITIALIZER };
 
 uint64_t loader_recording[3];          /* (the loader's, where the driver says which memory holds a recording) */
 
+static bool
+in_ife(vm_offset_t address)
+{
+	return address >= IFE_AT && address < IFE_AT + sizeof(ife_memory);
+}
+
+/* the IFE's registers: memory that keeps what is written, its reset status, and the CSID's (a reset once started) */
+static uint32_t
+ife_model_rd(vm_offset_t address)
+{
+	uint32_t at = (uint32_t)(address - IFE_AT);
+
+	if (at == V480_IFE_IRQ_STATUS0) {
+		return ife_reset ? V480_IFE_RESET_DONE : 0;
+	}
+	if (at == 0x200 + CSID_TOP_IRQ_STATUS) {
+		return ife_memory[(0x200 + CSID_RST_STROBES) / 4] != 0 ? 1 : 0;
+	}
+	return ife_memory[at / 4];
+}
+
+static void
+ife_model_wr(vm_offset_t address, uint32_t value)
+{
+	uint32_t at = (uint32_t)(address - IFE_AT);
+
+	if (at == V480_IFE_GLOBAL_RESET && value == 2) {
+		ife_reset = true;
+	}
+	if (at == V480_IFE_IRQ_CLEAR0) {
+		ife_reset = false;
+	}
+	ife_memory[at / 4] = value;
+}
+
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
@@ -185,13 +236,13 @@ static const struct {
 	bool focus_motor, exposure;
 } before[] = {
 	{ "macro (OV02B10)", "camera-ov02b10.tab", "CCI 1 master 0", "OV02B10", 73, 74, 77, 66, 2, 0xe038, 0xe050, 0xe110, 0xe0f4,
-	  0xe10c, REGS_OV_PAGED, 3, 2, 16, 0xf8, { 1, 7, 2800, 0, 0 }, { 1, 6, 1800, 0, 0 }, { 0, 0, 0, 0, 0 }, false, true },
+	  0xe10c, REGS_OV_PAGED, 3, 2, 16, 0xf8, { 1, 7, 2800, 0, 0, "" }, { 1, 6, 1800, 0, 0, "" }, { 0, 0, 0, 0, 0, "" }, false, true },
 	{ "wide (S5KHM2SD)", "camera-s5khm2sd.tab", "CCI 0 master 1", "S5KHM2SD", 71, 72, 21, 65, 1, 0xe01c, 0xe034, 0xe0ec, 0xe0d0,
-	  0xe0e8, REGS_SMIA, 1, 2, 32, 0x800, { 2, 0, 2800, 106, 135 }, { 1, 1, 1000, 0, 0 }, { 1, 5, 1800, 0, 0 }, true, true },
+	  0xe0e8, REGS_SMIA, 1, 2, 32, 0x800, { 2, 0, 2800, 106, 135, "" }, { 1, 1, 1000, 0, 0, "" }, { 1, 5, 1800, 0, 0, "" }, true, true },
 	{ "front (OV16A1Q)", "camera-ov16a1q.tab", "CCI 0 master 0", "OV16A1Q", 69, 70, 20, 64, 0, 0xe000, 0xe018, 0xe0c8, 0xe0ac,
-	  0xe0c4, REGS_OV16, 3, 0, 0x100, 0xf80, { 1, 3, 2800, 0, 0 }, { 1, 2, 1200, 0, 0 }, { 1, 5, 1800, 0, 0 }, false, false },
+	  0xe0c4, REGS_OV16, 3, 0, 0x100, 0xf80, { 1, 3, 2800, 0, 0, "" }, { 1, 2, 1200, 0, 0, "" }, { 1, 5, 1800, 0, 0, "" }, false, false },
 	{ "ultra-wide (S5K4H7)", "camera-s5k4h7.tab", "CCI 1 master 1", "S5K4H7", 75, 76, 78, 67, 3, 0xe054, 0xe06c, 0xe138, 0xe11c,
-	  0xe134, REGS_SMIA, 1, 2, 32, 0x200, { 1, 4, 2800, 0, 0 }, { 2, 0, 1200, 108, 135 }, { 1, 5, 1800, 0, 0 }, false, false },
+	  0xe134, REGS_SMIA, 1, 2, 32, 0x200, { 1, 4, 2800, 0, 0, "" }, { 2, 0, 1200, 108, 135, "" }, { 1, 5, 1800, 0, 0, "" }, false, false },
 };
 
 static bool
@@ -301,6 +352,12 @@ clock_plan(void)
 		    rcgs[i].source, rcgs[i].divider);
 	}
 	CHECK(accesses == 0, "no register touched: %u", accesses);
+	/* an SoC file's own RCG rates: an SM8250's CAMNOC runs at 400 MHz, not the SM7325's 150 */
+	board = board_to_change();
+	board->camera.rcg_khz[1] = 400000;
+	CHECK(rcg_plan() && rcgs[1].divider == 2, "CAMNOC at 400 MHz: PLL0's even 600 / 1.5 (divider %u)", rcgs[1].divider);
+	board->camera.rcg_khz[1] = 0;
+	CHECK(rcg_plan() && rcgs[1].divider == 7, "and the default 150 MHz: / 4 (divider %u)", rcgs[1].divider);
 	/* a PLL0 that makes none of those rates, and a PLL2 that makes no 24 MHz: refused, with the rate */
 	board = board_to_change();
 	board->camera.pll0_config[0] = 0x30;
@@ -677,8 +734,8 @@ ldo_past_seventh(void)
 	struct hakios_board *board = board_to_change();
 	unsigned before;
 
-	board->cameras.sensors[2].vana = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 8, 2800, 0, 0 };
-	board->cameras.sensors[2].vdig = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 9, 1200, 0, 0 };
+	board->cameras.sensors[2].vana = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 8, 2800, 0, 0, "" };
+	board->cameras.sensors[2].vdig = (struct hakios_camera_supply){ HAKIOS_SUPPLY_LDO, 9, 1200, 0, 0, "" };
 	CHECK(sensors_from_board(), "the board's sensors");
 	select_sensor(2);
 	before = accesses;
@@ -723,18 +780,19 @@ csiphy_past_fourth(void)
 #define CX_AT           0x30000u
 #define MX_AT           0x30010u
 #define VAF_AT          0x40800u
+#define VIO_AT          0x40900u
 
 static void
 rpmh_there(void)
 {
 	static const uint16_t levels[] = { 0, 16, 48, 64, 128, 192, 256, 384 };
 	static const struct resource rails[] = { { "cx.lvl", CX_AT, levels, sizeof(levels) }, { "mx.lvl", MX_AT, levels, sizeof(levels) } };
-	static const struct resource regulators[] = { { "ldoc9", VAF_AT, NULL, 0 } };
+	static const struct resource regulators[] = { { "ldoc9", VAF_AT, NULL, 0 }, { "ldoc5", VIO_AT, NULL, 0 } };
 	struct hakios_board *board = board_to_change();
 
 	empty();
 	slave(0, CMD_DB_ARC, rails, 2);
-	slave(1, CMD_DB_VRM, regulators, 1);
+	slave(1, CMD_DB_VRM, regulators, 2);
 	board->rpmh.cmd_db_size = SIZE;
 	cmd_db = DB;
 	rsc = RSC_AT;
@@ -796,6 +854,27 @@ vaf_given_back(void)
 	CHECK(rpmh_triggers == 5, "given back once: %u requests", rpmh_triggers);
 }
 
+/* the sensors' supplies that RPMh gives: voted once for all that share it, given back when the last goes */
+static void
+rpmh_supply(void)
+{
+	unsigned from;
+
+	rpmh_there();
+	sensors[1].vana = (struct hakios_camera_supply){ HAKIOS_SUPPLY_RPMH, 0, 1800, 0, 0, "ldoc5" };
+	sensors[1].vio = (struct hakios_camera_supply){ HAKIOS_SUPPLY_RPMH, 0, 1800, 0, 0, "ldoc5" };
+	CHECK(supply_on(&sensors[1].vana) && rpmh_triggers == 1, "voted: %u requests", rpmh_triggers);
+	CHECK(last_sent(0, VIO_AT + VRM_VOLTAGE, 1800) && last_sent(0, VIO_AT + VRM_MODE, VRM_MODE_HPM) &&
+	    last_sent(0, VIO_AT + VRM_ENABLE, 1), "1800 mV, high power, on");
+	CHECK(supply_on(&sensors[1].vio) && rpmh_triggers == 1, "the same rail for another supply: not voted again");
+	supply_off(&sensors[1].vana);
+	CHECK(rpmh_triggers == 1, "still in use: not given back");
+	from = rpmh_sends;
+	supply_off(&sensors[1].vio);
+	CHECK(rpmh_triggers == 2 && last_sent(from, VIO_AT + VRM_ENABLE, 0) && last_sent(from, VIO_AT + VRM_VOLTAGE, 0),
+	    "given back when the last user goes: %u requests", rpmh_triggers);
+}
+
 /* the rails, the same: a withdrawal RPMh did not answer is made again, at the latest at the run's end */
 static void
 rails_given_back(void)
@@ -821,6 +900,44 @@ rails_given_back(void)
 	rpmh_busy = true;
 	leaving = false;
 	CHECK(!rails(true) && !rails_voted, "the TCS busy: nothing sent, nothing voted");
+}
+
+/* the IFE's two layouts: the VFE480's own reset, bus and write master, chosen by the SoC file's ife-version */
+static void
+ife_v480(void)
+{
+	struct hakios_board *board = board_to_change();
+
+	board->camera.ife_version = HAKIOS_IFE_VFE480;
+	CHECK(ife_is_480(), "the 480's layout");
+	ife = IFE_AT;
+	csid = IFE_AT + 0x200;
+	CHECK(csid_reset_480(), "the 480's CSID reset: %s", log_text);
+	CHECK(ife_config_480(0x12345000, 5008, 0), "the write master configured: %s", log_text);
+	CHECK(ife_memory[V480_WM0_IMAGE_ADDR / 4] == 0x12345000 && ife_memory[V480_WM0_IMAGE_CFG_2 / 4] == 5008 &&
+	    ife_memory[V480_WM0_CFG / 4] == (1u | 1u << 16) && ife_memory[V480_IFE_REG_UPDATE / 4] == 1, "as given, in the 480's registers");
+	ife_clear(true, true);
+	CHECK(ife_memory[V480_BUS_IRQ_CLEAR0 / 4] == (V480_BUS_RUP0 | V480_BUS_DONE0), "the events cleared where the 480 has them");
+	ife_set_address(0x23456000);
+	ife_update();
+	CHECK(ife_memory[V480_WM0_IMAGE_ADDR / 4] == 0x23456000 && ife_memory[V480_IFE_REG_UPDATE / 4] == 1, "the next frame's address");
+	/* one mapping, the CSID inside the IFE; one outside it refused */
+	board->camera.ife = IFE_AT;
+	board->camera.csid = IFE_AT + 0x200;
+	ife = csid = 0;
+	CHECK(map_camera_blocks() && ife == IFE_AT && csid == IFE_AT + 0x200, "one mapping, the CSID inside it");
+	ife = csid = 0;
+	board->camera.csid = IFE_AT + 0x8000;
+	CHECK(!map_camera_blocks() && logged("the CSID not inside the IFE it is a part of"), "a CSID outside it refused: %s", log_text);
+	/* and the 165's: the same calls, its registers */
+	board->camera.ife_version = HAKIOS_IFE_VFE165;
+	ife = IFE_AT;
+	csid = IFE_AT + 0x200;
+	memset(ife_memory, 0, sizeof(ife_memory));
+	CHECK(!ife_is_480(), "the 165's layout");
+	ife_set_address(0x34567000);
+	ife_update();
+	CHECK(ife_memory[WM0_IMAGE_ADDR / 4] == 0x34567000 && ife_memory[IFE_REG_UPDATE / 4] == 0x2, "the 165's write master and update");
 }
 
 /* a table with these modes (width, height, frames a second): one D-PHY lane each, RAW10 */
@@ -911,7 +1028,8 @@ main(int argc, char **argv)
 		{ "camcc_whitelist", camcc_whitelist }, { "titan_top_power_domain", titan_top_power_domain },
 		{ "mclk_put_back", mclk_put_back }, { "titan_rcg_put_back", titan_rcg_put_back },
 		{ "camera_table", camera_table }, { "ldo_past_seventh", ldo_past_seventh }, { "csiphy_past_fourth", csiphy_past_fourth },
-		{ "vaf_given_back", vaf_given_back }, { "rails_given_back", rails_given_back }, { "mode_past_limits", mode_past_limits },
+		{ "vaf_given_back", vaf_given_back }, { "rpmh_supply", rpmh_supply }, { "rails_given_back", rails_given_back },
+		{ "ife_v480", ife_v480 }, { "mode_past_limits", mode_past_limits },
 		{ "read_place_kept", read_place_kept },
 	};
 

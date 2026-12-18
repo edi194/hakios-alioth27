@@ -90,6 +90,10 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
+    if data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V2.0.0' in data[:0x80]:
+        import camtuning_v2
+        camtuning_v2.main(sys.argv[1:])
+        return
     if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
         sys.exit('camtuning.py: not a tuning file of the kind known here')
     syms = symbols(data)

@@ -6,6 +6,9 @@ fw-camera/ and never in the repository; so is what this makes of it).
 
 usage: camsensor.py MODULE.bin OUT.tab     (camsensor.py MODULE.bin -   lists the tables only)
 
+A "Parameter Parser V2.0.0" module (an older phone's, the Redmi K40's) is camsensor_v2.py's, beside
+this one; the file's header decides which reads it. The rest of this says what a V3.0.1 one is.
+
 The module file is a "QTI Chromatix Header" / "Parameter Parser V3.0.1" file: after the header a
 table of entry points (offset, size) -- the first is a table of symbols, the second the data the
 symbols point into. A symbol is { id, name[32], kind, ?, parent, offset, size } (56 bytes); the
@@ -55,6 +58,10 @@ def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
+    if data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V2.0.0' in data[:0x80]:
+        import camsensor_v2
+        camsensor_v2.main(sys.argv[1:])
+        return
     if not data.startswith(b'QTI Chromatix Header') or b'Parameter Parser V3.0.1' not in data[:0x60]:
         sys.exit('camsensor.py: not a module file of the kind known here')
     syms, order, pool = symbols(data)

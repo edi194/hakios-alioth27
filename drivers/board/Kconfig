@@ -303,14 +303,14 @@ config IMU_LSM6DSO
 	  symbol keeps the name of the chip the driver knew first.
 
 config CAMERA_SM7325
-	bool "The cameras on SM7325's camera blocks"
+	bool "The cameras on Qualcomm's camera blocks (SM7325, SM8250, ...)"
 	default y
 	select QCOM_GCC
 	select QCOM_SMMU
 	select QCOM_TLMM
 	help
 	  The camera clock controller, CSIPHY, CSID and IFE, the sensors the board's camera { } wires, frames for Darwin
-	  (board/camera.c, the board's "camera-sm7325", cam=).
+	  (board/camera.c, the board's "camera-sm7325" or "camera-sm8250" -- the same driver --, cam=).
 
 config BT_WCN_UART
 	bool "Qualcomm Bluetooth on a UART, and Darwin's side of it"

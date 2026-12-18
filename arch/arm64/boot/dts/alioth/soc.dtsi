@@ -77,12 +77,59 @@
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {
 		apps = <0x15000000>;            // apps_smmu (the vendor's apps-smmu@15000000; Linux's iommu@15000000)
-		camera-stream = <0x800 0x400>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+		camera-stream = <0x800 0x400>;  // for "camera-sm8250": the IFEs' (the iommus of msm_cam_smmu_ife)
+		camera-stream2 = <0x840 0x400>; // ... and the second stream they write on (the SM8250 port's umi_camera_dma.c took both)
 		audio-stream = <0x1801 0x0>;    // for "speaker-aw88261": the stream the audio DSP reads our samples on,
 		wifi-stream = <0x1c01 0x0>;     // for "wifi-wcn6750" with radio-model 1: QCA6390 PCIe (alioth's CNSS stream; exact match)
 		sensor-stream = <0x0541 0x0>;    // for "slpi": the SLPI's FastRPC stream (qcom,msm_fastrpc_compute_cb13, iommus <&apps_smmu 0x541 0>)
 		modem-stream = <0x1d01 0x0>;     // for "modem-sdx55": the SDX55M on PCIe2 (kona-pcie.dtsi iommu-map <0x100 &apps_smmu 0x1d01 1>)
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
+	};
+
+	// The camera subsystem's blocks, for the feature "camera-sm8250" (the same driver as "camera-sm7325"): an SM8250's
+	// (Titan 480: VFE480, CSID480, six CSIPHY 1.2.1) from the phone's own tree (alioth-input: qcom,csiphy@ac6a000 ...
+	// qcom,ife-lite0@acd9000, qcom,cci@ac4f000, qcom,camcc@ad00000) and Linux's camcc-sm8250.c, gcc-sm8250.c and
+	// camss. NOT SEEN ON THE PHONE: what is written here is the tree's and Linux's; cam= bring-up is still to do.
+	camera {
+		camcc = <0x0ad00000>;           // the camera clock controller (qcom,camcc-kona-v2)
+		ife = <0x0acd9000>;             // IFE-lite 0 (qcom,vfe-lite480)
+		csid = <0x0acd9200>;            // its CSID-lite 0: a part of the IFE's registers, at +0x200
+		csiphy = <0x0ac6a000>;          // CSIPHY 0; the others follow at 0x2000 (six here)
+		ife-version = "vfe480";         // the VFE480's own top, bus (version 3) and write master
+		rcg-khz = <80000 400000 400000 300000 400000 400000>;   // slow AHB, CAMNOC AXI, C-PHY RX, CSI PHY timer, IFE CSID, IFE
+		// Where camcc has what the driver switches (camcc-sm8250.c), and the GCC its camera clocks (gcc-sm8250.c).
+		top-gdsc = <0xc144>;            // cam_cc_titan_top_gdsc
+		pll0 = <0x0000>;                // cam_cc_pll0 (Lucid)
+		pll2 = <0x0200>;                // cam_cc_pll2 (Zonda): not used here, every sensor runs at 19.2 MHz
+		// cam_cc_pll0_config ("1200MHz Configuration"; CAL_L as clk-alpha-pll.c's default)
+		pll0-config = <0x3e 0x44 0x8000 0x20485699 0x00002261 0x329a699c 0x00003100 0x00000805 0x00000000>;
+		// (not used: a sensor that asked for 24 MHz would need cam_cc_pll2_config and its early output's place)
+		pll2-config = <0x0 0x0 0x0 0x0 0x0>;
+		pll0-even-source = <2>;
+		pll0-odd-source = <3>;
+		pll2-source = <0>;
+		mclk-rcg = <0x5000 0x501c 0x5038 0x5054 0x5070 0x508c 0x50a8>;          // cam_cc_mclkN_clk_src
+		mclk-branch = <0x5018 0x5034 0x5050 0x506c 0x5088 0x50a4 0x50c0>;       // cam_cc_mclkN_clk
+		csiphy-branch = <0x601c 0x603c 0x605c 0x607c 0x609c 0x60bc>;           // cam_cc_csiphyN_clk
+		csiphy-timer-rcg = <0x6000 0x6020 0x6040 0x6060 0x6080 0x60a0>;        // cam_cc_csiNphytimer_clk_src
+		csiphy-timer-branch = <0x6018 0x6038 0x6058 0x6078 0x6098 0x60b8>;     // cam_cc_csiNphytimer_clk
+		slow-ahb-rcg = <0x7058>;        // cam_cc_slow_ahb_clk_src
+		camnoc-axi-rcg = <0xc0f8>;      // cam_cc_camnoc_axi_clk_src
+		cphy-rx-rcg = <0xa068>;         // cam_cc_cphy_rx_clk_src
+		ife-csid-rcg = <0xc01c>;        // cam_cc_ife_lite_csid_clk_src
+		ife-rcg = <0xc000>;             // cam_cc_ife_lite_clk_src
+		cpas-ahb-branch = <0xc0f4>;     // cam_cc_cpas_ahb_clk
+		camnoc-axi-branch = <0xc114>;   // cam_cc_camnoc_axi_clk
+		ife-csid-branch = <0xc034>;     // cam_cc_ife_lite_csid_clk
+		ife-cphy-rx-branch = <0xc03c>;  // cam_cc_ife_lite_cphy_rx_clk
+		ife-branch = <0xc018>;          // cam_cc_ife_lite_clk
+		ife-ahb-branch = <0xc040>;      // cam_cc_ife_lite_ahb_clk
+		ife-axi-branch = <0xc044>;      // cam_cc_ife_lite_axi_clk
+		camnoc-dcd-xo-branch = <0xc11c>; // cam_cc_camnoc_dcd_xo_clk
+		gcc-ahb-branch = <0xb008>;      // gcc_camera_ahb_clk: on before camcc is touched at all
+		gcc-xo-branch = <0xb040>;       // gcc_camera_xo_clk
+		gcc-hf-axi-branch = <0xb02c>;   // gcc_camera_hf_axi_clk
+		gcc-sf-axi-branch = <0xb030>;   // gcc_camera_sf_axi_clk
 	};
 
 	// The GPU's blocks, for the feature "gpu-a660" (an Adreno 650 here), from the phone's tree: qcom,kgsl-3d0@3d00000
