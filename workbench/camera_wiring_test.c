@@ -258,6 +258,24 @@ unknown_chip(void)
 	CHECK(logged("the board's front camera is IMX766, which this driver does not know"), "said: %s", log_text);
 }
 
+/* the sensors of another phone: known chips, each with its own ways */
+static void
+alioth_chips(void)
+{
+	static const struct { const char *chip; uint8_t regs; uint16_t unity, max; } known[] = {
+		{ "IMX582", REGS_SONY, 256, 16 * 256 }, { "IMX355", REGS_SONY, 256, 16 * 256 },
+		{ "S5K3T2", REGS_SMIA, 32, 0x200 }, { "S5K5E9", REGS_SMIA, 32, 0x200 }, { "HI556", REGS_SMIA, 32, 0x200 },
+	};
+	struct hakios_board *board = board_to_change();
+
+	for (unsigned i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+		board->cameras.sensors[0].chip = known[i].chip;
+		CHECK(sensors_from_board(), "%s taken: %s", known[i].chip, log_text);
+		CHECK(sensors[0].regs == known[i].regs && sensors[0].gain_unity == known[i].unity && sensors[0].gain_max == known[i].max,
+		    "%s: regs %u, gain %u of %u", known[i].chip, sensors[0].regs, sensors[0].gain_unity, sensors[0].gain_max);
+	}
+}
+
 /* an MCLK or a CSI receiver the SoC has not: refused */
 static void
 no_such_clock(void)
@@ -888,7 +906,7 @@ main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "as_before", as_before }, { "pgpio_through_our_channel", pgpio_through_our_channel },
 		{ "pgpio_only_anothers_channel", pgpio_only_anothers_channel }, { "pgpio_five_registers", pgpio_five_registers },
-		{ "pgpio_dropped", pgpio_dropped }, { "pgpio_given_up", pgpio_given_up }, { "unknown_chip", unknown_chip }, { "no_such_clock", no_such_clock }, { "no_sensor", no_sensor },
+		{ "pgpio_dropped", pgpio_dropped }, { "pgpio_given_up", pgpio_given_up }, { "unknown_chip", unknown_chip }, { "alioth_chips", alioth_chips }, { "no_such_clock", no_such_clock }, { "no_sensor", no_sensor },
 		{ "clock_plan", clock_plan }, { "pm8008_whitelist", pm8008_whitelist },
 		{ "camcc_whitelist", camcc_whitelist }, { "titan_top_power_domain", titan_top_power_domain },
 		{ "mclk_put_back", mclk_put_back }, { "titan_rcg_put_back", titan_rcg_put_back },

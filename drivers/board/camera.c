@@ -132,6 +132,7 @@ static vm_offset_t tlmm;
 enum {
 	REGS_OV_PAGED,                  /* OmniVision, 8-bit registers in pages (0xfd): exposure 0x0e/0x0f, gain 0x22, VTS 0x14/0x15 */
 	REGS_SMIA,                      /* SMIA: frame length 0x0340, coarse integration 0x0202, analog gain 0x0204, hold 0x0104 */
+	REGS_SONY,                      /* Sony: the same registers, the analog gain a code (gain = 1024 / (1024 - code)) */
 	REGS_OV16,                      /* OmniVision, 16-bit addresses: exposure 0x3500.., gain 0x3508, VTS 0x380e, hold 0x3208 */
 };
 /* the sensor chips this driver knows (tools/boards.py's CAMERA_CHIPS is this list's names) */
@@ -148,6 +149,11 @@ static const struct chip {
 	{ "S5KHM2SD", "camera-s5khm2sd.tab", REGS_SMIA, 1, 2, true, 32, 0x800 },
 	{ "OV16A1Q", "camera-ov16a1q.tab", REGS_OV16, 3, 0, false, 0x100, 0xf80 },
 	{ "S5K4H7", "camera-s5k4h7.tab", REGS_SMIA, 1, 2, false, 32, 0x200 },
+	{ "IMX582", "camera-imx582.tab", REGS_SONY, 0, 0, true, 256, 16 * 256 },
+	{ "IMX355", "camera-imx355.tab", REGS_SONY, 0, 0, false, 256, 16 * 256 },
+	{ "S5K3T2", "camera-s5k3t2.tab", REGS_SMIA, 2, 2, false, 32, 0x200 },
+	{ "S5K5E9", "camera-s5k5e9yx04.tab", REGS_SMIA, 1, 1, false, 32, 0x200 },
+	{ "HI556", "camera-hi556.tab", REGS_SMIA, 1, 1, false, 32, 0x200 },
 };
 /* a sensor as the rest of this file works on it: the board's wiring, its chip's ways, its clocks' registers */
 struct sensor_hw {
@@ -2824,6 +2830,19 @@ sensor_write(uint16_t address, uint16_t value, bool sixteen)
 	       i2c_transfer(&cci_bus, sensor_address(), (uint8_t[]){ out[0], out[1], out[3] }, 3, NULL, 0);
 }
 
+/* The analog gain register for a gain in 1/256 (256 is 1x): the gain itself, except Sony's, whose gain is 1024 / (1024 - code). */
+static uint16_t
+gain_code(uint32_t gain)
+{
+	if (hw->regs != REGS_SONY) {
+		return (uint16_t)gain;
+	}
+	if (gain < 256) {
+		gain = 256;
+	}
+	return (uint16_t)(1024 - 1024 * 256 / gain);
+}
+
 /*
  * The wide camera's lens: a voice-coil motor driven by a Dongwoon DW9800 on the sensor's own I2C at
  * 0x0c (the module file's actuatorDriver, "<phone>_sunny_s5khm2sd_dw9800_wide"), powered by the
@@ -3050,7 +3069,7 @@ exposure(const struct ctab_mode *mode)
 	} else {
 		gain = gain > 0x1000 ? 0x1000 : gain;
 		ok = sensor_table("holdon") && (vblank == 0 || sensor_write(0x0340, (uint16_t)(mode->frame_length + vblank), true)) &&
-		    (shutter == 0 || sensor_write(0x0202, (uint16_t)shutter, true)) && (gain == 0 || sensor_write(0x0204, (uint16_t)gain, true)) &&
+		    (shutter == 0 || sensor_write(0x0202, (uint16_t)shutter, true)) && (gain == 0 || sensor_write(0x0204, gain_code(gain), true)) &&
 		    sensor_table("holdoff");
 	}
 	if (!ok) {
@@ -3324,8 +3343,9 @@ exposure_write(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 
 	switch (hw->regs) {
 	case REGS_SMIA:
+	case REGS_SONY:
 		ok = sensor_table("holdon") && sensor_write(0x0340, (uint16_t)frame_lines, true) && sensor_write(0x0202, (uint16_t)lines, true) &&
-		    sensor_write(0x0204, (uint16_t)gain, true) && sensor_table("holdoff");
+		    sensor_write(0x0204, gain_code(gain), true) && sensor_table("holdoff");
 		break;
 	case REGS_OV16:
 		ok = sensor_table("holdon") && sensor_write(0x380e, (uint16_t)(frame_lines >> 8), false) &&
