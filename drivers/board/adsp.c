@@ -1290,7 +1290,7 @@ step_header(void)
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
 	}
-	printf("adsp: %u: TRUSTZONE ACCEPTS THE AUDIO DSP'S SIGNATURE FROM THIS KERNEL\n", step);
+	tell("adsp: %u: TrustZone takes the audio DSP's header: call %d, answer %#llx\n", step, result, answer);
 
 	announce("tell TrustZone where the image will be");
 	result = scm("where the image will be", SCM_PAS_MEM_SETUP, SCM_THREE_VALUES, PAS_ADSP, ADSP_MEMORY, image.size, &answer);
@@ -1298,13 +1298,20 @@ step_header(void)
 		printf("adsp: %u: TRUSTZONE DOES NOT TAKE THE PLACE: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
 	}
-	printf("adsp: %u: TrustZone takes the place: %#x bytes at %#x\n", step, image.size, ADSP_MEMORY);
+	tell("adsp: %u: TrustZone takes the place: call %d, answer %#llx: %#x bytes at %#x\n", step, result, answer,
+	    image.size, ADSP_MEMORY);
 	return true;
 }
 
 /* ---- step 5: the image, in the DSP's memory --------------------------------------------------------- */
 
 static bool image_written;
+
+static uint8_t
+segment_byte(unsigned s, uint32_t at)
+{
+	return at < image.segment[s].file_size ? image.segment[s].file[at] : 0;
+}
 
 static uint64_t
 segment_word(unsigned s, uint32_t at)
@@ -1320,40 +1327,77 @@ segment_word(unsigned s, uint32_t at)
 static bool
 step_image(void)
 {
-	volatile uint64_t *dsp_memory;
-	uint64_t written = 0, cleared = 0, wrong = 0;
+	volatile uint8_t *dsp_memory;
+	uint64_t written = 0, cleared = 0, wrong = 0, first_wrote = 0, first_read = 0;
+	uint32_t first_at = 0;
 
 	if (image.segments == 0) {
 		return false;
 	}
 	announce("put the image's segments into the audio DSP's memory (memory of nobody's until TrustZone starts the DSP), "
 	    "with zeroes where a segment is longer than its file, and read them back");
-	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	dsp_memory = (volatile uint8_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	tell("adsp: %u: mapped %#x bytes at %#x: %#llx\n", step, ADSP_MEMORY_SIZE, ADSP_MEMORY, (uint64_t)dsp_memory);
+	if (dsp_memory == NULL) {
+		return false;
+	}
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+		uint32_t at = image.segment[s].at, i = 0, size = image.segment[s].memory_size;
 
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
+		/* Keep exact segment boundaries: an MDT may end a read-only segment on a four-byte
+		 * boundary, before its separate BSS segment (the UMI image does). */
+		while (i < size && ((at + i) & 7)) {
+			dsp_memory[at + i] = segment_byte(s, i);
+			i++;
 		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
+		for (; i + 8 <= size; i += 8) {
+			*(volatile uint64_t *)(dsp_memory + at + i) = segment_word(s, i);
+		}
+		for (; i < size; i++) {
+			dsp_memory[at + i] = segment_byte(s, i);
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		uint32_t at = image.segment[s].at, i = 0, size = image.segment[s].memory_size;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		while (i < size && ((at + i) & 7)) {
+			uint8_t got = dsp_memory[at + i], want = segment_byte(s, i);
+
+			if (got != want && wrong == 0) {
+				first_at = at + i;
+				first_wrote = want;
+				first_read = got;
+			}
+			wrong += got != want;
+			i++;
+		}
+		for (; i + 8 <= size; i += 8) {
+			uint64_t got = *(volatile uint64_t *)(dsp_memory + at + i), want = segment_word(s, i);
+
+			if (got != want && wrong == 0) {
+				first_at = at + i;
+				first_wrote = want;
+				first_read = got;
+			}
+			wrong += got != want;
+		}
+		for (; i < size; i++) {
+			uint8_t got = dsp_memory[at + i], want = segment_byte(s, i);
+
+			if (got != want && wrong == 0) {
+				first_at = at + i;
+				first_wrote = want;
+				first_read = got;
+			}
+			wrong += got != want;
 		}
 	}
-	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
-	    image.segments, written, cleared, wrong);
+	tell("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu bytes differ%s%#x: wrote %#llx, read %#llx\n",
+	    step, image.segments, written, cleared, wrong, wrong ? ", first at " : "", first_at, first_wrote, first_read);
 	hakios_barrier();
 	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
 	image_written = wrong == 0;
