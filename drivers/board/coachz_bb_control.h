@@ -32,7 +32,7 @@ struct cbc_state {
     uint64_t manager_state, baseband_state;
     uint64_t property_key[CBC_PROPERTIES], property_value[CBC_PROPERTIES];
     uint32_t properties;
-    uint8_t powered, mux, vbus, coredump_gpio, desense;
+    uint8_t powered, mux, vbus, coredump_gpio, desense, in_reset;
     uint32_t resets, calls, unsupported, last_unsupported;
 };
 
@@ -56,7 +56,7 @@ static inline int cbc_call(struct cbc_state *s, uint32_t selector, const uint64_
     case CBC_COREDUMP_GPIO: CBC_NEED(1, 0); s->coredump_gpio = in[0] != 0; return CBC_OK;
     case CBC_CHARGER_DESENSE: CBC_NEED(1, 0); s->desense = in[0] != 0; return CBC_OK;
     case CBC_CLEAR_FREQ_LIST: CBC_NEED(1, 0); return CBC_OK;
-    case CBC_GET_RESET: CBC_NEED(0, 1); CBC_OUT(0); return CBC_OK;             /* not held in reset */
+    case CBC_GET_RESET: CBC_NEED(0, 1); CBC_OUT(s->in_reset ? 1u : 0u); return CBC_OK; /* reset detected while link is down */
     case CBC_GET_PMU_EXTON: CBC_NEED(0, 1); CBC_OUT(s->powered); return CBC_OK;
     case CBC_GET_DIAG_READY: CBC_NEED(0, 1); CBC_OUT(0); return CBC_OK;
     case CBC_GET_EFS_ERASE_DONE: CBC_NEED(0, 1); CBC_OUT(0); return CBC_OK;

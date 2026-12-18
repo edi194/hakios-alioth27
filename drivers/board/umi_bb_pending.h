@@ -25,17 +25,18 @@
 #define UBP_MODE_RESET 4u
 #define UBP_MODE_SHUTTING_DOWN 5u
 
-struct ubp_entry { uint8_t used, channel, cid, service; uint16_t txn, message; uint32_t port, sent_ms; };
+struct ubp_entry { uint8_t used, channel, cid, service; uint16_t txn, wire_txn, message; uint32_t port, logical_port, sent_ms; };
 struct ubp { struct ubp_entry e[UBP_MAX]; uint32_t answered, expired, overflow; };
 
 /* A request forwarded from local QRTR `port`. 0 when the table is full (the caller answers it at once). */
-static inline int ubp_add(struct ubp *p, uint32_t port, uint32_t channel, uint32_t cid, uint32_t service, uint32_t txn,
-                          uint32_t message, uint32_t now_ms)
+static inline int ubp_add(struct ubp *p, uint32_t port, uint32_t logical_port, uint32_t channel, uint32_t cid,
+                          uint32_t service, uint32_t txn, uint32_t wire_txn, uint32_t message, uint32_t now_ms)
 {
     for (uint32_t i = 0; i < UBP_MAX; i++) {
         struct ubp_entry *e = &p->e[i];
         if (e->used) continue;
-        *e = (struct ubp_entry){ 1, (uint8_t)channel, (uint8_t)cid, (uint8_t)service, (uint16_t)txn, (uint16_t)message, port, now_ms };
+        *e = (struct ubp_entry){ 1, (uint8_t)channel, (uint8_t)cid, (uint8_t)service, (uint16_t)txn, (uint16_t)wire_txn,
+                                 (uint16_t)message, port, logical_port, now_ms };
         return 1;
     }
     p->overflow++;
@@ -46,11 +47,19 @@ static inline int ubp_answer(struct ubp *p, uint32_t port, uint32_t txn, struct 
 {
     for (uint32_t i = 0; i < UBP_MAX; i++) {
         struct ubp_entry *e = &p->e[i];
-        if (!e->used || e->port != port || e->txn != (uint16_t)txn) continue;
+        if (!e->used || e->port != port || e->wire_txn != (uint16_t)txn) continue;
         *out = *e;
         e->used = 0;
         p->answered++;
         return 1;
+    }
+    return 0;
+}
+static inline int ubp_wire_busy(const struct ubp *p, uint32_t port, uint32_t txn)
+{
+    for (uint32_t i = 0; i < UBP_MAX; i++) {
+        const struct ubp_entry *e = &p->e[i];
+        if (e->used && e->port == port && e->wire_txn == (uint16_t)txn) return 1;
     }
     return 0;
 }
@@ -68,10 +77,10 @@ static inline int ubp_expired(struct ubp *p, uint32_t now_ms, struct ubp_entry *
     return 0;
 }
 /* A client released (CTL release, sync): nothing more is owed to it. */
-static inline void ubp_forget(struct ubp *p, uint32_t port)
+static inline void ubp_forget(struct ubp *p, uint32_t logical_port)
 {
     for (uint32_t i = 0; i < UBP_MAX; i++)
-        if (p->e[i].used && p->e[i].port == port) p->e[i].used = 0;
+        if (p->e[i].used && p->e[i].logical_port == logical_port) p->e[i].used = 0;
 }
 
 /* DMS Set Operating Mode to reset or shutting down: the mode byte rewritten in `sdu` (a request the bridge owns) to low

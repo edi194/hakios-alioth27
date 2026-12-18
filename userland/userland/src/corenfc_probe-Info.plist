@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- (src/corenfc_probe.m) what an app's Info.plist has for Core NFC: the purpose, the ISO 7816 identifiers it may
+	     select (the PPSE, then Visa, Mastercard, UnionPay, China T-Union), the FeliCa system codes (Japan IC) -->
+	<key>CFBundleIdentifier</key>
+	<string>com.hakios.corenfc-probe</string>
+	<key>NFCReaderUsageDescription</key>
+	<string>A test of Core NFC on the K40 port</string>
+	<key>com.apple.developer.nfc.readersession.iso7816.select-identifiers</key>
+	<array>
+		<string>325041592E5359532E4444463031</string>
+		<string>A0000000031010</string>
+		<string>A0000000041010</string>
+		<string>A000000333010101</string>
+		<string>A000000632010105</string>
+	</array>
+	<key>com.apple.developer.nfc.readersession.felica.systemcodes</key>
+	<array>
+		<string>0003</string>
+		<string>FE00</string>
+	</array>
+</dict>
+</plist>

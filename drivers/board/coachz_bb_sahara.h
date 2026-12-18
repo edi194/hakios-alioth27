@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
-/* From UniXNU/QcomBaseband dd0199cf; CBS_CHIP_ID is Mav17's for the Mi 10. Copyright (c) 2026, Trogdor-ipadOS contributors (HoshinoYumeka, @chiba233). */
+/* From UniXNU/QcomBaseband dd0199cf; CBS_CHIP_ID is Mav20's (SDX55/X55). Copyright (c) 2026, Trogdor-ipadOS contributors (HoshinoYumeka, @chiba233). */
 /*
  * The device end of SAHARA on the bridge's sahara channel. BBUpdater (BBUEUR10Programmer for Mav16) is the host and is passive: it
  * waits for the device's HELLO, answers it, then sends whatever the device asks for with READ_DATA, and after END_IMAGE_TX sends DONE.
@@ -37,7 +37,7 @@
 #define CBS_MODE_COMMAND 3u
 #define CBS_EXEC_SERIAL 1u
 #define CBS_EXEC_HW_ID 2u
-#define CBS_CHIP_ID 0x0003b0e1u          /* com.apple.EmbeddedSoftwareRestore.Baseband.ChipId of Mav17-8.50.04 Info.plist (iPhone10,3) */
+#define CBS_CHIP_ID 0x000E50E1u          /* com.apple.EmbeddedSoftwareRestore.Baseband.ChipId of Mav20-8.10.01 Info.plist (iPhone13,2, SDX55/X55) */
 #define CBS_SERIAL 0x0c0ac42bu           /* no real serial number leaves this machine */
 #define CBS_VERSION 2u
 #define CBS_VERSION_COMPATIBLE 1u

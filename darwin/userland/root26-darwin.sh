@@ -34,7 +34,7 @@ JOBS=${JOBS-"
 # (MODEM=1 / COMMCENTER=1: the native external-SDX55M cellular path. CommCenter's own plist has
 # _LimitLoadToDeviceTree=baseband, which mkjobs.py keeps, so launchd starts it only when the loader's
 # boot-args carry dt_baseband=1 (the loader adds /baseband and /arm-io/baseband and mdm_cc=1 adds the
-# Mav17 chipset). Without those boot-args the jobs are present but gated, and the default image runs as
+# Mav20 chipset). Without those boot-args the jobs are present but gated, and the default image runs as
 # before -- the opt-in/fallback path.)
 if [ "${MODEM:-0}" = 1 ] || [ "${COMMCENTER:-0}" = 1 ]; then
 	JOBS="$JOBS com.apple.CommCenter com.apple.telephonyutilities.callservicesd com.apple.abm-helper com.apple.CommCenterRootHelper com.apple.CommCenterMobileHelper com.apple.WirelessRadioManager"
@@ -63,6 +63,12 @@ pac_strip "$OBJ/net_test"
 # touches, buttons and notifications for job lists (RC_JOBS=...; usage in its source): a swipe up unlocks, as a finger does
 $DYN -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
 pac_strip "$OBJ/rwtouch"
+# sapd's log on the console, for a test boot with no SSH (rc.jobs.weather-test): darwin/userland/sapd_tail.c
+$DYN -o "$OBJ/sapd_tail" "$RN/userland/sapd_tail.c"
+pac_strip "$OBJ/sapd_tail"
+# wake a launchd job by looking its Mach service up (rc.jobs.weather-test): darwin/userland/xpc_wake.c
+$DYN -o "$OBJ/xpc_wake" "$RN/userland/xpc_wake.c"
+pac_strip "$OBJ/xpc_wake"
 # the read-write APFS volume tried through the system calls against a model (userland/src/apfsrw_test.c)
 $DYN -o "$OBJ/apfsrw_test" "$US/src/apfsrw_test.c"
 pac_strip "$OBJ/apfsrw_test"
@@ -78,6 +84,14 @@ pac_strip "$OBJ/cpu_test"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# Core NFC: the stand-in for nfcd's Core NFC service (/dev/hakios-nfc) and the public-API probe
+python3 "$RN/../tools/gen_headers.py" --user --out "$OBJ/headers" > /dev/null
+$DYN -fobjc-arc -framework Foundation -I"$OBJ/headers" -o "$OBJ/corenfc_server" "$US/src/corenfc_server.m" "$US/src/ndef.c"
+pac_strip "$OBJ/corenfc_server"
+"$LDID" -S"$US/src/corenfc_server.entitlements" "$OBJ/corenfc_server"
+$DYN -fobjc-arc -framework Foundation -framework CoreNFC -sectcreate __TEXT __info_plist "$US/src/corenfc_probe-Info.plist" -o "$OBJ/corenfc_probe" "$US/src/corenfc_probe.m"
+pac_strip "$OBJ/corenfc_probe"
+"$LDID" -S"$US/src/corenfc_probe.entitlements" "$OBJ/corenfc_probe"
 # the microphone as an application records from it, through AVAudioRecorder (components/audio/record_test.c: SECONDS; no
 # sound is played), with the entitlement TCC asks of a recorder
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
@@ -111,6 +125,8 @@ cp "$OBJ/var_store" "$T/bin/var_store"
 # files for the bench through /dev/hakios-out, boot-arg out_mb=N (init/to_bench.c; "bench out" on the host)
 cp "$OBJ/to_bench" "$T/bin/to_bench"
 cp "$OBJ/net_test" "$T/bin/net_test"
+cp "$OBJ/corenfc_server" "$T/bin/corenfc_server"
+cp "$OBJ/corenfc_probe" "$T/bin/corenfc_probe"
 cp "$OBJ/devname_test" "$T/bin/devname_test"
 cp "$OBJ/oslog" "$T/bin/oslog"
 cp "$OBJ/blue_test" "$T/bin/blue_test"
@@ -120,6 +136,8 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+cp "$OBJ/sapd_tail" "$T/bin/sapd_tail"
+cp "$OBJ/xpc_wake" "$T/bin/xpc_wake"
 cp "$OBJ/cpu_test" "$T/bin/cpu_test"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
@@ -309,6 +327,7 @@ J=$IOS/jobs26
 rm -rf "$J"
 mkdir -p "$J"
 cp "$US/launchd/demo.plist" "$J/"
+cp "$US/launchd/corenfc.plist" "$J/"
 # iOS 26's launchd, on a normal boot, refuses to start a job whose program is not a platform binary
 # ("unexpected exec of non-platform binary: /hakios/sbin/init"); the kernel's AMFI stand-in takes a
 # signature marked ad hoc (CodeDirectory flag CS_ADHOC) for one. Our programs are either unsigned or
@@ -495,20 +514,24 @@ echo "/hakios/lib/libhakios-locationd.dylib locationd" >> $T/etc/inject.conf
 # saves written in the order it is read, so it reads back at launch (darwin/userland/inject_weather.c; WeatherCore's
 # part in every one of them, Weather's own only in Weather)
 echo "/hakios/lib/libhakios-weather.dylib Weather WeatherWidget WeatherIntents WeatherAppIntents WeatherDiagnosticExtension WeatherPoster Fitness" >> $T/etc/inject.conf
-# STOREFRONT=1: the App Store's SAP (Mescal) signature from sapd on the phone, and a storefront answered, so the
+# MESCAL=1: the SAP (Mescal) signature from sapd on the phone, for every process that signs with
+# AppleMediaServices -- Weather (the app, its widget, com.apple.weatherkit.authservice) first of all
+# (components/apple-id/src/inject_mescal.m) -- and the FairPlay stand-in in fairplayd.H2, so an AMS thread
+# never blocks there. It provides no FairPlay: sapd makes the signature, not the daemon.
+# STOREFRONT=1: MESCAL and a storefront answered, so the
 # storefront-token request is signed and amp-api returns the catalog (components/apple-id/src/inject_store.c, inject_mescal.m).
 # STORE_FROM_VAR=1 puts the store library in /var instead, with a copy of it in var.skel so it is always
 # there at the first exec. /var is writable and kept across runs, so the library can be replaced over SSH
 # between two launches of the App Store -- a change to it then costs a rebuild of one dylib and a kill, not
 # a new image and a new boot (the difference is about eight minutes a question).
-if [ -n "${STOREFRONT:-}" ]; then
-	if [ -n "${STORE_FROM_VAR:-}" ]; then
+if [ -n "${STOREFRONT:-}" ] || [ -n "${MESCAL:-}" ]; then
+	if [ -n "${STOREFRONT:-}" ] && [ -n "${STORE_FROM_VAR:-}" ]; then
 		mkdir -p $T/var/hakios
 		cp "$OBJ/libhakios-store.dylib" $T/var/hakios/libhakios-store.dylib
 		printf 'd\t755\t0\t0\t/private/var/hakios\n' >> $T/etc/var.skel
 		printf 'f\t644\t0\t0\t/private/var/hakios/libhakios-store.dylib\t/var/hakios/libhakios-store.dylib\n' >> $T/etc/var.skel
 		echo "/var/hakios/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd}" >> $T/etc/inject.conf
-	else
+	elif [ -n "${STOREFRONT:-}" ]; then
 		echo "/hakios/lib/libhakios-store.dylib ${STORE_PROCS:-appstored amsaccountsd AppStore accountsd}" >> $T/etc/inject.conf
 	fi
 	# ... and every process that signs with AMS Mescal, not only the App Store: Weather and its widget (their
@@ -555,7 +578,7 @@ if [ -n "${STOREFRONT:-}" ]; then
 	# boot, so the file comes from the image. HAKIOS_MAKE_TYPES=1 is the one that matters: with it
 	# accountsd builds its default content -- 55 account types, the iTunes Store among them -- which this
 	# phone has never had, and without which no client is authorized for a type and AMS has no account.
-	if [ -n "${STORE_CONF:-}" ]; then
+	if [ -n "${STOREFRONT:-}" ] && [ -n "${STORE_CONF:-}" ]; then
 		mkdir -p $T/var
 		printf '%s\n' "$STORE_CONF" | tr ';' '\n' > $T/var/hakios-store.conf
 		printf 'f\t644\t0\t0\t/private/var/hakios-store.conf\t/var/hakios-store.conf\n' >> $T/etc/var.skel

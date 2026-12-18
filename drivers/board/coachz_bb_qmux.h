@@ -58,6 +58,7 @@
 #define CBQ_MAX_CLIENTS 96u
 #define CBQ_PORT_BASE 0x4100u          /* local QRTR ports: base + client slot (Wi-Fi and IPA use 0x4000..0x4003) */
 #define CBQ_SVC_IMSRTP 0x28u           /* Apple's QMI IMSRTP (Bambi's baseband RTP stack); the X55 has no such service */
+#define CBQ_SVC_MFSE 0x2cu             /* QMI MFSE (RFS sync); the SDX55M does not announce it, the bridge answers it locally */
 
 struct cbq_server { uint32_t service, version, instance, node, port; uint8_t present; };
 struct cbq_client { uint8_t used, channel, service, cid, private_service, release_pending, pooled; };
@@ -74,7 +75,8 @@ struct cbq_bridge {
    needs a baseband RTP client, and umi_ims.inc stubs its INITIALIZE (the X55's QMI has no 0x28). */
 static inline int cbq_private_service(const struct cbq_bridge *b, uint32_t service)
 {
-    return (service >= 0xe1u && service <= 0xeau) || (b->imsrtp && service == CBQ_SVC_IMSRTP);
+    return (service >= 0xe1u && service <= 0xeau) || service == CBQ_SVC_MFSE ||
+           (b->imsrtp && service == CBQ_SVC_IMSRTP);
 }
 
 enum cbq_kind {
@@ -293,10 +295,14 @@ static inline struct cbq_result cbq_ctl(struct cbq_bridge *b, uint32_t channel, 
             uint8_t *e = list + 1 + 5 * count++;
             e[0] = (uint8_t)s2->service; cbq_wr16(e + 1, s2->version); cbq_wr16(e + 3, 0);
         }
-        /* A QMI layer that gates client creation on this list must still see 0x28, which only the bridge answers. */
+        /* A QMI layer that gates client creation on this list must still see 0x28 (IMS) and 0x2c (MFSE), which only the bridge answers. */
         if (b->imsrtp && count < 32 && !cbq_server_find(b, CBQ_SVC_IMSRTP)) {
             uint8_t *e = list + 1 + 5 * count++;
             e[0] = CBQ_SVC_IMSRTP; cbq_wr16(e + 1, 1); cbq_wr16(e + 3, 0);
+        }
+        if (count < 32 && !cbq_server_find(b, CBQ_SVC_MFSE)) {
+            uint8_t *e = list + 1 + 5 * count++;
+            e[0] = CBQ_SVC_MFSE; cbq_wr16(e + 1, 1); cbq_wr16(e + 3, 0);
         }
         list[0] = (uint8_t)count;
         r.len = cbq_ctl_answer(out, room, txn, id, 0, list, 1 + 5 * count);

@@ -88,7 +88,7 @@ main(int argc, char **argv)
 			if (predicate == nil) {
 				return 0;
 			}
-			if (freopen("/private/var/tmp/oslog-boot.txt", "a", stdout) == NULL) {
+			if (freopen("/dev/console", "a", stdout) == NULL) {
 				return 1;
 			}
 		} else if (argc > 1) {
@@ -119,6 +119,34 @@ main(int argc, char **argv)
 				[stream setFilterPredicate:predicate];
 			}
 			[stream setEventHandler:^(id<OSLogEventProxy> e) {
+				if (argc > 1 && strcmp(argv[1], "--boot") == 0) {
+					const char *p = e.process.UTF8String ?: "";
+					if (strcmp(p, "CommCenter") != 0 && strcmp(p, "abm-helper") != 0) return;
+					const char *sub = e.subsystem.UTF8String ?: "";
+					const char *cat = e.category.UTF8String ?: "";
+					const char *msg = e.composedMessage.UTF8String ?: "";
+					if (e.logType == 2) {
+						/* debug: only CommCenter's data/registration decisions, not the PCI/qmux flood */
+						if (strcmp(p, "CommCenter") != 0) return;
+						if (!strstr(cat, "DATA") && !strstr(cat, "WDS") && !strstr(cat, "reg") && !strstr(cat, "pp")) return;
+						if (strstr(msg, "setup config:") || strstr(msg, "refreshAllDataSettings: for") ||
+						    strstr(msg, "refreshAllDataSettings: OTA") || strstr(msg, "refreshAllDataSettings: APN") ||
+						    strstr(msg, "qmux QMI:") || strstr(msg, "QMI:") || strstr(msg, "CTL.qmux") ||
+						    strstr(msg, "setPolicy") || strstr(msg, "fPolicies") || strstr(msg, "Adding default") ||
+						    strstr(msg, "Adding non-default") || strstr(msg, "Applied policy") || strstr(msg, "pathSatisfied") ||
+						    strstr(msg, "registrationStateChanged") || strstr(msg, "checkActivateConnection") ||
+						    strstr(msg, "No SIM info") || strstr(msg, "keepAlive") || strstr(msg, "KeepAlive")) return;
+					}
+					int want = strstr(sub, "telephony") != NULL;
+					if (!want && strstr(sub, "CommCenter")) {
+						want = strstr(cat, "boot") || strstr(cat, "bb") || strstr(cat, "radio") ||
+						       strstr(cat, "vinyl") || strstr(cat, "reg") || strstr(cat, "pp") ||
+						       strstr(cat, "DATA.BB") || strstr(cat, "cp.") || strstr(cat, "sbs");
+					}
+					if (!want && (strstr(msg, "FW path") || strstr(msg, "Baseband") ||
+					              strstr(msg, "firmware") || strstr(msg, "preboot") || strstr(msg, "Mav20"))) want = 1;
+					if (!want) return;
+				}
 				printf("%s %s[%d] %s %s:%s %s\n", [clock stringFromDate:e.date].UTF8String, e.process.UTF8String ?: "?",
 				    e.processIdentifier, type_name(e.logType), e.subsystem.UTF8String ?: "", e.category.UTF8String ?: "",
 				    e.composedMessage.UTF8String ?: "");

@@ -1,5 +1,14 @@
 # External SDX55M modem and native CommCenter on alioth
 
+
+## Darwin 27.2 status (2026-12-17)
+
+- Low-level SDX55M bring-up reaches mission mode on alioth with `mdm_pon_type=7 `mdm_msi=1 `mdm_dma_cached=1` (HARD reset; without them the PBL refuses the SBL with `0xef0e0003`).
+- The iOS 27.2 iPhone12,1 identity is `N104AP / iPhone12,1` (Intel ICE19). For the external SDX55M AppleBaseband bridge, `mdm_cc=1` makes the loader report `baseband-chipset = "mav20"` instead: Mav20 (SDX55/X55) is the Apple baseband firmware family shipped in the iOS 27.2 `iPhone13,2_27.2_24B119_Restore.ipsw`. The Sahara device stub reports Mav20's chip id `0x000E50E1`.
+- Darwin 27.2 `libBasebandManagerICE`'s CPMSModule asserts (`ABM ASSERT fCPMSAgent` -> CommCenter SIGTRAP) unless `+[CPMSAgent isCPMSSupportedForAnyClient]` finds IORegistry class `ApplePPM` with an `OSNumber` property `CPMSSupported != 0`. The baseband bridge publishes that service from `hakios.alioth_baseband.cpp`.
+- Mav20 images must be unpacked in `/usr/local/standalone/firmware/Baseband/Mav20/` and the matching preboot path; `mkimage26.py` stages them from `firmware/alioth/modem/baseband/Mav20`.
+
+
 The Redmi K40 / POCO F3 (alioth, SM8250-AC) has an external SDX55M modem on PCIe2. HakiOS does
 not use the iOS 16.5 port's en1/fake-Ethernet cellular workaround; this port goes towards the
 native CommCenter/AppleBaseband path:
@@ -28,9 +37,9 @@ image or commit it: `mdm1m9kefs*` holds the phone's IMEI/calibration).
 # partitions, and TFTP /readonly/firmware/image modem_pr + *.jsn.
 tools/pull-modem-fw.sh pull
 
-# Apple baseband firmware Mav17 (from the iOS 27.x IPSW: Firmware/Mav17-*.bbfw + .plist).
+# Apple baseband firmware Mav20 (from the iOS 27.x IPSW: Firmware/Mav20-*.bbfw + .plist).
 # The .bbfw is a zip of loose .mbn files + Info.plist; it is unpacked beside them.
-tools/pull-modem-fw.sh unpack-baseband /path/to/iPhone17,2_27.2_*.ipsw
+tools/pull-modem-fw.sh unpack-baseband /path/to/iPhone13,2_27.2_*.ipsw
 ```
 
 Output layout consumed by `darwin/tools/mkimage26.py`:
@@ -40,7 +49,7 @@ firmware/alioth/modem/
   sdx55m/        sbl1.mbn multi_image.mbn xbl_cfg.elf qdsp6sw.mbn apps.mbn ... (Android sdx55m)
   parts/         mdm1m9kefs1.img mdm1m9kefs2.img mdm1m9kefs3.img mdmddr.img msadp.img
   mdm/           TFTP /readonly/firmware/image files (direct <=80 chars, longer paths under h/<fnv1a>)
-  baseband/Mav17/ Info.plist + *.mbn
+  baseband/Mav20/ Info.plist + *.mbn
   sahara.txt     copy of tools/sdx55m-sahara.txt (the SBL image table)
 ```
 
@@ -50,8 +59,8 @@ firmware/alioth/modem/
 - `/fw/sdx55m/` (images + partition copies + `sahara.txt`) and `/fw/mdm/` (TFTP files), read
   through `hakios_image_file()` by the kernel (the small `root26-darwin.apfs` payload stays under
   the loader's 63 MB limit);
-- `/usr/local/standalone/firmware/Baseband/Mav17/` and the
-  `/private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav17/`
+- `/usr/local/standalone/firmware/Baseband/Mav20/` and the
+  `/private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav20/`
   hard-link copy BBUpdater checks (manifest hash is the loader's fixed 48-byte value).
 
 ## Building the images
@@ -66,7 +75,7 @@ bash kernel/build.sh
 bash darwin/userland/inj26.sh
 MODEM=1 bash darwin/userland/root26-darwin.sh
 
-# System image (SDX55 firmware + Mav17). SDX55_FW=... is optional if firmware/alioth/modem exists.
+# System image (SDX55 firmware + Mav20). SDX55_FW=... is optional if firmware/alioth/modem exists.
 MODEM=1 SDX55_FW=$PWD/firmware/alioth/modem \
   LAUNCHDAEMONS=$IOS/jobs26 WORK=$IOS/image-tree-prune \
   python3 darwin/tools/mkimage26.py --prune --metal --dsu $IOS/system27-modem.apfs
@@ -88,7 +97,7 @@ The loader (`arch/arm64/boot/src/run.c`) parses:
   `compatible = "baseband,sdx55"`) so MobileGestalt's HasBaseband/cellular and launchd's
   CommCenter gate see a modem.
 - `mdm_cc=1` (or `pcie2_mhi=2`): also implies `dt_baseband=1`, sets product
-  `baseband-chipset = "mav17"`, and makes the bridge nodes `compatible = "baseband,n41"`
+  `baseband-chipset = "mav20"`, and makes the bridge nodes `compatible = "baseband,n41"`
   with `class = 3` and the baseband config property.
 
 Boot arguments (all opt-in; plain boots do not touch the modem):
@@ -150,5 +159,5 @@ and last 1 MB).
   dormant unless `dualsim=1/2` with `mdm_cc=1`; its 16.5 GOT checks refuse to patch Darwin 27.2
   addresses and only log the mismatch.
 - Hardware validation (PCIe2 link training, BHI/Sahara timing, SMMU grants, CommCenter/ABM
-  bring-up, QMAP data path, Mav17 matching, antenna/RF calibration) remains to be run on the
+  bring-up, QMAP data path, Mav20 matching, antenna/RF calibration) remains to be run on the
   phone. Use `mdm_step=1..6` first, one step at a time.

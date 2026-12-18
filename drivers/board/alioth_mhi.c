@@ -739,6 +739,18 @@ alioth_mhi_poll(struct alioth_mhi *host)
 		return EBUSY;
 	}
 	status = rd(host, MHISTATUS);
+	if (status == UINT32_MAX) {
+		/* A single all-ones BAR read can be a transient link/endpoint state (see BHI note above). */
+		for (unsigned tries = 1; tries <= 50; tries++) {
+			host->io->delay_us(host->io->context, 1000);
+			status = rd(host, MHISTATUS);
+			if (status != UINT32_MAX) {
+				say(host, "MHI: MHISTATUS all ones, then back after ms: status, execution environment", tries, status,
+				    rd(host, host->bhi + BHI_EXECENV));
+				break;
+			}
+		}
+	}
 	if (status == UINT32_MAX || (status & STATUS_SYSERR)) {
 		say(host, "MHI: SYSTEM ERROR (or the link is down): status, execution environment", status,
 		    rd(host, host->bhi + BHI_EXECENV), 0);

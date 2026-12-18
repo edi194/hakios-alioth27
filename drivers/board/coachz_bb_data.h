@@ -41,6 +41,7 @@
 #define CBD_LLP_RAW_IP 2u
 #define CBD_DAP_QMAP 5u
 #define CBD_DAP_QMAPV4 8u
+#define CBD_DAP_QMAPV5 9u
 #define CBD_DL_MAX_DATAGRAMS 32u
 #define CBD_DL_MAX_SIZE 32768u
 
@@ -252,7 +253,7 @@ static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_
  * The same indication carries the service provisioned state. Without it CommCenter keeps baseband_service_provisioned_states at
  * kUnknown and gives up the operator name ("not provisioned"), and the interface shows no service while the modem is registered.
  * TLV 0x4f (one byte, parseLegacyTlvs): 2 is kProvisioned, 3 kNotProvisioned. TLV 0x50 and 0x51 (one byte each, slot one and two,
- * parseMutableTlvs): 2 is kCardProvisionedStateProvisioned. Slot two has no card here, so 0x51 is left out.
+ * parseMutableTlvs): 2 is kCardProvisionedStateProvisioned; 0x51 is sent when slot two has a card (ICCID known).
  *
  * TLV 0x56 and 0x57 (Slot1IsAccepted, Slot2IsAccepted, one byte, nonzero true) are the activation's verdict on each slot's SIM, the
  * SIM lock. While slot one is not accepted CommCenter logs "Baseband activation result is unexpected!" and "BB activated, but there
@@ -281,21 +282,27 @@ static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_
 #define CBD_ACTIVATION_DISABLED 1u
 #define CBD_ICCID_BYTES 10u
 #define CBD_IMSI_BYTES 8u
-#define CBD_ACTIVATION_TLVS 24u
-#define CBD_ACTIVATION_SIM_TLVS (CBD_ACTIVATION_TLVS + 3u + CBD_ICCID_BYTES + 3u + CBD_IMSI_BYTES)
-static inline uint32_t cbd_activation_state(uint8_t *tlvs, uint32_t room, const uint8_t *iccid, const uint8_t *imsi)
+#define CBD_ACTIVATION_TLVS 28u
+#define CBD_ACTIVATION_SIM_TLVS (CBD_ACTIVATION_TLVS + 2u * (3u + CBD_ICCID_BYTES) + 2u * (3u + CBD_IMSI_BYTES))
+static inline uint32_t cbd_activation_state(uint8_t *tlvs, uint32_t room,
+    const uint8_t *iccid1, const uint8_t *imsi1, const uint8_t *iccid2, const uint8_t *imsi2)
 {
     const uint8_t state = CBD_ACTIVATED, provisioned = CBD_PROVISIONED, accepted = CBD_ACCEPTED, mode = CBD_ACTIVATION_DISABLED;
-    const uint32_t need = CBD_ACTIVATION_TLVS + (iccid ? 3u + CBD_ICCID_BYTES : 0u) + (iccid && imsi ? 3u + CBD_IMSI_BYTES : 0u);
+    const uint32_t need = CBD_ACTIVATION_TLVS +
+        (iccid1 ? 3u + CBD_ICCID_BYTES : 0u) + (iccid1 && imsi1 ? 3u + CBD_IMSI_BYTES : 0u) +
+        (iccid2 ? 3u + CBD_ICCID_BYTES : 0u) + (iccid2 && imsi2 ? 3u + CBD_IMSI_BYTES : 0u);
     if (room < need) return 0;
     uint32_t w = cbd_tlv(tlvs, room, 0x01, &state, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x4f, &provisioned, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x50, &provisioned, 1);
+    if (iccid2) w += cbd_tlv(tlvs + w, room - w, 0x51, &provisioned, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x56, &accepted, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x57, &accepted, 1);
     w += cbd_tlv(tlvs + w, room - w, 0x15, &mode, 1);
-    if (iccid) w += cbd_tlv(tlvs + w, room - w, 0x42, iccid, CBD_ICCID_BYTES);
-    if (iccid && imsi) w += cbd_tlv(tlvs + w, room - w, 0x43, imsi, CBD_IMSI_BYTES);
+    if (iccid1) w += cbd_tlv(tlvs + w, room - w, 0x42, iccid1, CBD_ICCID_BYTES);
+    if (iccid1 && imsi1) w += cbd_tlv(tlvs + w, room - w, 0x43, imsi1, CBD_IMSI_BYTES);
+    if (iccid2) w += cbd_tlv(tlvs + w, room - w, 0x46, iccid2, CBD_ICCID_BYTES);
+    if (iccid2 && imsi2) w += cbd_tlv(tlvs + w, room - w, 0x47, imsi2, CBD_IMSI_BYTES);
     return w;
 }
 

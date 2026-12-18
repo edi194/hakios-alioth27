@@ -112,6 +112,26 @@ static inline int cbp_observe(struct cbp_client *c, const uint8_t *sdu, uint32_t
     }
     return 0;
 }
+/* The netmask of a prefix length, as an IPv6 address: what an address ioctl takes. */
+static inline void cbp_prefix_mask(uint8_t mask[16], uint8_t prefix)
+{
+    for (unsigned i = 0; i < 16u; i++) mask[i] = 0;
+    for (uint32_t bit = 0; bit < prefix && bit < 128u; bit++)
+        mask[bit / 8u] |= (uint8_t)(0x80u >> (bit % 8u));
+}
+/* The IPv6 address a mux's active WDS context reported in its runtime settings (TLV 0x25): the
+ * address CommCenter's DAD handler compares against. Returns 1 and fills out[17] when there is one. */
+static inline int cbp_v6_candidate(const struct cbp_client *clients, uint32_t n, uint32_t mux, uint8_t out[17])
+{
+    if (!clients || !out) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (clients[i].mux != mux || !clients[i].active || clients[i].family != 6u) continue;
+        if (!cbp_v6_global(clients[i].v6cfg)) continue;
+        for (unsigned k = 0; k < 17u; k++) out[k] = clients[i].v6cfg[k];
+        return 1;
+    }
+    return 0;
+}
 /* A disconnect on one address family must not tear down the other family's interface. */
 static inline uint32_t cbp_active_families(const struct cbp_client *clients, uint32_t n, uint32_t mux)
 {

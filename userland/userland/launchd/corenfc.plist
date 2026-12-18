@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The stand-in for nfcd's Core NFC service (src/corenfc_server.m) over the port's NFC reader
+	     /dev/hakios-nfc: started on demand by the first application that opens a reader session. A label of
+	     ours: launchd panics when a job with an Apple label execs a non-platform binary, and only the Mach
+	     service keeps the stock name, the one CoreNFC looks up. The stock nfcd is denied in mkjobs.py. -->
+	<key>Label</key>
+	<string>com.hakios.corenfc</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/hakios/bin/corenfc_server</string>
+	</array>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.nfcd.service.corenfc</key>
+		<true/>
+	</dict>
+	<key>UserName</key>
+	<string>mobile</string>
+	<key>POSIXSpawnType</key>
+	<string>Interactive</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

@@ -1,0 +1,14 @@
+# Weather integration test: RC_JOBS=darwin/userland/rc.jobs.weather-test
+# The Wi-Fi network is joined by the kernel at boot from firmware/alioth/fw/network (two lines: the
+# network's name, then its passphrase; never commit it), so no Settings and no password prompt.
+# This opens Weather by bundle id -- no icon hunt -- and mirrors sapd's log to the console.
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/bin/ps -A
+/hakios/bin/rwtouch wait 10 open com.apple.weather
+/hakios/bin/xpc_wake com.apple.weatherd.weatherkit com.apple.weatherd.database &
+/hakios/bin/sapd_tail 20 >> /dev/console &
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 60
+/bin/ps -A

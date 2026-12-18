@@ -89,8 +89,21 @@ extern void HakiosHapticsGone(void);
 static vm_offset_t tlmm;
 static uint32_t level;
 static bool broken, released, leaving;
+static bool aw8697;                             /* the board's chip is an Awinic AW8697 (not an AW86927) */
+static bool faulted;                            /* a boost short circuit alone: recover() sets the chip up again */
 static uint32_t tap_gain;                       /* haptic_tap_gain=: every tap's gain, 0 for gain_for()'s */
 static unsigned tap_waveform = 1;               /* the waveform a tap plays: 1, or with tap_gain the shortest */
+static uint32_t tap_floor_pct;                  /* haptic_tap_floor=: softest taps at this percent of the top, 0: five eighths */
+static uint32_t umi_bst_vo = 0x0c;              /* AW8697 BST_VO: boost output setting */
+static uint32_t umi_cap = 0x40;                 /* AW8697's gain cap (the K40's own 0x80 on alioth) */
+static uint32_t umi_trim = 0x05;                /* AW8697 TRIM_LRA: the motor's f0 calibration */
+static uint32_t haptic_warm;                    /* haptic_warm=1: play one quiet waveform before Darwin's motor */
+static uint32_t haptic_recover = 1;             /* haptic_recover=0: give up at once on a fault */
+static uint32_t haptic_bst_ignore;
+static unsigned bst_ignored, recoveries;
+
+static bool wait_standby(unsigned ms);
+static bool aw8697_configure(void);
 
 /* every line to the loader's log as well (and to the console when that may be written) */
 HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
@@ -288,10 +301,18 @@ healthy(const char *when)
 		give_up("the flags could not be read");
 		return false;
 	}
+	if (aw8697 && (flags & SYSINT_FAULTS) == 0x80 && haptic_bst_ignore) {
+		if (bst_ignored++ < 8) {
+			say("haptic: %s: the chip reports 0x%02x: BOOST SHORT CIRCUIT alone -- played through (haptic_bst_ignore, %u)\n",
+			    when, flags, bst_ignored);
+		}
+		return true;
+	}
 	if (flags & SYSINT_FAULTS) {
 		say("haptic: %s: the chip reports 0x%02x:%s%s%s%s%s\n", when, flags, flags & 0x80 ? " BOOST SHORT CIRCUIT" : "",
 		    flags & 0x40 ? " BOOST OVER-VOLTAGE" : "", flags & 0x20 ? " UNDER-VOLTAGE" : "", flags & 0x04 ? " OVER-CURRENT" : "",
 		    flags & 0x02 ? " OVER-TEMPERATURE" : "");
+		faulted = aw8697 && (flags & SYSINT_FAULTS) == 0x80;
 		give_up("a fault");
 		return false;
 	}
@@ -318,6 +339,23 @@ show_registers(void)
 {
 	unsigned differ = 0;
 
+	if (aw8697) {
+		static const uint8_t registers[] = {
+			0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0x08, 0x0f, 0x20, 0x21, 0x22, 0x23, 0x24,
+			0x25, 0x26, 0x2e, 0x34, 0x39, 0x3a, 0x40, 0x41, 0x46,
+		};
+		for (unsigned i = 0; i < sizeof(registers); i++) {
+			uint8_t value = 0;
+			if (regs_read(registers[i], &value, 1)) {
+				say("haptic: AW8697 register 0x%02x = 0x%02x\n", registers[i], value);
+			} else {
+				say("haptic: AW8697 register 0x%02x NOT READ\n", registers[i]);
+				return;
+			}
+		}
+		return;
+	}
+
 	for (unsigned reg = 0; reg <= 0x7c; reg++) {
 		uint8_t value = 0;
 
@@ -340,6 +378,16 @@ static bool
 chip_answers(void)
 {
 	uint8_t id[2] = { 0, 0 };
+
+	if (aw8697) {
+		if (!regs_read(0x00, id, 1)) {
+			say("haptic: nobody answers at %#x on the bus of gpio%u/%u\n", AW_ADDRESS, PIN_SDA, PIN_SCL);
+			return false;
+		}
+		say("haptic: the chip at %#x identifies as 0x%02x%s\n", AW_ADDRESS, id[0], id[0] == 0x97 ? " (AW8697)" :
+		    " (not AW8697)");
+		return id[0] == 0x97;
+	}
 
 	if (!regs_read(AW_CHIPIDH, id, 2)) {
 		say("haptic: nobody answers at %#x on the bus of gpio%u/%u\n", AW_ADDRESS, PIN_SDA, PIN_SCL);
@@ -397,6 +445,9 @@ unlock(bool open)
 static bool
 configure(void)
 {
+	if (aw8697) {
+		return aw8697_configure();
+	}
 	say("haptic: Android's configuration is written\n");
 	for (unsigned i = 0; i < sizeof(android_config) / sizeof(android_config[0]); i++) {
 		if (!put(android_config[i][0], android_config[i][1])) {
@@ -433,7 +484,7 @@ wait_standby_until(uint64_t until)
 	for (;;) {
 		uint8_t state = 0xff;
 
-		if (!get(AW_GLBRD5, &state)) {
+		if (!get(aw8697 ? 0x46 : AW_GLBRD5, &state)) {
 			return false;
 		}
 		states_seen |= 1u << (state & 0x0f);
@@ -452,6 +503,223 @@ static bool
 wait_standby(unsigned ms)
 {
 	return wait_standby_until(now_us() + ms * 1000ull);
+}
+
+/* ---- AW8697 (Awinic, alioth's UMI path: QUP11 bus, address 0x5a) ---------------------------------- */
+
+static bool
+aw8697_update_bits(uint8_t reg, uint8_t preserve, uint8_t value)
+{
+	uint8_t old;
+
+	return get(reg, &old) && put(reg, (uint8_t)((old & preserve) | value));
+}
+
+static bool
+aw8697_soft_reset(void)
+{
+	uint8_t command = 0xaa, id = 0;
+
+	say("haptic: AW8697 software reset, then wait for its VDD and registers\n");
+	if (!regs_write(0x00, &command, 1)) {
+		say("haptic: AW8697 software reset was not acknowledged\n");
+		return false;
+	}
+	wait_ms(2);
+	if (!regs_read(0x00, &id, 1) || id != 0x97) {
+		say("haptic: AW8697 software reset read back chip ID 0x%02x, expected 0x97\n", id);
+		return false;
+	}
+	wait_ms(15);
+	return true;
+}
+
+static void
+aw8697_report_status(const char *when)
+{
+	uint8_t status = 0;
+
+	if (get(0x01, &status)) {
+		say("haptic: %s: AW8697 SYSST=0x%02x%s\n", when, status,
+		    status & 0x20 ? " (its UVLO bit, as in every standby: checked again once active)" : "");
+	}
+}
+
+static bool
+aw8697_activate(void)
+{
+	uint8_t flags = 0, status = 0;
+
+	if (!aw8697_update_bits(0x04, 0xf2, 0x00)) {                  /* active RAM mode with boost */
+		return false;
+	}
+	if (!get(0x02, &flags)) {
+		give_up("standby interrupt flags could not be cleared");
+		return false;
+	}
+	say("haptic: AW8697 cleared standby interrupt flags 0x%02x on activation\n", flags);
+	wait_ms(3);
+	if (!get(0x01, &status)) {
+		give_up("active AW8697 status could not be read");
+		return false;
+	}
+	if (status & 0x20) {
+		say("haptic: active AW8697 SYSST=0x%02x still reports UVLO; no waveform will start\n", status);
+		give_up("active-mode under-voltage");
+		return false;
+	}
+	return healthy("after AW8697 activation");
+}
+
+/* Measure VBAT without starting the actuator (Xiaomi's AW8697 VBATDET scale: 6100 mV * code / 256). */
+static bool
+aw8697_measure_vbat(void)
+{
+	uint8_t control = 0, code = 0;
+	bool measured = false, ok = true;
+
+	if (!aw8697_update_bits(0x04, 0xdf, 0x20)) {                  /* open RAM/measurement block */
+		return false;
+	}
+	if (!get(0x5f, &control)) {
+		ok = false;
+		goto out;
+	}
+	control = (uint8_t)((control & 0xfc) | 0x02);                 /* DETCTRL.VBAT_GO */
+	if (!regs_write(0x5f, &control, 1)) {
+		say("haptic: AW8697 VBAT measurement command was not acknowledged\n");
+		ok = false;
+		goto out;
+	}
+	for (unsigned i = 0; i < 100; i++) {
+		wait_ms(1);
+		if (!get(0x5f, &control)) {
+			ok = false;
+			goto out;
+		}
+		if ((control & 0x02) == 0) {
+			measured = true;
+			break;
+		}
+	}
+	if (!get(0x62, &code)) {
+		ok = false;
+		goto out;
+	}
+	say("haptic: AW8697 VBAT measurement %s: raw=0x%02x, estimated %u mV\n", measured ? "complete" : "timed out", code,
+	    6100u * code / 256u);
+	if (!measured) {
+		ok = false;
+	}
+out:
+	if (!aw8697_update_bits(0x5f, 0xfd, 0x00) || !aw8697_update_bits(0x04, 0xdf, 0x00)) {
+		ok = false;
+	}
+	return ok;
+}
+
+/* The stock AW8697 driver's non-actuating ADC offset calibration. */
+static bool
+aw8697_offset_calibrate(void)
+{
+	uint8_t control = 0;
+	bool measured = false, ok = true;
+
+	if (!aw8697_update_bits(0x04, 0xdf, 0x20)) {                  /* open RAM/measurement block */
+		return false;
+	}
+	if (!get(0x5f, &control)) {
+		ok = false;
+		goto out;
+	}
+	control &= 0xfe;
+	control |= 0x01;                                               /* DETCTRL.DIAG_GO */
+	if (!regs_write(0x5f, &control, 1)) {
+		say("haptic: AW8697 offset calibration command was not acknowledged\n");
+		ok = false;
+		goto out;
+	}
+	for (unsigned i = 0; i < 100; i++) {
+		wait_ms(1);
+		if (!get(0x5f, &control)) {
+			ok = false;
+			goto out;
+		}
+		if ((control & 0x01) == 0) {
+			measured = true;
+			break;
+		}
+	}
+	say("haptic: AW8697 ADC offset calibration %s\n", measured ? "complete" : "timed out");
+	if (!measured) {
+		ok = false;
+	}
+out:
+	if (!aw8697_update_bits(0x5f, 0xfe, 0x00) || !aw8697_update_bits(0x04, 0xdf, 0x00)) {
+		ok = false;
+	}
+	return ok;
+}
+
+static bool
+aw8697_configure(void)
+{
+	say("haptic: AW8697 configuration (BST_VO 0x%02x, trim 0x%02x)\n", umi_bst_vo, umi_trim);
+	if (!wait_standby(250) || !aw8697_measure_vbat() || !put(0x03, 0xff) || /* SYSINTM: polled, no IRQ path */
+	    !aw8697_update_bits(0x04, 0xf0, 0x03) ||                     /* SYSCTRL: RAM, boost, standby */
+	    !aw8697_update_bits(0x2e, 0x9f, 0x40) ||                     /* PWMDBG: 24 kHz */
+	    !aw8697_update_bits(0x5f, 0xdf, 0x20) ||                     /* DETCTRL: stock protection mode */
+	    !aw8697_update_bits(0x2d, 0x7f, 0x00) ||                     /* PWMPRC: stock protection setting */
+	    !aw8697_update_bits(0x3e, 0x7f, 0x00) ||                     /* PRLVL: stock protection setting */
+	    !aw8697_update_bits(0x66, 0xbf, 0x40) ||                     /* ADCTEST: hardware VBAT compensation */
+	    !put(0x31, 0x30) || !put(0x32, 0xeb) || !put(0x33, 0xd4) || /* vib_bstdbg */
+	    !put(0x4d, 0x12) || !put(0x5d, 0x68) ||                     /* TSET and R_SPARE */
+	    !aw8697_update_bits(0x35, 0xf3, 0x0c) ||                     /* ANADBG: stock 4.65 A setting */
+	    !aw8697_update_bits(0x34, 0xf8, 0x05) ||                     /* BSTCFG: stock 3.5 A limit */
+	    !aw8697_update_bits(0x47, 0xfb, 0x00) ||                     /* BST_AUTO: manual boost */
+	    !aw8697_offset_calibrate() ||
+	    !aw8697_update_bits(0x3a, 0xc1, (uint8_t)(umi_bst_vo << 1)) || /* BSTDBG4.BST_VO */
+	    !put(0x5b, (uint8_t)umi_trim) ||                            /* TRIM_LRA: the motor's f0 calibration */
+	    !put(0x74, 0x00) || !put(0x75, 0x08) || !put(0x76, 0x03) || !put(0x77, 0xf8)) { /* BEMF thresholds */
+		return false;
+	}
+	aw8697_report_status("after AW8697 configuration");
+	return true;
+}
+
+static bool
+aw8697_start_waveform(unsigned waveform, bool forever, uint8_t gain)
+{
+	uint8_t go = 0x01;
+
+	if (!wait_standby(250) || !put(0x07, (uint8_t)waveform) || !put(0x08, 0x00) ||
+	    !put(0x0f, forever ? 0xf0 : 0x00) ||                       /* WAVSEQ1/2 and WAVLOOP1 */
+	    !aw8697_activate() ||
+	    !aw8697_update_bits(0x3a, 0xc1, (uint8_t)(umi_bst_vo << 1)) ||
+	    !put(0x39, gain)) {                                        /* BSTDBG4 and DATDBG */
+		return false;
+	}
+	if (!regs_write(0x05, &go, 1)) {                               /* GO */
+		give_up("AW8697 playback did not start");
+		return false;
+	}
+	return true;
+}
+
+static bool
+aw8697_stop_waveform(void)
+{
+	uint8_t stop = 0x00;
+
+	if (!regs_write(0x05, &stop, 1) || !wait_standby(100)) {
+		give_up("AW8697 did not stop");
+		return false;
+	}
+	if (!aw8697_update_bits(0x04, 0xf0, 0x01) || !wait_standby(50)) {
+		give_up("AW8697 did not return to standby");
+		return false;
+	}
+	return true;
 }
 
 /*
@@ -477,6 +745,80 @@ choose_tap(const uint8_t *file, uint64_t size, uint32_t base)
 	    "at 24 kHz)\n", tap_gain, tap_waveform, shortest, (shortest + 12) / 24);
 }
 
+/* AW8697's RAM layout (registers 0x21..0x26, the RAM at 0x42; 0x2000 bytes). */
+static bool
+aw8697_load_waveforms(void)
+{
+	uint64_t size = 0;
+	const uint8_t *file = hakios_wifi_file("aw8697_haptic.bin", &size);
+	uint32_t sum = 0, base, length;
+	uint8_t address[2], back[64];
+
+	if (file == NULL || size < 8) {
+		say("haptic: no aw8697_haptic.bin in fw/ of the small image (fw-haptic/ when it is built)\n");
+		return false;
+	}
+	for (uint64_t i = 2; i < size; i++) {
+		sum += file[i];
+	}
+	if ((sum & 0xffff) != (uint32_t)(file[0] << 8 | file[1])) {
+		say("haptic: aw8697_haptic.bin does not add up (%#x, it says %#x): not loaded\n", sum & 0xffff, file[0] << 8 | file[1]);
+		return false;
+	}
+	base = (uint32_t)(file[2] << 8 | file[3]);
+	length = (uint32_t)size - 4;
+	if (base < 0x100 || (uint64_t)base + length > 0x2000) {
+		say("haptic: AW8697 firmware range %#x+%#x exceeds its RAM\n", base, length);
+		return false;
+	}
+	say("haptic: AW8697 waveforms: %u bytes from %#x on, %u waveforms\n", length, base, (unsigned)(((file[5] << 8 | file[6]) -
+	    base - 1) / 4));
+	if (!wait_standby(250) || !aw8697_update_bits(0x04, 0xdf, 0x20)) { /* SYSCTRL.RAMINIT */
+		give_up("AW8697 RAM could not be opened");
+		return false;
+	}
+	address[0] = (uint8_t)(base >> 8);
+	address[1] = (uint8_t)base;
+	if (!put(0x21, address[0]) || !put(0x22, address[1]) ||         /* BASE_ADDRH/L */
+	    !put(0x23, (uint8_t)((base >> 2) >> 8)) || !put(0x24, (uint8_t)(base >> 2)) ||
+	    !put(0x25, (uint8_t)((base - (base >> 2)) >> 8)) || !put(0x26, (uint8_t)(base - (base >> 2))) ||
+	    !regs_write(0x40, address, 2)) {                            /* RAMADDRH/L */
+		give_up("AW8697 RAM address could not be set");
+		return false;
+	}
+	for (uint32_t at = 0; at < length; at += 32) {
+		unsigned n = length - at < 32 ? length - at : 32;
+
+		if (!regs_write(0x42, file + 4 + at, n)) {                /* RAMDATA */
+			give_up("AW8697 RAM could not be written");
+			return false;
+		}
+	}
+	if (!regs_write(0x40, address, 2)) {
+		give_up("AW8697 RAM readback address could not be set");
+		return false;
+	}
+	for (uint32_t at = 0; at < length; at += sizeof(back)) {
+		unsigned n = length - at < sizeof(back) ? length - at : sizeof(back);
+
+		if (!regs_read(0x42, back, n) || memcmp(back, file + 4 + at, n) != 0) {
+			say("haptic: AW8697 RAM differs at %#x\n", base + at);
+			give_up("AW8697 waveforms did not load");
+			return false;
+		}
+	}
+	if (!aw8697_update_bits(0x04, 0xdf, 0x00)) {                   /* RAMINIT off */
+		give_up("AW8697 RAM could not be closed");
+		return false;
+	}
+	say("haptic: AW8697 waveforms are in the chip's RAM and read back as written\n");
+	if (tap_gain != 0) {
+		choose_tap(file, size, base);
+	}
+	aw8697_report_status("after loading AW8697 waveforms");
+	return true;
+}
+
 /*
  * Android's waveforms into the chip's RAM: the file is a checksum (16 bits, of all that follows), the
  * address the RAM's contents begin at (0x0800), and those contents -- a version byte, the start and end
@@ -487,6 +829,10 @@ static bool
 load_waveforms(void)
 {
 	uint64_t size = 0;
+
+	if (aw8697) {
+		return aw8697_load_waveforms();
+	}
 	const uint8_t *file = hakios_wifi_file("aw8697_haptic.bin", &size);
 	uint32_t sum = 0, base, length;
 	uint8_t address[2], back[64];
@@ -553,6 +899,30 @@ play_effect(unsigned effect)
 {
 	uint64_t began = mach_absolute_time(), ended, started;
 	bool done;
+
+	if (aw8697) {
+		uint32_t gain = umi_cap ? umi_cap : 0x40;
+
+		(void)PE_parse_boot_argn("haptic_gain", &gain, sizeof(gain));
+		if (gain > umi_cap) {
+			gain = umi_cap;
+		}
+		say("haptic: AW8697 waveform %u is played once, at gain 0x%02x\n", effect, gain);
+		if (!aw8697_start_waveform(effect, false, (uint8_t)gain)) {
+			return false;
+		}
+		wait_ms(2);
+		done = wait_standby(HAPTIC_MAX_MS);
+		if (!done) {
+			say("haptic: AW8697 STILL PLAYING after %u ms: stopped\n", HAPTIC_MAX_MS);
+			if (!aw8697_stop_waveform()) {
+				return false;
+			}
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ended);
+		say("haptic: AW8697 waveform has played: back in standby after %llu ms\n", ended / NSEC_PER_MSEC);
+		return healthy("after AW8697 playback");
+	}
 
 	say("haptic: waveform %u is played once, at Android's gain %#x\n", effect, android_regs[AW_PLAYCFG2]);
 	if (!wait_standby(250) || !put(AW_PLAYCFG3, 0x04) || !put(AW_WAVCFG1, (uint8_t)effect) || !put(AW_WAVCFG2, 0x00) ||
@@ -713,6 +1083,10 @@ start_waveform(unsigned waveform, bool forever, uint8_t gain)
 {
 	uint8_t go = 0x01;
 
+	if (aw8697) {
+		staged = false;
+		return aw8697_start_waveform(waveform, forever, gain);
+	}
 	staged = false;
 	if (!put(AW_PLAYCFG3, 0x04) || !put(AW_WAVCFG1, (uint8_t)waveform) || !put(AW_WAVCFG2, 0x00) ||
 	    !put(AW_WAVCFG9, forever ? 0xf0 : 0x00) || !put(AW_PLAYCFG2, gain)) {
@@ -730,6 +1104,9 @@ stop_waveform(void)
 {
 	uint8_t stop = 0x02;
 
+	if (aw8697) {
+		return aw8697_stop_waveform();
+	}
 	if (!regs_write(AW_PLAYCFG4, &stop, 1) || !wait_standby(50)) {
 		give_up("it does not stop");
 		return false;
@@ -780,7 +1157,7 @@ chip_state(void)
 {
 	uint8_t state = 0xff;
 
-	return get(AW_GLBRD5, &state) ? state & 0x0f : 0xff;
+	return get(aw8697 ? 0x46 : AW_GLBRD5, &state) ? state & 0x0f : 0xff;
 }
 
 /*
@@ -794,9 +1171,65 @@ chip_state(void)
 static uint8_t
 gain_for(uint32_t peak)
 {
-	uint32_t top = android_regs[AW_PLAYCFG2], low = top * 5 / 8, third = LOUD_ENOUGH;
+	uint32_t top = aw8697 ? umi_cap : android_regs[AW_PLAYCFG2], third = LOUD_ENOUGH;
+	uint32_t low = tap_floor_pct ? top * tap_floor_pct / 100 : top * 5 / 8;
 
 	return (uint8_t)(peak >= third ? top : low + (top - low) * peak / third);
+}
+
+/*
+ * Boot-arg haptic_warm=1 (AW8697: on by default): one quiet waveform played before Darwin's motor, so
+ * the first tap is not the chip's first activation (a boost short circuit on the K40's AW8697).
+ */
+static void
+warm_up(void)
+{
+	if (!aw8697 || !start_waveform(11, false, 0x08)) {
+		return;
+	}
+	if (!wait_standby_until(now_us() + HAPTIC_MAX_MS * 1000ull)) {
+		(void)stop_waveform();
+	}
+	say("haptic: AW8697 warm-up played (waveform 11 at gain 0x08); the chip's state %u\n", chip_state());
+}
+
+/*
+ * After an AW8697 boost short circuit alone: put the chip back into reset, release it, set it up
+ * again and lower the gain's cap (0x80 -> 0x60 -> 0x40), at most HAPTIC_RECOVERIES times a run.
+ */
+#define HAPTIC_RECOVERIES       3
+static bool
+recover(void)
+{
+	uint32_t was_cap = umi_cap;
+	bool ready;
+
+	if (!faulted || !aw8697 || !haptic_recover || recoveries >= HAPTIC_RECOVERIES || leaving) {
+		return false;
+	}
+	recoveries++;
+	faulted = false;
+	broken = false;
+	if (umi_cap > 0x40) {
+		umi_cap = umi_cap > 0x60 ? 0x60 : 0x40;
+	}
+	say("haptic: after the boost short circuit: the AW8697 set up again (%u of %u), the gain's cap 0x%02x -> 0x%02x\n",
+	    recoveries, HAPTIC_RECOVERIES, was_cap, umi_cap);
+	wait_ms(100);                   /* (in reset since the fault: the boost discharged) */
+	reset_pin(true);
+	wait_ms(8);
+	ready = aw8697_soft_reset() && configure() && load_waveforms();
+	if (ready && haptic_warm) {
+		warm_up();
+	}
+	if (!ready || broken) {
+		if (!broken) {
+			give_up("setting the AW8697 up again failed");
+		}
+		return false;
+	}
+	say("haptic: the motor plays again\n");
+	return true;
 }
 
 static void
@@ -814,7 +1247,15 @@ serve(void)
 	}
 	say("haptic: THE MOTOR PLAYS WHAT DARWIN PLAYS ON ITS ACTUATOR (/dev/hakios-haptic) from here on, until the run ends\n");
 	HakiosHapticsReady();           /* the service Darwin's haptic server waits for (iokit/Kernel/BoardHaptics.cpp) */
-	while (!broken) {
+	for (;;) {
+		if (broken) {
+			if (!recover()) {
+				break;
+			}
+			state = IDLE;
+			tap_onset = onset_us;   /* (what Darwin played meanwhile is not played late) */
+			continue;
+		}
 		uint64_t now = now_us();
 		bool active = heard_us != 0 && now - heard_us < ACTIVE_US;
 		uint32_t peak = heard_peak;
@@ -883,7 +1324,7 @@ serve(void)
 				followed = now;
 				heard_peak = 0;
 				if (peak != 0 && (gain > playing_gain + 8 || gain + 8 < playing_gain)) {
-					if (!put(AW_PLAYCFG2, gain)) {
+					if (!put(aw8697 ? 0x39 : AW_PLAYCFG2, gain)) {
 						break;
 					}
 					playing_gain = gain;
@@ -913,13 +1354,16 @@ serve(void)
 			}
 			break;
 		}
-		if (!broken && state != IDLE && state != REST && now - last_look > 50000) {
+		if (broken) {
+			continue;
+		}
+		if (state != IDLE && state != REST && now - last_look > 50000) {
 			last_look = now;
 			if (!healthy("while playing")) {
-				break;
+				continue;
 			}
 		}
-		if (state == IDLE && !staged && !active && !broken) {
+		if (state == IDLE && !staged && !active && !broken && !aw8697) {
 			stage_tap();
 		}
 		/* a look every 4 ms, or at once when haptic_write() has something to decide */
@@ -970,22 +1414,46 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 	} else {
 		show_registers();
-		if (level >= 3 && configure()) {
-			if (!load_waveforms()) {
-				if (level >= 4 && !broken) {
-					say("haptic: Android's waveforms are not in the chip's RAM: nothing is played (not whatever the RAM "
-					    "holds after the chip's reset)\n");
-				}
-			} else if (level == 4) {
-				uint32_t effect = 1;
+		if (level >= 3) {
+			bool reset_ok = !aw8697 || aw8697_soft_reset();
 
-				PE_parse_boot_argn("haptic_effect", &effect, sizeof(effect));
-				if (effect < 1 || effect > 10) {
-					effect = 1;     /* (the short ones only) */
+			if (reset_ok && configure()) {
+				if (!load_waveforms()) {
+					if (level >= 4 && !broken) {
+						say("haptic: Android's waveforms are not in the chip's RAM: nothing is played (not whatever the RAM "
+						    "holds after the chip's reset)\n");
+					}
+				} else if (level == 4) {
+					uint32_t effect = 1;
+
+					PE_parse_boot_argn("haptic_effect", &effect, sizeof(effect));
+					if (effect < 1 || effect > 10) {
+						effect = 1;     /* (the short ones only) */
+					}
+					if (aw8697 && haptic_warm) {
+						warm_up();
+					}
+					/* (a real boost-short fault is recovered as in serve(): the chip set up again at a lower cap) */
+					for (;;) {
+						if (!broken) {
+							bool played = play_effect(effect);
+
+							if (played || !aw8697 || !faulted) {
+								break;
+							}
+						}
+						if (!recover()) {
+							break;
+						}
+					}
+				} else if (level == 5) {
+					if (aw8697 && haptic_warm) {
+						warm_up();
+					}
+					serve();
 				}
-				(void)play_effect(effect);
-			} else if (level == 5) {
-				serve();
+			} else if (!broken) {
+				give_up("the chip could not be configured");
 			}
 		}
 	}
@@ -1001,7 +1469,9 @@ hakios_haptic_init(void)
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
+	if (hakios_board_has(HAKIOS_HAS_HAPTIC_AW8697)) {
+		aw8697 = true;
+	} else if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
 		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
 		level = 0;
@@ -1021,6 +1491,55 @@ hakios_haptic_init(void)
 	i2c_bus.scl = PIN_SCL;
 	if (level > 5) {
 		level = 5;
+	}
+	if (aw8697) {
+		/* alioth's K40 AW8697: Android's own gain 0x80 and BST_VO 0x11, after a warm-up (old port's picks) */
+		tap_waveform = 2;
+		tap_floor_pct = 100;
+		umi_cap = 0x80;
+		umi_bst_vo = 0x11;
+		haptic_warm = 1;
+		/*
+		 * alioth's AW8697 reports 0x80 (BOOST SHORT CIRCUIT alone) while taps play at every gain
+		 * (0x80, 0x60 and 0x40, trim 0x5b=0x00), but the motor still moves (a CoreHaptics tap at
+		 * 0x80 was felt: 256 frames, peak 20340 of 32768). Treating that flag as fatal reset the
+		 * chip after every tap and gave the motor up after four taps. Android masks this flag too;
+		 * ignore a lone boost-short flag and keep playing. recover() still handles every other
+		 * fault, and haptic_bst_ignore=0 restores the old stop/reset behaviour.
+		 */
+		haptic_bst_ignore = 1;
+		umi_trim = hakios_board()->haptic.f0_calibration;       /* this phone's own TRIM_LRA (aw8697-reg.txt: 0x5b=0x00) */
+	}
+	{
+		uint32_t wave = 0, value = 0;
+
+		if (PE_parse_boot_argn("haptic_tap_wave", &wave, sizeof(wave)) && wave >= 1 && wave <= 10) {
+			tap_waveform = wave;
+			say("haptic: haptic_tap_wave=%u: taps play Android's waveform %u\n", wave, wave);
+		}
+		if (PE_parse_boot_argn("haptic_tap_floor", &value, sizeof(value))) {
+			tap_floor_pct = value > 100 ? 100 : value;
+			say("haptic: haptic_tap_floor=%u: softest taps at %u%% of the top\n", tap_floor_pct, tap_floor_pct);
+		}
+		if (PE_parse_boot_argn("haptic_cap", &value, sizeof(value)) && value >= 1 && value <= 0x80) {
+			umi_cap = value;
+			say("haptic: haptic_cap=0x%02x: the AW8697 gain's cap\n", value);
+		}
+		if (PE_parse_boot_argn("haptic_bst_vo", &value, sizeof(value)) && value >= 0x0c && value <= 0x11) {
+			umi_bst_vo = value;
+			say("haptic: haptic_bst_vo=0x%02x: the AW8697 boost output setting\n", value);
+		}
+		if (PE_parse_boot_argn("haptic_trim", &value, sizeof(value)) && value <= 0x3f) {
+			umi_trim = value;
+			say("haptic: haptic_trim=0x%02x: the AW8697 motor's f0 trim\n", value);
+		}
+		(void)PE_parse_boot_argn("haptic_warm", &haptic_warm, sizeof(haptic_warm));
+		(void)PE_parse_boot_argn("haptic_recover", &haptic_recover, sizeof(haptic_recover));
+		if (PE_parse_boot_argn("haptic_bst_ignore", &value, sizeof(value))) {
+			haptic_bst_ignore = value != 0;
+			say("haptic: haptic_bst_ignore=%u: a boost short circuit flag alone is %s\n", haptic_bst_ignore,
+			    haptic_bst_ignore ? "played through" : "a fault");
+		}
 	}
 	if (PE_parse_boot_argn("haptic_tap_gain", &tap_gain, sizeof(tap_gain)) && tap_gain > android_regs[AW_PLAYCFG2]) {
 		say("haptic: haptic_tap_gain=%#x is above Android's gain: 0x%02x\n", tap_gain, android_regs[AW_PLAYCFG2]);

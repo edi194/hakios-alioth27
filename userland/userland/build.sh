@@ -306,6 +306,17 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o obj/snap_test src/snap_test.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework CoreText -o obj/font_test src/font_test.c
 		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -o obj/net_test src/net_test.m
+		# the stand-in for nfcd's Core NFC service over the port's NFC reader (src/corenfc_server.m, the job
+		# com.hakios.corenfc; the reader's ioctls from the kernel's own sys/board/nfc.h, as user space sees it)
+		python3 ../../tools/gen_headers.py --user --out obj/headers > /dev/null
+		$DYN -fobjc-arc -framework Foundation -Iobj/headers -o obj/corenfc_server src/corenfc_server.m src/ndef.c &&
+			{ ${LDID:-ldid} -Ssrc/corenfc_server.entitlements obj/corenfc_server 2>/dev/null ||
+			  echo "build.sh: no ldid: corenfc_server is unsigned"; }
+		# an application's view of Core NFC from the shell (src/corenfc_probe.m), its Info.plist embedded as an
+		# application's is: the identifiers it may select, its NFC purpose
+		$DYN -fobjc-arc -framework Foundation -framework CoreNFC -sectcreate __TEXT __info_plist src/corenfc_probe-Info.plist -o obj/corenfc_probe src/corenfc_probe.m &&
+			{ ${LDID:-ldid} -Ssrc/corenfc_probe.entitlements obj/corenfc_probe 2>/dev/null ||
+			  echo "build.sh: no ldid: corenfc_probe is unsigned"; }
 		# (the account database answers only a client with the entitlements its own daemons hold: ../../components/apple-id/first-generation/store_test.m)
 		$DYN -fobjc-arc -framework Foundation -framework Accounts -o obj/store_test ../../components/apple-id/first-generation/store_test.m &&
 			{ ${LDID:-ldid} -S../../components/apple-id/first-generation/store_test.entitlements obj/store_test 2>/dev/null ||
@@ -423,6 +434,8 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 	[ -f obj/font_test ] && cp obj/font_test root/bin/
 	[ -f obj/metal_test ] && cp obj/metal_test root/bin/
 	[ -f obj/net_test ] && cp obj/net_test root/bin/
+	[ -f obj/corenfc_server ] && cp obj/corenfc_server root/bin/
+	[ -f obj/corenfc_probe ] && cp obj/corenfc_probe root/bin/
 	[ -f obj/store_test ] && cp obj/store_test root/bin/
 	[ -f obj/battery_test ] && cp obj/battery_test root/bin/
 	[ -f obj/keychain_test ] && cp obj/keychain_test root/bin/
@@ -645,7 +658,7 @@ PY
 	# and not by what select-system.py extracted here (--root-volume; seven jobs turn on the difference,
 	# fairplayd among them).
 	# (launchd/JOB.plist, in the image as LaunchDaemons/LABEL.plist: the name launchd's own jobs have)
-	for job in demo wifi thermald; do cp launchd/$job.plist root/LaunchDaemons/com.hakios.$job.plist; done
+	for job in demo wifi thermald corenfc; do cp launchd/$job.plist root/LaunchDaemons/com.hakios.$job.plist; done
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $DARWIN_FW/rootfs.slt ] && VOLUME="--root-volume $DARWIN_FW/rootfs.slt"
 	[ -n "$DARWIN_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $DARWIN_FW/rootfs root/LaunchDaemons $DARWIN_JOBS

@@ -33,13 +33,19 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <ptrauth.h>
+#endif
 
 typedef signed char (*set_fn)(id, SEL, id, id);
 typedef id (*copy_fn)(id, SEL, id);
 
-/* the two classes: client (any process) and server (backboardd) */
-enum { CLIENT, SERVER, CLASSES };
-static const char *const class_names[CLASSES] = { "BrightnessSystemClient", "BrightnessSystem" };
+/* the classes: client (any process), server (backboardd) and CoreBrightness's internal client */
+enum { CLIENT, SERVER, INTERNAL, CLASSES };
+static const char *const class_names[CLASSES] = { "BrightnessSystemClient", "BrightnessSystem", "BrightnessSystemClientInternal" };
 static set_fn original_set[CLASSES];
 static copy_fn original_copy[CLASSES];
 static bool trace;
@@ -184,10 +190,12 @@ copy_property(int which, id self, SEL selector, id key)
 
 static signed char client_set(id s, SEL c, id v, id k) { return set_property(CLIENT, s, c, v, k); }
 static signed char server_set(id s, SEL c, id v, id k) { return set_property(SERVER, s, c, v, k); }
+static signed char internal_set(id s, SEL c, id v, id k) { return set_property(INTERNAL, s, c, v, k); }
 static id client_copy(id s, SEL c, id k) { return copy_property(CLIENT, s, c, k); }
 static id server_copy(id s, SEL c, id k) { return copy_property(SERVER, s, c, k); }
-static const IMP set_imps[CLASSES] = { (IMP)client_set, (IMP)server_set };
-static const IMP copy_imps[CLASSES] = { (IMP)client_copy, (IMP)server_copy };
+static id internal_copy(id s, SEL c, id k) { return copy_property(INTERNAL, s, c, k); }
+static const IMP set_imps[CLASSES] = { (IMP)client_set, (IMP)server_set, (IMP)internal_set };
+static const IMP copy_imps[CLASSES] = { (IMP)client_copy, (IMP)server_copy, (IMP)internal_copy };
 
 /* a method's type encoding without the offsets ("B32@0:8@16@24" -> "B@:@@") */
 static bool
@@ -238,6 +246,130 @@ hook(int which)
 	say(line);
 }
 
+#ifdef __APPLE__
+/*
+ * iOS 27's Control Center DisplayModule (and SpringBoard's brightness keys) call BackBoardServices's
+ * BKSDisplayBrightness* C functions, which are bound in the dyld shared cache where __interpose does not
+ * reach; Settings' CoreBrightness uses BrightnessSystemClientInternal. Branch the BackBoardServices
+ * functions' prologues to ours in this process only (a private copy of the page, as inject_island.c does).
+ */
+static bool backlight_available, bks_pending, bks_logged;
+static bool bks_patched[10];
+
+static void
+bks_set(float level)
+{
+	int written;
+
+	if (!backlight_available || !(level == level)) {
+		return;
+	}
+	level = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
+	written = (int)(level * 1000.0f + 0.5f);
+	if (trace) {
+		char line[160];
+
+		snprintf(line, sizeof(line), "hakios-brightness: %s: BKSDisplayBrightnessSet %g -> hw.backlight.level=%d\n",
+		    process, level, written);
+		say(line);
+	}
+	if (!write_value("hw.backlight.level", written) && trace) {
+		say("hakios-brightness: writing hw.backlight.level failed\n");
+	}
+}
+
+static float
+bks_get(void)
+{
+	int value;
+
+	if (read_value("hw.backlight.shown", &value) || read_value("hw.backlight.level", &value)) {
+		value = value < 0 ? 0 : value > 1000 ? 1000 : value;
+		return (float)value / 1000.0f;
+	}
+	return 1.0f;
+}
+
+static void our_bks_set(float level, int animated) { (void)animated; bks_set(level); }
+static void our_bks_set_implicit(float level) { bks_set(level); }
+static float our_bks_get(void) { return bks_get(); }
+static int our_bks_available(void) { return backlight_available ? 1 : 0; }
+static void our_bks_set_auto(int enabled) { if (backlight_available) write_value("hw.backlight.auto", enabled != 0); }
+static void our_bks_restore(void) { }
+static void our_bks_curve_set(int curve) { (void)curve; }
+static int our_bks_curve_get(void) { return 0; }
+
+static void *
+our_bks_transaction(void *allocator)
+{
+	(void)allocator;
+	(void)CFRetain(kCFNull);
+	return (void *)kCFNull;
+}
+
+static bool
+patch_one(const char *name, const void *to)
+{
+	void *at = dlsym(RTLD_DEFAULT, name);
+	uint64_t where, target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
+	uint32_t words[4] = { 0x58000050, 0xd61f0200, (uint32_t)target, (uint32_t)(target >> 32) }; /* ldr x16, #8; br x16 */
+	vm_address_t page;
+	vm_size_t len;
+
+	if (at == NULL) {
+		return false;
+	}
+	where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
+	if (*(volatile uint32_t *)(uintptr_t)where == words[0]) {
+		return true;
+	}
+	page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
+	len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
+	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)(uintptr_t)where, words, sizeof(words));
+	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
+	return true;
+}
+
+static const struct { const char *name; const void *to; } bks_functions[] = {
+	{ "BKSDisplayBrightnessSet", (const void *)our_bks_set },
+	{ "BKSDisplayBrightnessSetWithImplicitTransaction", (const void *)our_bks_set_implicit },
+	{ "BKSDisplayBrightnessGetCurrent", (const void *)our_bks_get },
+	{ "BKSDisplayBrightnessIsBrightnessLevelControlAvailable", (const void *)our_bks_available },
+	{ "BKSDisplayBrightnessIsAutoBrightnessAvailable", (const void *)our_bks_available },
+	{ "BKSDisplayBrightnessSetAutoBrightnessEnabled", (const void *)our_bks_set_auto },
+	{ "BKSDisplayBrightnessRestoreSystemBrightness", (const void *)our_bks_restore },
+	{ "BKSDisplayBrightnessCurveSet", (const void *)our_bks_curve_set },
+	{ "BKSDisplayBrightnessCurveGetCurrent", (const void *)our_bks_curve_get },
+	{ "BKSDisplayBrightnessTransactionCreate", (const void *)our_bks_transaction },
+};
+
+static bool
+patch_bks(void)
+{
+	bool all = true;
+
+	for (unsigned i = 0; i < sizeof(bks_functions) / sizeof(bks_functions[0]); i++) {
+		if (!bks_patched[i]) {
+			bks_patched[i] = patch_one(bks_functions[i].name, bks_functions[i].to);
+			all = all && bks_patched[i];
+		}
+	}
+	if (all && !bks_logged) {
+		char line[160];
+
+		bks_logged = true;
+		snprintf(line, sizeof(line), "hakios-brightness: %s: BKSDisplayBrightness hooks: %u functions are ours\n",
+		    process, (unsigned)(sizeof(bks_functions) / sizeof(bks_functions[0])));
+		say(line);
+	}
+	return all;
+}
+#endif
+
 static bool hook_queued;                /* a look on the main queue is asked for and has not begun */
 
 static void
@@ -247,6 +379,11 @@ hook_late(void *context __attribute__((unused)))
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
+#ifdef __APPLE__
+	if (bks_pending) {
+		bks_pending = !patch_bks();
+	}
+#endif
 }
 
 /*
@@ -262,6 +399,9 @@ image_loaded(const struct mach_header *header __attribute__((unused)))
 	for (int which = 0; which < CLASSES; which++) {
 		wanted = wanted || !__atomic_load_n(&looked[which], __ATOMIC_ACQUIRE);
 	}
+#ifdef __APPLE__
+	wanted = wanted || bks_pending;
+#endif
 	if (wanted && !__atomic_exchange_n(&hook_queued, true, __ATOMIC_SEQ_CST)) {
 		dispatch_async_f(dispatch_get_main_queue(), NULL, hook_late);
 	}
@@ -296,6 +436,10 @@ brightness_init(void)
 		say(line);
 		return;
 	}
+#ifdef __APPLE__
+	backlight_available = backend_ok && strcmp(backend, "none") != 0;
+	bks_pending = !patch_bks();
+#endif
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}

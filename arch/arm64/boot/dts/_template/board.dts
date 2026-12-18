@@ -24,8 +24,8 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
-	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, haptic-aw8697, imu-lsm6dso, imu-bmi160,
+	// torch-pm8350c, torch-pm8150l, camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -41,7 +41,7 @@
 		// max = <2047>;                // qcom,mdss-dsi-bl-max-level (without the panel's high-brightness range)
 		// restore = <307>;             // qcom,mdss-brightness-init-level: the panel is left at this for the loader
 		// bytes = <2>;                 // 2 when max is above 255
-		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv, else "lsb-first"
+		// byte-order = "msb-first";    // "msb-first" when the node has qcom,mdss-dsi-bl-inverted-dbv or mi,mdss-dsi-bl-dcs-big-endian-type, else "lsb-first"
 	};
 
 	// Holding the processors back when hot (Documentation/thermal.md). Leave the section out until thermal { } and

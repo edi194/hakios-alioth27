@@ -79,13 +79,9 @@ unit_from_seed(uint64_t seed, struct unit_identity *id)
 	if (id->bluetooth_address[5] == id->wifi_address[5]) {
 		id->bluetooth_address[5] ^= 1;          /* (never the Wi-Fi's) */
 	}
-	for (unsigned i = 0; i < sizeof(id->manifest_hash); i += 8) {
-		uint64_t r = unit_next(&state);
-
-		for (unsigned j = 0; j < 8; j++) {
-			id->manifest_hash[i + j] = (uint8_t)(r >> (8 * j));
-		}
-	}
+	/* Fixed preboot hash (not seeded): mkimage26.py stages BBUpdater's Mav20 firmware under it. */
+	memset(id->manifest_hash, 0, sizeof(id->manifest_hash));
+	memcpy(id->manifest_hash, "redwood", 7);
 }
 
 /* identity=<16 hex digits> among the boot arguments: the seed it gives, 1; none or not 16 hex digits, 0 */

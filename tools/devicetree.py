@@ -662,7 +662,8 @@ def from_dts(text, panel=None):
                 light['restore'] = start[0]
             light['bytes'] = 2 if light['max'] > 255 else 1
             if light['bytes'] == 2:
-                light['byte_order'] = 'msb-first' if 'qcom,mdss-dsi-bl-inverted-dbv' in props else 'lsb-first'
+                big_endian = 'qcom,mdss-dsi-bl-inverted-dbv' in props or 'mi,mdss-dsi-bl-dcs-big-endian-type' in props
+                light['byte_order'] = 'msb-first' if big_endian else 'lsb-first'
             if not low or not high:
                 notes.append('the panel names no brightness range (qcom,mdss-dsi-bl-min/max-level): guessed')
         else:

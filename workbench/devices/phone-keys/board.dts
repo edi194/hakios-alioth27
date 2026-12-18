@@ -10,7 +10,7 @@
 	description = "Test phone, its parts wired otherwise";
 	soc = "soc-test";
 
-	features = "cpufreq-epss", "cpufreq-scmi", "ddr-rpmh", "buttons-pmic", "haptic-aw86927", "torch-pm8350c", "speaker-aw88261";
+	features = "cpufreq-epss", "cpufreq-scmi", "ddr-rpmh", "buttons-pmic", "haptic-aw86927", "torch-pm8350c", "speaker-aw88261", "nfc-sn100u";
 
 	backlight {
 		type = "soft";
@@ -26,6 +26,17 @@
 		reset = <9>;
 		interrupt = <200>;
 		f0-calibration = <0x1a>;
+	};
+
+	// the NFC controller on pins of its own (the driver's test)
+	nfc {
+		sda = <120>;
+		scl = <121>;
+		ven = <122>;
+		firm = <123>;
+		interrupt = <124>;
+		clkreq = <125>;
+		address = <0x28>;
 	};
 
 	// (a touch controller's wiring unlike either phone's: no driver is listed for it, the drivers' tests read it)

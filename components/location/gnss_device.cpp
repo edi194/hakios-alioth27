@@ -59,6 +59,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "alioth_gnss.h"        /* the external SDX55M driver's kern.hakios.alioth_gnss (mdm_loc=1) */
 
 #define HK_EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -294,7 +295,19 @@ struct Position {
 	int64_t utcMs; /* 0: take the system's time */
 };
 
-bool readKernel(Position *p)
+/* the numbers checked the same way whichever kernel interface gave them */
+void checkPosition(Position &q)
+{
+	q.valid = q.valid && std::isfinite(q.lat) && std::isfinite(q.lon) && q.lat >= -90 && q.lat <= 90 &&
+	    q.lon >= -180 && q.lon <= 180 && std::isfinite(q.hacc) && q.hacc > 0 &&
+	    !(q.lat == 0 && q.lon == 0);
+	if (!std::isfinite(q.speed) || q.speed < 0) q.speed = -1;
+	if (!std::isfinite(q.course) || q.course < 0 || q.course >= 360) q.course = -1;
+	if (!std::isfinite(q.alt)) q.alt = 0;
+	if (!std::isfinite(q.vacc) || q.vacc < 0) q.vacc = 0;
+}
+
+bool readKernelV2(Position *p)
 {
 	/*
 	 * kern.hakios.gnss: struct hakios_gnss_fix version 2 (kernel/overlay/bsd/sys/board/loc.h), the
@@ -321,13 +334,8 @@ bool readKernel(Position *p)
 	if (k.has & (1u << 2)) q.speed = f(k.speed);
 	if (k.has & (1u << 3)) q.course = f(k.course);
 	if (k.has & (1u << 4)) q.utcMs = k.utcMs;
-	q.valid = k.valid && std::isfinite(q.lat) && std::isfinite(q.lon) && q.lat >= -90 && q.lat <= 90 &&
-	    q.lon >= -180 && q.lon <= 180 && std::isfinite(q.hacc) && q.hacc > 0 &&
-	    !(q.lat == 0 && q.lon == 0);
-	if (!std::isfinite(q.speed) || q.speed < 0) q.speed = -1;
-	if (!std::isfinite(q.course) || q.course < 0 || q.course >= 360) q.course = -1;
-	if (!std::isfinite(q.alt)) q.alt = 0;
-	if (!std::isfinite(q.vacc) || q.vacc < 0) q.vacc = 0;
+	q.valid = k.valid;
+	checkPosition(q);
 	static unsigned said;
 	if (said++ < 3 || said % 60 == 0)
 		LOG("#hkgnss,kernel,valid,%u,status,%u,satellites,%u,hacc,%.1f", q.valid, k.sessionStatus, k.satellites, q.hacc);
@@ -335,9 +343,64 @@ bool readKernel(Position *p)
 	return true;
 }
 
+/*
+ * kern.hakios.alioth_gnss: the external SDX55M modem's driver on alioth (struct alioth_gnss
+ * version 1, alioth_gnss.h), its QMI LOC session running with boot-arg mdm_loc=1. Its layout and
+ * the satellites-used test are the header's; the numbers are checked as above.
+ */
+bool readKernelAlioth(Position *p)
+{
+	struct alioth_gnss g;
+	struct hakios_gnss_position q;
+	size_t n = sizeof(g);
+
+	if (sysctlbyname("kern.hakios.alioth_gnss", &g, &n, nullptr, 0) != 0 || n != sizeof(g))
+		return false;
+	if (hakios_alioth_gnss_position(&g, &q) < 0)
+		return false;
+	Position x = {0, q.latitude, q.longitude, q.altitude, q.horizontal_accuracy, q.vertical_accuracy, q.speed,
+	    q.course, q.utc_ms};
+	x.valid = q.valid;
+	checkPosition(x);
+	static unsigned said;
+	if (said++ < 3 || said % 60 == 0)
+		LOG("#hkgnss,kernel,alioth,valid,%u,status,%u,used,%u,hacc,%.1f", x.valid, q.session_status,
+		    q.satellites_used, x.hacc);
+	*p = x;
+	return true;
+}
+
+bool readKernel(Position *p)
+{
+	return readKernelV2(p) || readKernelAlioth(p);
+}
+
+/*
+ * Is the external SDX55M driver's GNSS there? The generic driver's kern.hakios.gnss sysctls are in every
+ * kernel that builds board/mpss.c (also this one), but without the SM7325 modem they answer ENODEV and
+ * nothing acts on a session written to them; kern.hakios.alioth_gnss is this modem's.
+ */
+bool aliothKernel()
+{
+	static int known;       /* 0: not asked yet, 1: yes, -1: no */
+	if (known == 0) {
+		struct alioth_gnss g;
+		size_t n = sizeof(g);
+
+		known = sysctlbyname("kern.hakios.alioth_gnss", &g, &n, nullptr, 0) == 0 && n == sizeof(g) ? 1 : -1;
+	}
+	return known == 1;
+}
+
 /* Tells the kernel's QMI LOC client whether a session is wanted (it starts the modem's receiver). */
 void wantKernelSession(int on)
 {
+	if (aliothKernel()) {
+		static unsigned said;
+		if (said++ < 2)
+			LOG("#hkgnss,kernel,session,%d,alioth: the session follows the boot argument mdm_loc=1", on);
+		return;
+	}
 	if (sysctlbyname("kern.hakios.gnss_run", nullptr, nullptr, &on, sizeof on) == 0)
 		LOG("#hkgnss,kernel,session,%d", on);
 }
@@ -418,6 +481,25 @@ int64_t utcNowMs()
 bool giveKernelHint(GnssHint &h)
 {
 	h.version = 1;
+	if (aliothKernel()) {
+		/*
+		 * The external modem's driver takes the same two hints as kern.hakios.gnss_seed and gnss_time
+		 * (alioth_gnss.h; root only, and gpsd is root): the position with its source, the time with its
+		 * uncertainty.
+		 */
+		if (h.kind == 1) {
+			struct alioth_gnss_seed seed = { h.lat, h.lon, h.hacc, h.source,
+				(uint64_t)(h.utcMs > 0 ? h.utcMs : utcNowMs()) };
+
+			return sysctlbyname("kern.hakios.gnss_seed", nullptr, nullptr, &seed, sizeof seed) == 0;
+		}
+		if (h.kind == 2) {
+			struct alioth_gnss_time time = { (uint64_t)h.utcMs, h.uncMs, 0 };
+
+			return sysctlbyname("kern.hakios.gnss_time", nullptr, nullptr, &time, sizeof time) == 0;
+		}
+		return false;
+	}
 	return sysctlbyname("kern.hakios.gnss_inject", nullptr, nullptr, &h, sizeof h) == 0;
 }
 

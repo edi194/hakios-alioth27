@@ -27,6 +27,7 @@ OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier, IOService);
 
 extern "C" void HakiosHapticsReady(void);
 extern "C" void HakiosHapticsGone(void);
+extern "C" void hakios_tl(const char *format, ...) __printflike(1, 2);  /* the kernel's log beside the console (copying a fault) */
 
 static AHSFirmwareReadyNotifier * notifier;
 
@@ -43,22 +44,24 @@ HakiosHapticsReady(void)
 	made = OSTypeAlloc(AHSFirmwareReadyNotifier);
 	if ((platform = IOService::getPlatform()) == NULL || made == NULL || !made->init()) {
 		OSSafeReleaseNULL(made);
-		IOLog("HakiosHaptics: AHSFirmwareReadyNotifier cannot be made: iOS's haptic server will not start\n");
+		hakios_tl("HakiosHaptics: AHSFirmwareReadyNotifier cannot be made: iOS's haptic server will not start\n");
 		return;
 	}
 	if (!made->attach(platform)) {
 		made->release();
+		hakios_tl("HakiosHaptics: AHSFirmwareReadyNotifier cannot attach to the platform: iOS's haptic server will not start\n");
 		return;
 	}
 	made->setName("AHSFirmwareReadyNotifier");
 	if (!made->start(platform)) {
 		made->detach(platform);
 		made->release();
+		hakios_tl("HakiosHaptics: AHSFirmwareReadyNotifier cannot start: iOS's haptic server will not start\n");
 		return;
 	}
 	made->registerService();
 	notifier = made;
-	IOLog("HakiosHaptics: AHSFirmwareReadyNotifier registered: iOS's haptic server (com.apple.audio.hapticd) may start\n");
+	hakios_tl("HakiosHaptics: AHSFirmwareReadyNotifier registered: iOS's haptic server (com.apple.audio.hapticd) may start\n");
 }
 
 /* The motor given up on (a fault of the chip's): the service taken away, so that iOS's haptic server is not told of
@@ -69,6 +72,6 @@ HakiosHapticsGone(void)
 	if (notifier != NULL) {
 		notifier->terminate(kIOServiceSynchronous);
 		OSSafeReleaseNULL(notifier);
-		IOLog("HakiosHaptics: AHSFirmwareReadyNotifier taken away: the motor is given up on\n");
+		hakios_tl("HakiosHaptics: AHSFirmwareReadyNotifier taken away: the motor is given up on\n");
 	}
 }

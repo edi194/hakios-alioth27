@@ -52,6 +52,9 @@ enum {
 	HAKIOS_HAS_SPEAKER_AW88261 = 1u << 7,   /* two Awinic AW88261 amplifiers on I2C (board/speaker.c, board/sound.c) */
 	HAKIOS_HAS_HAPTIC_AW86927  = 1u << 8,   /* an Awinic AW86927 vibration motor driver (board/haptic.c) */
 	HAKIOS_HAS_TORCH_PM8350C   = 1u << 9,   /* the flash LED module of a PM8350C (board/torch.c) */
+	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 25,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
+	HAKIOS_HAS_TORCH_PM8150L   = 1u << 26,  /* the flash LED module of a PM8150L (board/torch.c) */
+	HAKIOS_HAS_NFC_SN100U     = 1u << 27,  /* an NXP SN100U NFC controller on I2C, wired as nfc { } says (board/nfc.c) */
 	HAKIOS_HAS_CAMERA_SM7325   = 1u << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (board/camera.c) */
 	HAKIOS_HAS_WIFI_WCN6750    = 1u << 11,  /* a WCN6750 radio on the SoC's own Wi-Fi DSP (board/wifi.c) */
@@ -304,6 +307,16 @@ struct hakios_board {
 		uint16_t analog_mv;             /* what the analog supply is asked for, in millivolts; 0 without one */
 		uint32_t max_x, max_y;          /* the largest coordinates the controller reports */
 	} touch_i2c;
+
+	/* the NFC controller (board: nfc { }): an NXP SN100U on I2C, its enable and firmware-download pins */
+	struct {
+		uint8_t sda, scl;               /* its I2C bus's two lines */
+		uint8_t ven;                    /* high: the chip on */
+		uint8_t firm;                   /* high: firmware download (never raised) */
+		uint8_t interrupt;              /* high when the chip has a packet */
+		uint8_t clkreq;                 /* the chip asking for a clock (only read) */
+		uint8_t address;                /* its 7-bit I2C address (0x28) */
+	} nfc;
 
 	/* Bluetooth H4 wiring (board: bluetooth { }); GCC offsets are explicit, including the RCG. */
 	struct {

@@ -114,6 +114,28 @@ dt_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t cou
 	}
 }
 
+/* The product node: the same identity, except that with the native external-SDX55M bridge (mdm_cc=1/dt_baseband baseband_cc)
+ * baseband-chipset is mav20 -- the SDX55/X55 Apple firmware family shipped in the iOS 27.2 iPhone13,2 IPSW -- instead of
+ * the iPhone12,1 identity's ice19 (Intel), which no Qualcomm AppleBasebandPCIControl device would match. */
+void
+dt_product_identity(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data,
+    int baseband_cc)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		if (baseband_cc && str_eq(props[i].name, "baseband-chipset")) {
+			continue;
+		}
+		if (str_eq(props[i].name, "artwork-display-gamut") && !gamut_p3) {
+			dt_prop(w, props[i].name, "sRGB", 5);
+			continue;
+		}
+		dt_prop(w, props[i].name, data + props[i].offset, props[i].length);
+	}
+	if (baseband_cc) {
+		dt_prop_str(w, "baseband-chipset", "mav20");
+	}
+}
+
 /* One property of those copied from the iPhone's device tree, by name. */
 static void
 dt_identity_one(struct dt_writer *w, const struct identity_prop *props, uint32_t count, const unsigned char *data, const char *name)

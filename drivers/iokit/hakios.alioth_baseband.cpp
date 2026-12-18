@@ -16,7 +16,7 @@
  * IPA/DPM port setup, and a bind that names only a mux gets the X55's IP_HW0 endpoint {PCIe 3, 4}; every request is answered
  * (umi_bb_pending.h), and DMS reset/shutdown is taken to low power: the X55's bring-up, and after a link fault its bounded
  * restart, are umi_modem.c's service thread (umi_baseband.h), which also pulls uplink packets; services are published
- * before the modem is up and SAHARA's HELLO waits for it; Mav17's chip id.
+ * before the modem is up and SAHARA's HELLO waits for it; Mav20's chip id (SDX55/X55).
  *
  * Threads: the modem's service thread owns MHI and QRTR and calls every umi_bb_* function; user threads only queue and wake
  * it. bb_lock covers the bridge, bb_pdp_lock the interfaces' queues; user memory is copied outside them and asynchronous
@@ -29,10 +29,17 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOKitKeys.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSerialize.h>
+#include <string.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/socket.h>
 /* <net/if.h> is not C++-clean in xnu-12377 without BSD_BUILD; the KPI headers below are. */
 #ifndef IFF_UP
@@ -41,16 +48,25 @@
 #define IFF_RUNNING 0x40
 #define IFF_MULTICAST 0x8000
 #endif
+#ifndef IFEF_NOAUTOIPV6LL
+#define IFEF_NOAUTOIPV6LL 0x00002000u
+#endif
 #ifndef IFNAMSIZ
 #define IFNAMSIZ 16
 #endif
 /* Size-only types <sys/sockio.h>'s SIOC* macros take sizeof of (xnu-12377 arm64). */
+struct ifdevmtu {
+	int ifdm_current;
+	int ifdm_min;
+	int ifdm_max;
+};
 struct ifreq {
 	char ifr_name[IFNAMSIZ];
 	union {
 		struct sockaddr ifru_addr;
 		struct sockaddr ifru_dstaddr;
 		struct sockaddr ifru_broadaddr;
+		struct ifdevmtu ifru_devmtu;
 		short ifru_flags;
 		int ifru_metric;
 		int ifru_mtu;
@@ -61,6 +77,9 @@ struct ifreq {
 };
 #ifndef ifr_mtu
 #define ifr_mtu ifr_ifru.ifru_mtu
+#endif
+#ifndef ifr_devmtu
+#define ifr_devmtu ifr_ifru.ifru_devmtu
 #endif
 struct ifaliasreq {
 	char ifra_name[IFNAMSIZ];
@@ -82,12 +101,24 @@ struct ifaliasreq {
 #define SIOCSIFNETMASK_IN6 _IOW('i', 22, char[288])
 #define SIOCAIFADDR_IN6 _IOW('i', 26, char[128])
 #endif
+#include <netinet/in.h>
+#include <stdint.h>
+/* pdp_ip address installation from the WDS runtime settings: the IPv6 stack's own address ioctl.
+ * CommCenter reads the interface address once, when the 0x2d reply is handled, so the address has to
+ * be there before the reply is handed over (Apple's baseband owns the PDP interface's addresses). */
+struct bb_in6_aliasreq {
+  char ifra_name[IFNAMSIZ];
+  struct sockaddr_in6 ifra_addr, ifra_dstaddr, ifra_prefixmask;
+  int ifra_flags;
+  struct { int64_t expire, preferred; uint32_t vltime, pltime; } ifra_lifetime;
+};
+static_assert(sizeof(bb_in6_aliasreq) == 128, "the kernel if6_aliasreq ioctl size");
+#define BB_IN6_IFF_NODAD 0x0020u   // the network assigned this address; CommCenter's own configuration follows
+extern "C" int in6_control(struct socket *, u_long, caddr_t, struct ifnet *, struct proc *);
 #include <sys/kpi_mbuf.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <net/kpi_protocol.h>
-#include <netinet/in.h>
-
 #include "../../bsd/dev/board/coachz_bb_qmux.h"
 #include "../../bsd/dev/board/coachz_bb_sahara.h"
 #include "../../bsd/dev/board/coachz_bb_control.h"
@@ -117,7 +148,13 @@ extern "C" void hakios_tl(const char *format, ...) __printflike(1, 2);
 #define BB_SVC_WDA 0x1au
 #define BB_SVC_VINYL 0xe5u
 #define BB_QMAP_MAX 32768u               // umi_modem_mhi.inc MD_PACKET: one IP_HW0 transfer
-#define BB_PDP_QUEUE 64u
+#define BB_PDP_QUEUE 128u
+/* iOS 27's CommCenter opens ~20 NAS QMI clients; the SDX55M NAS service over QRTR exhausts at ~12 source ports
+ * (QMI_ERR_CLIENT_IDS_EXHAUSTED) and then stops answering. NAS logical clients share this small set of physical
+ * QRTR ports; transactions are remapped uniquely per wire port and indications are copied to every client mapped
+ * to that port. WDS/UIM/DMS keep one port per client (their per-client modem state matters). */
+#define BB_NAS_MUX_BASE 0x4300u
+#define BB_NAS_MUX_PORTS 8u
 
 // The SAHARA image the device end asks for: SBL1 (Qualcomm image id 0x15), the first a boot loader requests.
 static const uint32_t bb_sahara_images[] = { 0x15 };
@@ -136,14 +173,19 @@ struct bb_channel {
 struct bb_tx { uint32_t local_port, node, port, len; uint8_t *data; };
 struct bb_pdp_if {
   ifnet_t ifp;
-  mbuf_t head, tail;
-  uint32_t queued, families, blocked;
-  uint64_t tx, rx, dropped;
+  uint32_t families, blocked;
+  uint64_t tx, rx, dropped, bytes_out, bytes_in;
+  uint8_t dad_addrs[4][16];
+  uint8_t dad_prefixes[4];
+  uint32_t dad_count;
+  uint32_t dad_last_ms;
+  uint8_t dad_v6[17];      // the 0x2d runtime-settings candidate, when no ifaddr has appeared yet
+  uint32_t dad_v6_at;      // when dad_v6 was first seen for this activation (0: none)
 };
 }
 
 static IOLock *bb_lock, *bb_pdp_lock;
-static thread_call_t bb_complete_call;
+static thread_call_t bb_complete_call, bb_reset_msg_call;
 static struct cbq_bridge bb_qmux;
 static struct cbs_device bb_sahara;
 static struct cbc_state bb_control;
@@ -156,6 +198,7 @@ static uint8_t bb_out[BB_FRAME_MAX];     // answers built under bb_lock
 static struct cbp_client bb_pdp_clients[CBQ_MAX_CLIENTS];
 static uint32_t bb_pdp_owners[CBQ_MAX_CLIENTS];
 static enum wds_binding bb_wds_bindings[CBQ_MAX_CLIENTS];
+static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Network was sent (bb_lock)
 static bb_pdp_if bb_pdp_ifaces[CBP_INTERFACES];
 static uint32_t bb_pdp_next;
 // IP_HW0 is raw IP over QMAP (5): set by the kernel (umi_bb_link) and kept unless ABM's own WDA request changes it.
@@ -165,6 +208,7 @@ static bool bb_link_ok;
 static bool bb_boot_image_sent, bb_hello_wanted, bb_modem_ready;
 static void bb_set_bootstage(int32_t stage, bool notify);
 static void bb_announce_ready(void);
+static void bb_reset_detected_notify(unsigned delay_ms);
 // The X55's transport died (umi_bb_modem_lost) and has not come back (umi_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -173,6 +217,8 @@ static bool bb_transport_lost;
 static uint32_t bb_lost_drops;           // host QMUX frames dropped because of it
 static struct ubp bb_pending;            // requests forwarded to the X55 and not answered yet
 static uint8_t bb_fix[2048];             // a request as the X55 gets it, when the bridge changed it
+static uint8_t bb_wda_req[2048];          // WDA Set Data Format with aggregation (5) for the X55
+static uint32_t bb_wda_ul[CBQ_MAX_CLIENTS], bb_wda_dl[CBQ_MAX_CLIENTS]; // what ABM asked for, echoed back
 static uint8_t bb_nas[256];              // NAS 0x33 with the modem-ims voice domain rewritten
 static uint32_t bb_endpoint_fixes, bb_req_lines;
 #define BB_REQ_LINES 800u                // per-request trace budget (req, rsp, local answers, timeouts)
@@ -210,7 +256,7 @@ static uint32_t imsrtp_rx_tapped, imsrtp_rx_dropped, imsrtp_tx_sent, imsrtp_tx_e
 static uint16_t imsrtp_ipv4_id;
 static int imsrtp_dev_ready;
 
-static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m);
+static errno_t bb_pdp_enqueue(ifnet_t ifp, mbuf_t m);
 
 static void imsrtp_dev_push(const struct hakios_imsrtp_event *ev)
 {
@@ -449,7 +495,7 @@ static int imsrtp_dev_write(dev_t dev, struct uio *uio, int)
     imsrtp_tx_err++;
     return ENOBUFS;
   }
-  errno_t rc = bb_pdp_output(bb_pdp_ifaces[1].ifp, m);
+  errno_t rc = bb_pdp_enqueue(bb_pdp_ifaces[1].ifp, m);
   if (rc) { imsrtp_tx_err++; return rc; }
   if (imsrtp_tx_sent == 0) {
     BB_LOG("imsrtp-data: tx #1 v%u total=%u %u->%u csum=%02x%02x rtp=%02x%02x%02x%02x\n",
@@ -663,13 +709,40 @@ static void bb_answer_error(uint32_t qmux, uint32_t service, uint32_t cid, uint3
 static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
   const uint32_t txn = cbd_rd16(sdu + 1), message = cbd_rd16(sdu + 3);
-  if (!ubp_add(&bb_pending, r.local_port, r.channel, r.cid, r.service, txn, message, bb_now_ms())) {
+  uint32_t wire_port = r.local_port, wire_txn = txn;
+  const uint8_t *wire_sdu = sdu;
+  static uint16_t nas_wire_txn[BB_NAS_MUX_PORTS];
+  static uint32_t nas_mux_logged;
+  if (r.service == CBD_SVC_NAS && r.channel < CBQ_CHANNELS && r.local_port >= CBQ_PORT_BASE &&
+      r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS) {
+    const uint32_t idx = (r.local_port - CBQ_PORT_BASE) % BB_NAS_MUX_PORTS;
+    wire_port = BB_NAS_MUX_BASE + idx;
+    uint16_t wt = nas_wire_txn[idx];
+    do {
+      wt = (uint16_t)(wt + 1u);
+      if (!wt) wt = 1u;
+    } while (ubp_wire_busy(&bb_pending, wire_port, wt));
+    nas_wire_txn[idx] = wt;
+    wire_txn = wt;
+    if (n < CBQ_SDU_HDR || n > sizeof bb_out) {
+      bb_answer_error(r.channel, r.service, r.cid, txn, message, UBP_ERR_INTERNAL, "NAS frame too large");
+      return false;
+    }
+    memcpy(bb_out, sdu, n);
+    bb_out[1] = (uint8_t)wire_txn;
+    bb_out[2] = (uint8_t)(wire_txn >> 8);
+    wire_sdu = bb_out;
+    if (nas_mux_logged++ == 0)
+      BB_LOG("NAS QMI clients multiplexed onto QRTR ports 0x%x..0x%x (logical 0x%x -> 0x%x, txn %u -> %u)\n", BB_NAS_MUX_BASE,
+             BB_NAS_MUX_BASE + BB_NAS_MUX_PORTS - 1u, r.local_port, wire_port, txn, wire_txn);
+  }
+  if (!ubp_add(&bb_pending, wire_port, r.local_port, r.channel, r.cid, r.service, txn, wire_txn, message, bb_now_ms())) {
     bb_answer_error(r.channel, r.service, r.cid, txn, message, UBP_ERR_INTERNAL, "too many requests in flight");
     return false;
   }
-  if (!bb_queue_tx(r.local_port, r.node, r.port, sdu, n)) {
+  if (!bb_queue_tx(wire_port, r.node, r.port, wire_sdu, n)) {
     struct ubp_entry e;
-    ubp_answer(&bb_pending, r.local_port, txn, &e);
+    ubp_answer(&bb_pending, wire_port, wire_txn, &e);
     bb_answer_error(r.channel, r.service, r.cid, txn, message, UBP_ERR_INTERNAL, "send queue full");
     return false;
   }
@@ -756,15 +829,34 @@ static void bb_wda_answer(const uint8_t *sdu, uint32_t n)
   BB_LOG("data format now link %d uplink %d downlink %d size %d: %s\n", (int)llp, (int)ul, (int)dl, (int)size,
     bb_link_ok ? "QMAP, data path kept" : "not basic QMAP, data path stopped");
 }
+// WDA Set Data Format TLV 0x12/0x13 (u32): rewrite what the X55 sees (basic QMAP 5) and what ABM is answered.
+static bool bb_wda_dap(uint8_t *sdu, uint32_t n, uint32_t ul, uint32_t dl)
+{
+  if (!cbd_sdu_ok(sdu, n) || cbd_rd16(sdu + 3) != CBD_WDA_SET_DATA_FORMAT) return false;
+  const uint32_t end = 7u + cbd_rd16(sdu + 5);
+  bool changed = false;
+  for (uint32_t at = 7u; at + 3u <= end;) {
+    const uint32_t type = sdu[at], len = cbd_rd16(sdu + at + 1);
+    if (at + 3u + len > end) break;
+    if ((type == 0x12u || type == 0x13u) && len == 4u) {
+      const uint32_t want = type == 0x12u ? ul : dl;
+      if (cbd_rd32(sdu + at + 3) != want) { cbd_wr32(sdu + at + 3, want); changed = true; }
+    }
+    at += 3u + len;
+  }
+  return changed;
+}
 
 // ------------------------------------------------------------------ activation and SIM identity (bb_lock held)
 // The activation indication (coachz_bb_data.h) to the BSP client that registered, with slot one's ICCID and IMSI once read.
-static uint8_t bb_iccid[CBD_ICCID_BYTES], bb_imsi[CBD_IMSI_BYTES], bb_iccid_known, bb_imsi_known, bb_act_known, bb_act_channel, bb_act_cid;
+static uint8_t bb_iccid[2][CBD_ICCID_BYTES], bb_imsi[2][CBD_IMSI_BYTES], bb_iccid_known[2], bb_imsi_known[2], bb_act_known, bb_act_channel, bb_act_cid;
 static void bb_activation_indicate(void)
 {
   if (!bb_act_known) return;
   uint8_t tlvs[CBD_ACTIVATION_SIM_TLVS];
-  const uint32_t t = cbd_activation_state(tlvs, sizeof tlvs, bb_iccid_known ? bb_iccid : nullptr, bb_imsi_known ? bb_imsi : nullptr);
+  const uint32_t t = cbd_activation_state(tlvs, sizeof tlvs,
+    bb_iccid_known[0] ? bb_iccid[0] : nullptr, bb_imsi_known[0] ? bb_imsi[0] : nullptr,
+    bb_iccid_known[1] ? bb_iccid[1] : nullptr, bb_imsi_known[1] ? bb_imsi[1] : nullptr);
   const uint32_t n = cbq_private_indication(CBD_BSP_ACTIVATION_REGISTER, CBD_SVC_BSP, bb_act_cid, tlvs, t, bb_out, sizeof bb_out);
   if (!n) return;
   bb_push(bb_act_channel, bb_out, n);
@@ -773,7 +865,7 @@ static void bb_activation_indicate(void)
 }
 
 // CommCenter's own EF_ICCID and EF_IMSI reads: client, transaction and file, so the answer can be recognized. Never logged.
-struct bb_sim_read { uint8_t used, channel, cid; uint16_t txn, file; };
+struct bb_sim_read { uint8_t used, channel, cid, have_session, session; uint16_t txn, file; };
 static bb_sim_read bb_sim_reads[8];
 static uint32_t bb_sim_next;
 static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu)
@@ -781,7 +873,23 @@ static void bb_sim_request(const struct cbq_result &r, const uint8_t *sdu)
   if (r.service != CBD_SVC_UIM) return;
   const uint32_t file = cbd_uim_read_file(sdu, r.len);
   if (file != CBD_EF_ICCID && file != CBD_EF_IMSI) return;
-  bb_sim_reads[bb_sim_next++ % 8] = { 1, r.channel, r.cid, cbd_rd16(sdu + 1), (uint16_t)file };
+  uint32_t sl = 0;
+  const uint8_t *sv = cbd_find(sdu, r.len, 0x01u, &sl);
+  const uint8_t sess = sv && sl ? sv[0] : 0xffu;
+  bb_sim_reads[bb_sim_next++ % 8] = { 1, r.channel, r.cid, (uint8_t)(sv && sl), sess, cbd_rd16(sdu + 1), (uint16_t)file };
+  static uint32_t dbg;
+  if (dbg++ < 32) {
+    char t[96]; uint32_t used = 0; t[0] = 0;
+    const uint32_t end = 7u + cbd_rd16(sdu + 5);
+    for (uint32_t at = 7; at + 3 <= end && used + 16 < sizeof t;) {
+      const uint32_t ty = sdu[at], l = cbd_rd16(sdu + at + 1);
+      if (ty == 0x02u) used += (uint32_t)snprintf(t + used, sizeof t - used, "%s2:%u(EF)", used ? " " : "", l);
+      else used += (uint32_t)snprintf(t + used, sizeof t - used, "%s%02x:%u=%02x", used ? " " : "", ty, l, l ? sdu[at + 3] : 0);
+      at += 3 + l;
+    }
+    BB_LOG("UIM ReadTransparent %s len %u session=%u tlvs=[%s]\n", file == CBD_EF_ICCID ? "EF_ICCID" : "EF_IMSI",
+           r.len, (unsigned)sess, t);
+  }
 }
 static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
@@ -806,21 +914,50 @@ static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32
     const uint32_t len = cbd_uim_read_content(sdu, n, ef, sizeof ef);
     const bool iccid = q.file == CBD_EF_ICCID;
     if (iccid ? !cbd_iccid_from_ef(ef, len, value) : !cbd_imsi_from_ef(ef, len, value)) return;
-    uint8_t *have = iccid ? bb_iccid : bb_imsi, *known = iccid ? &bb_iccid_known : &bb_imsi_known;
+    const int slot = q.session == 0 ? 0 : q.session == 2 ? 1 : -1;
+    if (slot < 0) return;
+    uint8_t *have = iccid ? bb_iccid[slot] : bb_imsi[slot], *known = iccid ? &bb_iccid_known[slot] : &bb_imsi_known[slot];
     const uint32_t size = iccid ? CBD_ICCID_BYTES : CBD_IMSI_BYTES;
     if (*known && !memcmp(value, have, size)) return;
     memcpy(have, value, size); *known = 1;
-    BB_LOG("slot one %s read from the card, activation indication %s\n", iccid ? "ICCID" : "IMSI",
+    BB_LOG("slot %d %s read session=%u first=%02x%02x%02x%02x, activation indication %s\n", slot + 1, iccid ? "ICCID" : "IMSI",
+           (unsigned)q.session, value[0], value[1], value[2], value[3],
            bb_act_known ? "sent again with it" : "waits for registration");
     bb_activation_indicate();
     return;
   }
 }
 
+// Apple's MFSE (QMI service 0x2c) drives RFS sync: EnableSyncEvent (0x0800) and SyncNoWait (0x0020, Token TLV 0x10).
+// The SDX55M has no MFSE service, so answer success and Token 0 (same as the driver's old token: dirty=0, success=1),
+// which clears the 27 s RFS watchdog. Never forwarded to the X55.
+static int bb_mfse_answer(uint32_t channel, const struct cbq_result &r, const uint8_t *sdu)
+{
+  if (!cbd_sdu_ok(sdu, r.len) || sdu[0] != CBQ_QMI_REQUEST) return 0;
+  const uint32_t message = cbd_rd16(sdu + 3);
+  if (message == 0x0800) {
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    static uint32_t logged;
+    if (logged++ < 4) BB_LOG("MFSE EnableSyncEvent (0x800) answered locally\n");
+    return 1;
+  }
+  if (message == 0x0020) {
+    static const uint8_t token0[7] = { 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, token0, sizeof token0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    static uint32_t logged;
+    if (logged++ < 4) BB_LOG("MFSE SyncNoWait (0x20) answered locally: success, Token 0 (nothing dirty)\n");
+    return 1;
+  }
+  return 0;
+}
+
 // A private request the bridge answers itself: 1 when it did.
 static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const uint8_t *sdu)
 {
   const uint32_t message = (uint32_t)(sdu[3] | sdu[4] << 8);
+  if (r.service == CBQ_SVC_MFSE) return bb_mfse_answer(channel, r, sdu);
   if (r.service != CBD_SVC_BSP) return 0;
   // Carrier bundle files: accepted and dropped, each segment acknowledged with the next segment number.
   if (message == CBD_BSP_SEND_FILE) {
@@ -853,14 +990,25 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     BB_LOG("baseband config (SetConfig) taken\n");
     return 1;
   }
+  // BSP SetChinaSku (0xe02e, bsp::tlv::IsChinaDevice): QMIBasebandSettingsDriver::sendChinaSkuStatus.
+  // The SDX55M has no such message (answers 0x5e); iOS logs "SetChinaSku::Response returned error".
+  // Accept it locally: the modem has its own SKU and CommCenter only needs the success answer.
+  if (message == 0xe02eu) {
+    const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+    if (n) bb_push(channel, bb_out, n);
+    static uint32_t sku_logged;
+    if (sku_logged++ < 4) BB_LOG("BSP SetChinaSku (0xe02e, IsChinaDevice) answered locally: success\n");
+    return 1;
+  }
   if (message == CBD_BSP_ACTIVATION_REGISTER) {
     const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
     if (n) bb_push(channel, bb_out, n);
     bb_act_known = 1; bb_act_channel = (uint8_t)channel; bb_act_cid = r.cid;
     bb_activation_indicate();
     if (bb_activations++ < 4)
-      BB_LOG("activation register answered, state activated, slot one ICCID %s, IMSI %s\n", bb_iccid_known ? "included" : "not read yet",
-             bb_imsi_known ? "included" : "not read yet");
+      BB_LOG("activation register answered, state activated, slot1 ICCID %s IMSI %s, slot2 ICCID %s IMSI %s\n",
+             bb_iccid_known[0] ? "included" : "not read", bb_imsi_known[0] ? "included" : "not read",
+             bb_iccid_known[1] ? "included" : "not read", bb_imsi_known[1] ? "included" : "not read");
     return 1;
   }
   return 0;
@@ -871,7 +1019,7 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
 // WDS Create/Modify Profile (0x27/0x28/0xc7) and Start Network (0x20) when slot one's IMSI is 46015.
 static bool bb_cbn_apn_fix(uint32_t service, uint8_t *sdu, uint32_t n)
 {
-  if (service != CBD_SVC_WDS || !bb_imsi_known || bb_imsi[0] != 0x46 || bb_imsi[1] != 0x01 || (bb_imsi[2] >> 4) != 5u) return false;
+  if (service != CBD_SVC_WDS || !bb_imsi_known[0] || bb_imsi[0][0] != 0x46 || bb_imsi[0][1] != 0x01 || (bb_imsi[0][2] >> 4) != 5u) return false;
   if (!cbd_sdu_ok(sdu, n) || sdu[0] != 0u) return false;
   const uint32_t msg = cbd_rd16(sdu + 3);
   if (msg != 0x0020u && msg != 0x0027u && msg != 0x0028u && msg != 0x00c7u) return false;
@@ -1003,6 +1151,39 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
   case CBQ_TO_MODEM: {
     const uint8_t *sdu = data + CBQ_HDR;
     uint32_t n = r.len;
+    // Apple-private NAS DisableIccidRequest (0x00eb, from QMIMav20DataSubscriptionCommandDriver::sendDisableIccidCommand_sync)
+    // and its indication 0x00ec: the SDX55M answers 0x46 and CommCenter soft-resets baseband with "Data Subscription failure."
+    // after six retries. Answer the request success locally and send the modem's DisableIccidIndication (TLV 0x10 = nas::tlv::Iccid,
+    // value is a 1-byte length plus the bytes; echo the request's Iccid TLV or an empty one) so the driver completes.
+    if (r.service == CBD_SVC_NAS && cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST) {
+      const uint32_t nas_msg = cbd_rd16(sdu + 3);
+      if (nas_msg == 0x00ebu) {
+        const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+        if (m) bb_push(channel, bb_out, m);
+        uint8_t tlvs[256];
+        uint32_t tlen = 0, ilen = 0;
+        const uint8_t *iv = cbd_find(sdu, n, 0x10u, &ilen);
+        if (iv && ilen && ilen <= sizeof(tlvs) - 3u) {
+          tlvs[0] = 0x10u; cbd_wr16(tlvs + 1, ilen); memcpy(tlvs + 3, iv, ilen); tlen = 3u + ilen;
+        } else {
+          static const uint8_t empty_iccid[4] = { 0x10u, 0x01u, 0x00u, 0x00u };
+          memcpy(tlvs, empty_iccid, sizeof empty_iccid); tlen = sizeof empty_iccid;
+        }
+        const uint32_t ind = cbq_private_message(CBQ_QMI_INDICATION, 0, 0x00ecu, r.service, r.cid, 0, tlvs, tlen, bb_out,
+                                                 sizeof bb_out);
+        if (ind) bb_push(channel, bb_out, ind);
+        static uint32_t logged;
+        if (logged++ < 8)
+          BB_LOG("NAS DisableIccidRequest (0xeb) answered locally: success + DisableIccidIndication (0xec), Iccid TLV %u bytes\n",
+                 tlen);
+        break;
+      }
+      if (nas_msg == 0x00ecu) {
+        const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, CBQ_ERR_NOT_SUPPORTED, nullptr, 0, bb_out, sizeof bb_out);
+        if (m) bb_push(channel, bb_out, m);
+        break;
+      }
+    }
     // Route B probe (report INVESTIGATION-routeB-x55-noreg.md §3.2b): one line for iOS's IMS Start
     // Network -- TLV 0x31 profile index and vendor 0xC2 -- so it can be matched against the modem's
     // own IMSDCM 0x20 request. Off with the switch; never changes the request.
@@ -1074,12 +1255,37 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00
     };
     const uint32_t slot = r.local_port - CBQ_PORT_BASE;
+    if (r.service == BB_SVC_WDA && slot < CBQ_MAX_CLIENTS && sdu[0] == CBQ_QMI_REQUEST && cbd_sdu_ok(sdu, n) &&
+        cbd_rd16(sdu + 3) == CBD_WDA_SET_DATA_FORMAT && n <= sizeof bb_wda_req) {
+      const uint32_t llp = cbd_u32(sdu, n, 0x11), ul = cbd_u32(sdu, n, 0x12), dl = cbd_u32(sdu, n, 0x13), size = cbd_u32(sdu, n, 0x16);
+      bb_wda_ul[slot] = bb_wda_dl[slot] = 0;
+      if (llp == CBD_LLP_RAW_IP && size && size <= BB_QMAP_MAX && ul != 0xffffffffu && dl != 0xffffffffu &&
+          (ul != CBD_DAP_QMAP || dl != CBD_DAP_QMAP)) {
+        memcpy(bb_wda_req, sdu, n);
+        if (bb_wda_dap(bb_wda_req, n, CBD_DAP_QMAP, CBD_DAP_QMAP)) {
+          sdu = bb_wda_req;
+          bb_wda_ul[slot] = ul; bb_wda_dl[slot] = dl;
+          BB_LOG("data format for the X55: link %d uplink %d downlink %d -> %d/%d (basic QMAP, alioth MHI framing), ABM's answer echoes %d/%d\n",
+                 (int)llp, (int)ul, (int)dl, CBD_DAP_QMAP, CBD_DAP_QMAP, (int)ul, (int)dl);
+        }
+      }
+    }
     if (r.service != CBD_SVC_WDS || slot >= CBQ_MAX_CLIENTS) {
       bb_forward(r, sdu, n);
       break;
     }
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
+    // A Stop Network is being processed by the X55: send nothing else on this client until it answers,
+    // or 5 s pass. The post-Stop 0x2d/0x5569/0x5568 (the SIM swap's reconfiguration) are what used to
+    // overlap it; during teardown they can only fail, so they are answered here with 0xf (info
+    // unavailable, what the X55 itself returned after an answered Stop).
+    if (msg == CBP_STOP) {
+      bb_wds_stop_at[slot] = bb_now_ms();
+    } else if (bb_pdp_clients[slot].stop_pending && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
+      bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), msg, 0x0fu, "WDS Stop pending");
+      break;
+    }
     const enum wds_bind_action action = wds_bind_action_for(binding, msg);
     if (action == WDS_BIND_BEFORE && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
       binding = WDS_FALLBACK;
@@ -1475,7 +1681,12 @@ public:
   bool matchProtocol(OSDictionary *table) const
   {
     OSString *wanted = OSDynamicCast(OSString, table->getObject(CBH_PROTOCOL_KEY));
-    return !wanted || wanted->isEqualTo(cbh_published[fChannel]);
+    bool ok = !wanted || wanted->isEqualTo(cbh_published[fChannel]);
+    static uint32_t mlog;
+    if (__atomic_fetch_add(&mlog, 1u, __ATOMIC_RELAXED) < 48)
+      BB_LOG("channel match probe %s wanted %s -> %d\n", cbh_published[fChannel],
+             wanted ? wanted->getCStringNoCopy() : "-", ok);
+    return ok;
   }
   IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out) override
   {
@@ -1528,6 +1739,11 @@ public:
   IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) override
   {
     if (!args) return kIOReturnBadArgument;
+    {
+      static uint32_t mlog;
+      if (__atomic_fetch_add(&mlog, 1u, __ATOMIC_RELAXED) < 16)
+        BB_LOG("PCIControl user client selector %u in/out %u/%u\n", selector, args->scalarInputCount, args->scalarOutputCount);
+    }
     switch (selector) {
     case 0:   // open
     case 3:   // logger tune
@@ -1552,6 +1768,17 @@ OSDefineMetaClassAndStructors(AppleBasebandPCIControlUserClient, IOUserClient)
 class AppleBasebandPCIControl : public IOService {
   OSDeclareDefaultStructors(AppleBasebandPCIControl)
 public:
+  OSObject *getProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE
+  {
+    OSObject *v = IOService::getProperty(aKey);
+    static uint32_t plog;
+    if (__atomic_fetch_add(&plog, 1u, __ATOMIC_RELAXED) < 24) {
+      char pn[32] = "";
+      proc_selfname(pn, (int)sizeof(pn));
+      BB_LOG("AppleBasebandPCIControl getProperty %s by %s -> %p\n", aKey ? aKey->getCStringNoCopy() : "?", pn, v);
+    }
+    return v;
+  }
   /* abpMAVDeviceExecEnv, which AppleBasebandPCIControl publishes as a 32-bit SInt32 "bootstage":
    * 0 PBL, 1 SBL, 2 AMSS. libTelephonyBasebandDynamic reads it twice (TelephonyBasebandController
    * IsBootStageDown -> IsBootStageDownABP opens this driver and treats < 2 as down), and ABM's boot
@@ -1560,10 +1787,10 @@ public:
   {
     setProperty("bootstage", (unsigned long long)(uint32_t)stage, 32);
     if (!notify) return;
-    struct bb_abp_event { uint32_t error_type; uint32_t pad; uint64_t arg1; uint64_t arg2; } ev = {};
-    ev.arg1 = (uint64_t)(uint32_t)stage;
-    BB_LOG("bootstage %d broadcast as 0xE3FF8100\n", stage);
-    (void)messageClients(0xE3FF8100u, &ev, sizeof ev);
+    /* iOS 26/27: 0xE3FF8100 is an ABP PCI error event (kABPCompletionUnaligned),
+     * not a boot-stage notification. Publishing the property is what ABM reads;
+     * broadcasting 0xE3FF8100 makes ABM see a phantom PCI error and reset-loop. */
+    BB_LOG("bootstage %d (property set; no 0xE3FF8100 event)\n", stage);
   }
   IOReturn newUserClient(task_t t, void *s, UInt32 type, OSDictionary *p, IOUserClient **out) override
   {
@@ -1611,6 +1838,7 @@ public:
     if (!args) return kIOReturnBadArgument;
     uint64_t out[4] = { 0 };
     uint32_t nout = args->scalarOutputCount < 4 ? args->scalarOutputCount : 4;
+    bool reset_event = false;
     IOLockLock(bb_lock);
     const int result = cbc_call(&bb_control, selector, args->scalarInput, args->scalarInputCount, out, &nout);
     // A reset or power-on goes back to before sendImage: nothing greets until the next one. When the transport is up the
@@ -1634,6 +1862,12 @@ public:
       // bring-up. Refused: kill switch off, the per-boot cap used up, or no service thread left.
       const int transport = umi_modem_state();
       const uint32_t restart = transport == 1 ? 0u : (uint32_t)umi_modem_restart();
+      if (transport != 1)
+        bb_control.in_reset = 1;
+      /* cell4d / guacamole 27.2: ABM ResetDetection expects 0xe3ff8000 10 ms after EVERY selector 0/1/6,
+       * even when the X55 keeps running. Without it ABM's 'Baseband Crash Recovery' sees its stale boot-time
+       * 'alive' and resets the baseband forever (~3 s loop here). */
+      reset_event = true;
       if (transport == 1)
         BB_LOG("AppleBaseband selector %u (reset or power) recorded; the X55 keeps running; %u QMI clients of ABM pooled, %u data calls stopped, %u restarts so far\n",
                selector, freed, stopped, umi_modem_restarts());
@@ -1643,6 +1877,7 @@ public:
                freed, stopped, umi_modem_restarts());
     }
     IOLockUnlock(bb_lock);
+    if (reset_event) bb_reset_detected_notify(10);
     if (result == CBC_UNSUPPORTED) BB_LOG("AppleBaseband selector %u unsupported\n", selector);
     // Every board call while ABM boots: what it asked and what it was told (scalars only).
     static uint32_t logged;
@@ -1660,6 +1895,17 @@ OSDefineMetaClassAndStructors(AppleBasebandUserClient, IOUserClient)
 class AppleBaseband : public IOService {
   OSDeclareDefaultStructors(AppleBaseband)
 public:
+  OSObject *getProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE
+  {
+    OSObject *v = IOService::getProperty(aKey);
+    static uint32_t plog;
+    if (__atomic_fetch_add(&plog, 1u, __ATOMIC_RELAXED) < 24) {
+      char pn[32] = "";
+      proc_selfname(pn, (int)sizeof(pn));
+      BB_LOG("AppleBaseband getProperty %s by %s -> %p\n", aKey ? aKey->getCStringNoCopy() : "?", pn, v);
+    }
+    return v;
+  }
   // libTelephonyBaseband sets StartDevice / StopDevice (booleans) on the "baseband" service to power the modem: recorded;
   // the X55 is umi_modem.c's. Anything else is named in the log and refused.
   IOReturn setProperties(OSObject *properties) override
@@ -1690,6 +1936,7 @@ public:
 OSDefineMetaClassAndStructors(AppleBaseband, IOService)
 
 // ------------------------------------------------------------------ pdp_ip0..3: QMAP muxes 1..4 of IP_HW0
+#define BB_PDP_MTU 1500u
 static errno_t bb_pdp_demux(ifnet_t, mbuf_t m, char *, protocol_family_t *family)
 {
   uint8_t first;
@@ -1701,11 +1948,7 @@ static errno_t bb_pdp_add_proto(ifnet_t, protocol_family_t f, const struct ifnet
 {
   return f == PF_INET || f == PF_INET6 ? 0 : EPROTONOSUPPORT;
 }
-static errno_t bb_pdp_del_proto(ifnet_t ifp, protocol_family_t family)
-{
-  BB_LOG("pdp: unplumb unit %u family %u\n", ifnet_unit(ifp), family);
-  return 0;
-}
+static errno_t bb_pdp_del_proto(ifnet_t, protocol_family_t) { return 0; }
 static errno_t bb_pdp_input(ifnet_t ifp, protocol_family_t f, mbuf_t m, char *)
 {
   if (proto_input(f, m)) { mbuf_freem(m); ifnet_stat_increment_in(ifp, 0, 0, 1); }
@@ -1718,12 +1961,19 @@ static errno_t bb_pdp_pre_output(ifnet_t, protocol_family_t, mbuf_t *, const str
 // Plumbed again after CommCenter tears an IP service down (in_domifattach/proto_plumb): utun_attach_proto's contract.
 static errno_t bb_pdp_plumb(ifnet_t ifp, protocol_family_t family)
 {
+  if (family != PF_INET && family != PF_INET6) return EPROTONOSUPPORT;
   struct ifnet_attach_proto_param proto = {};
   proto.input = bb_pdp_input;
   proto.pre_output = bb_pdp_pre_output;
   const errno_t error = ifnet_attach_protocol(ifp, family, &proto);
   BB_LOG("pdp: plumb unit %u family %u result %d\n", ifnet_unit(ifp), family, error);
-  return error;
+  // EEXIST is success here on purpose: in6_domifattach only runs in6_ifattach_prelim (which initializes
+  // ND6's per-interface info) when proto_plumb returns 0, and pdp_ip is pre-attached at boot.
+  return error == EEXIST ? 0 : error;
+}
+static void bb_pdp_unplumb(ifnet_t ifp, protocol_family_t family)
+{
+  (void)ifnet_detach_protocol(ifp, family);
 }
 static errno_t bb_pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 {
@@ -1738,9 +1988,16 @@ static errno_t bb_pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
     return ims_error;
   }
   switch (cmd) {
+  case SIOCGIFDEVMTU: {
+    struct ifreq *ifr = static_cast<struct ifreq *>(data);
+    ifr->ifr_devmtu.ifdm_current = (int)ifnet_mtu(ifp);
+    ifr->ifr_devmtu.ifdm_min = 576;
+    ifr->ifr_devmtu.ifdm_max = (int)BB_PDP_MTU;
+    return 0;
+  }
   case SIOCSIFMTU: {
     const int mtu = static_cast<struct ifreq *>(data)->ifr_mtu;
-    if (mtu < 576 || mtu > 1500) return EINVAL;
+    if (mtu < 576 || mtu > (int)BB_PDP_MTU) return EINVAL;
     return ifnet_set_mtu(ifp, static_cast<uint32_t>(mtu));
   }
   case SIOCSIFFLAGS: case SIOCSIFADDR: case SIOCSIFDSTADDR: case SIOCAIFADDR:
@@ -1760,7 +2017,8 @@ static errno_t bb_pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
   }
   }
 }
-static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m)
+// Skywalk flowswitch output: pre_enqueue admits a packet into the interface's queue and start wakes the modem owner thread.
+static errno_t bb_pdp_enqueue(ifnet_t ifp, mbuf_t m)
 {
   auto *p = static_cast<bb_pdp_if *>(ifnet_softc(ifp));
   const size_t len = mbuf_pkthdr_len(m);
@@ -1768,38 +2026,43 @@ static errno_t bb_pdp_output(ifnet_t ifp, mbuf_t m)
   if (!len || len > ifnet_mtu(ifp) || mbuf_copydata(m, 0, 1, &first)) { mbuf_freem(m); return EMSGSIZE; }
   const uint32_t bit = cbp_family_bit(first >> 4);
   IOLockLock(bb_pdp_lock);
-  if (!bit || !(p->families & bit) || p->blocked || p->queued == BB_PDP_QUEUE) {
+  if (!bit || !(p->families & bit) || p->blocked) {
     p->dropped++;
     IOLockUnlock(bb_pdp_lock);
     mbuf_freem(m);
     return ENETDOWN;
   }
-  mbuf_setnextpkt(m, nullptr);
-  if (p->tail) mbuf_setnextpkt(p->tail, m); else p->head = m;
-  p->tail = m;
-  p->queued++;
+  const errno_t status = ifnet_enqueue(ifp, m);
   IOLockUnlock(bb_pdp_lock);
-  umi_modem_wake();
-  return 0;
+  if (!status) umi_modem_wake();
+  return status;
 }
+static void bb_pdp_start(ifnet_t) { umi_modem_wake(); }
 
 static void bb_pdp_init(void)
 {
-  const errno_t ipv4 = proto_register_plumber(PF_INET, IFNET_FAMILY_CELLULAR, bb_pdp_plumb, nullptr);
-  const errno_t ipv6 = proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR, bb_pdp_plumb, nullptr);
+  if (!bb_pdp_lock) return;
+  const errno_t ipv4 = proto_register_plumber(PF_INET, IFNET_FAMILY_CELLULAR, bb_pdp_plumb, bb_pdp_unplumb);
+  const errno_t ipv6 = proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR, bb_pdp_plumb, bb_pdp_unplumb);
   BB_LOG("pdp: protocol plumbers IPv4 %d IPv6 %d\n", ipv4, ipv6);
   for (uint32_t i = 0; i < CBP_INTERFACES; i++) {
     bb_pdp_if *p = &bb_pdp_ifaces[i];
+    char uniqueid[16];
+    snprintf(uniqueid, sizeof(uniqueid), "pdp_ip%u", i);
     struct ifnet_init_eparams init = {};
     init.ver = IFNET_INIT_CURRENT_VERSION;
     init.len = sizeof init;
-    init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
+    init.uniqueid = uniqueid;
+    init.uniqueid_len = static_cast<uint32_t>(strlen(uniqueid));
+    init.flags = 0;
+    init.sndq_maxlen = BB_PDP_QUEUE;
     init.name = "pdp_ip";
     init.unit = i;
     init.family = IFNET_FAMILY_CELLULAR;
     init.type = IFT_CELLULAR;
     init.softc = p;
-    init.output = bb_pdp_output;
+    init.pre_enqueue = bb_pdp_enqueue;
+    init.start = bb_pdp_start;
     init.demux = bb_pdp_demux;
     init.add_proto = bb_pdp_add_proto;
     init.del_proto = bb_pdp_del_proto;
@@ -1808,8 +2071,9 @@ static void bb_pdp_init(void)
     if (!error) {
       ifnet_set_hdrlen(p->ifp, 0);
       ifnet_set_addrlen(p->ifp, 0);
-      ifnet_set_mtu(p->ifp, 1500);
+      ifnet_set_mtu(p->ifp, BB_PDP_MTU);
       ifnet_set_flags(p->ifp, IFF_POINTOPOINT | IFF_MULTICAST, 0xffff);
+      ifnet_set_eflags(p->ifp, IFEF_NOAUTOIPV6LL, IFEF_NOAUTOIPV6LL);
       error = ifnet_attach(p->ifp, nullptr);
       if (error) { ifnet_release(p->ifp); p->ifp = nullptr; }
     }
@@ -1821,29 +2085,168 @@ static void bb_pdp_init(void)
   }
 }
 
+static int bb_pdp_ipv6_global(const uint8_t addr[16])
+{
+  if (!addr) return 0;
+  if (addr[0] == 0xffu) return 0;
+  if (addr[0] == 0xfeu && (addr[1] & 0xc0u) == 0x80u) return 0;
+  int nonzero = 0;
+  for (unsigned i = 0; i < 15u; i++) nonzero |= addr[i];
+  if (!nonzero && (addr[15] == 0u || addr[15] == 1u)) return 0;
+  return 1;
+}
+static uint32_t bb_pdp_build_dad_complete(const uint8_t ipv6[16], uint8_t prefix_len, uint8_t *sdu, uint32_t cap)
+{
+  if (!sdu || !ipv6 || cap < 27u || !prefix_len || prefix_len > 128u || !bb_pdp_ipv6_global(ipv6)) return 0;
+  sdu[0] = 4u; // QMI indication
+  cbd_wr16(sdu + 1u, 0u);
+  cbd_wr16(sdu + 3u, 0x5561u);
+  uint8_t val[17];
+  memcpy(val, ipv6, 16u);
+  val[16] = prefix_len;
+  const uint32_t n = cbd_tlv(sdu + 7u, cap - 7u, 0x01u, val, sizeof(val));
+  if (!n) return 0;
+  cbd_wr16(sdu + 5u, n);
+  return 7u + n;
+}
+// Install the IPv6 address a 0x2d reply carries on its pdp_ip, through the IPv6 stack's own address ioctl, before
+// CommCenter handles the reply. Its later configuration of the same address updates this ifaddr (in6_update_ifa).
+static errno_t bb_pdp_ifaddr_add(ifnet_t ifp, const uint8_t v6[17])
+{
+  if (!ifp || !v6[16] || v6[16] > 128u) return EINVAL;
+  bb_in6_aliasreq ifra = {};
+  snprintf(ifra.ifra_name, sizeof ifra.ifra_name, "pdp_ip%u", ifnet_unit(ifp));
+  ifra.ifra_addr.sin6_len = sizeof ifra.ifra_addr;
+  ifra.ifra_addr.sin6_family = AF_INET6;
+  memcpy(&ifra.ifra_addr.sin6_addr, v6, 16u);
+  ifra.ifra_flags = BB_IN6_IFF_NODAD;   // no tentativeness: CommCenter reads it right after this returns
+  ifra.ifra_prefixmask.sin6_len = sizeof ifra.ifra_prefixmask;
+  ifra.ifra_prefixmask.sin6_family = AF_INET6;
+  cbp_prefix_mask(ifra.ifra_prefixmask.sin6_addr.s6_addr, v6[16]);
+  ifra.ifra_lifetime.vltime = ifra.ifra_lifetime.pltime = 0xffffffffu;
+  return in6_control(nullptr, SIOCAIFADDR_IN6, reinterpret_cast<caddr_t>(&ifra), reinterpret_cast<struct ifnet *>(ifp), kernproc);
+}
+static void bb_pdp_emit_dad_complete(unsigned mux, const uint8_t ipv6[16], uint8_t prefix_len, const char *source)
+{
+  uint8_t sdu[32];
+  const uint32_t sdu_len = bb_pdp_build_dad_complete(ipv6, prefix_len, sdu, sizeof(sdu));
+  if (!sdu_len) return;
+  IOLockLock(bb_lock);
+  for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
+    const struct cbq_client &cl = bb_qmux.client[i];
+    const struct cbp_client &pc = bb_pdp_clients[i];
+    if (!cl.used || cl.service != CBD_SVC_WDS || cl.channel >= CBQ_CHANNELS) continue;
+    if (!pc.active || pc.mux != mux || pc.family != 6u) continue;
+    if (sdu_len + CBQ_HDR > sizeof bb_out) continue;
+    const uint32_t hdr = cbq_frame_header(bb_out, sdu_len, CBD_SVC_WDS, cl.cid);
+    memcpy(bb_out + hdr, sdu, sdu_len);
+    bb_push(cl.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, hdr + sdu_len);
+  }
+  IOLockUnlock(bb_lock);
+  static uint32_t dad_logs;
+  if (dad_logs++ < 16)
+    BB_LOG("pdp: DAD complete sent mux %u prefix %u from %s\n", mux, prefix_len, source);
+}
+static uint8_t bb_pdp_mask_prefix(const uint8_t mask[16])
+{
+  uint8_t bits = 0;
+  for (unsigned i = 0; i < 16u; i++) {
+    uint8_t b = mask[i];
+    if (b == 0xffu) { bits += 8u; continue; }
+    while (b & 0x80u) { bits++; b <<= 1; }
+    break;
+  }
+  return bits ? bits : 64u;
+}
+static bool bb_pdp_dad_new(bb_pdp_if *p, const uint8_t ip6[16], uint8_t prefix)
+{
+  for (uint32_t j = 0; j < p->dad_count; j++)
+    if (p->dad_prefixes[j] == prefix && memcmp(p->dad_addrs[j], ip6, 16u) == 0) return false;
+  if (p->dad_count >= 4u) return false;   // bounded: never send a candidate that is not remembered
+  memcpy(p->dad_addrs[p->dad_count], ip6, 16u);
+  p->dad_prefixes[p->dad_count] = prefix;
+  p->dad_count++;
+  return true;
+}
+static void bb_pdp_check_dad(bb_pdp_if *p, unsigned mux)
+{
+  if (!p || !(p->families & cbp_family_bit(6))) return;
+  const uint32_t now = bb_now_ms();
+  if (p->dad_last_ms && now - p->dad_last_ms < 250u) return;
+  p->dad_last_ms = now;
+  if (p->ifp) {
+    ifaddr_t *addrs = nullptr;
+    if (!ifnet_get_address_list_family(p->ifp, &addrs, AF_INET6) && addrs) {
+      for (unsigned k = 0; addrs[k]; k++) {
+        struct sockaddr_in6 sa = {};
+        if (ifaddr_address(addrs[k], reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) || sa.sin6_family != AF_INET6)
+          continue;
+        const uint8_t *ip6 = sa.sin6_addr.s6_addr;
+        if (!bb_pdp_ipv6_global(ip6)) continue;
+        struct sockaddr_in6 nm = {};
+        uint8_t prefix = 64u;
+        if (!ifaddr_netmask(addrs[k], reinterpret_cast<struct sockaddr *>(&nm), sizeof(nm)) && nm.sin6_family == AF_INET6)
+          prefix = bb_pdp_mask_prefix(nm.sin6_addr.s6_addr);
+        if (prefix > 128u) prefix = 128u;
+        if (bb_pdp_dad_new(p, ip6, prefix)) bb_pdp_emit_dad_complete(mux, ip6, prefix, "ifaddr");
+      }
+      ifnet_free_address_list(addrs);
+    }
+  }
+  // No usable ifaddr (the interface can be down or blocked while CommCenter runs DAD): the 0x2d
+  // runtime settings carry the same address and prefix CommCenter's handler compares, so send the
+  // candidate once the reply has had time to reach it. Extra indications are harmless: the handler
+  // walks its own address table and cancels the timer when any entry matches.
+  if (p->dad_v6_at && now - p->dad_v6_at >= 500u && p->dad_v6[16] && p->dad_v6[16] <= 128u &&
+      bb_pdp_ipv6_global(p->dad_v6) && bb_pdp_dad_new(p, p->dad_v6, p->dad_v6[16]))
+    bb_pdp_emit_dad_complete(mux, p->dad_v6, p->dad_v6[16], "runtime settings");
+}
+
 // Which families each mux carries, from WDS (bb_pdp_clients) and the link format. Modem thread; takes both locks in turn.
 static void bb_pdp_update(void)
 {
+  if (!bb_pdp_lock) return;
   uint32_t active[CBP_INTERFACES];
+  uint8_t v6[CBP_INTERFACES][17];
+  uint32_t v6_seen[CBP_INTERFACES];
+  bzero(v6, sizeof v6);
+  bzero(v6_seen, sizeof v6_seen);
   IOLockLock(bb_lock);
   for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
     if (!bb_qmux.client[i].used || bb_qmux.client[i].service != CBD_SVC_WDS ||
         bb_pdp_owners[i] != (1u + bb_qmux.client[i].cid + (uint32_t(bb_qmux.client[i].channel) << 8)))
       bzero(&bb_pdp_clients[i], sizeof bb_pdp_clients[i]);
   }
-  for (uint32_t i = 0; i < CBP_INTERFACES; i++) active[i] = bb_link_ok ? cbp_active_families(bb_pdp_clients, CBQ_MAX_CLIENTS, i + 1u) : 0;
-  IOLockUnlock(bb_lock);
   for (uint32_t i = 0; i < CBP_INTERFACES; i++) {
+    active[i] = bb_link_ok ? cbp_active_families(bb_pdp_clients, CBQ_MAX_CLIENTS, i + 1u) : 0;
+    v6_seen[i] = (active[i] & cbp_family_bit(6)) ? cbp_v6_candidate(bb_pdp_clients, CBQ_MAX_CLIENTS, i + 1u, v6[i]) : 0;
+  }
+  IOLockUnlock(bb_lock);
+  const unsigned first = bb_pdp_next++ % CBP_INTERFACES;
+  for (unsigned offset = 0; offset < CBP_INTERFACES; offset++) {
+    const unsigned i = (first + offset) % CBP_INTERFACES;
     bb_pdp_if *p = &bb_pdp_ifaces[i];
     if (!p->ifp) continue;
     IOLockLock(bb_pdp_lock);
     const bool changed = p->families != active[i];
+    if ((p->families & ~active[i]) || p->blocked) ifnet_purge(p->ifp);
+    if (!(active[i] & cbp_family_bit(6))) { p->dad_count = 0; p->dad_last_ms = 0; }
+    if (v6_seen[i]) {
+      if (memcmp(p->dad_v6, v6[i], 17u) != 0) { memcpy(p->dad_v6, v6[i], 17u); p->dad_v6_at = bb_now_ms(); }
+    } else {
+      p->dad_v6_at = 0;
+    }
     p->families = active[i];
+    const uint32_t blocked = p->blocked;
     IOLockUnlock(bb_pdp_lock);
     if (changed) {
       ifnet_set_flags(p->ifp, active[i] ? IFF_RUNNING : 0, IFF_RUNNING);
-      BB_LOG("pdp: pdp_ip%u active families %u (1 IPv4, 2 IPv6)\n", i, active[i]);
+      BB_LOG("pdp: pdp_ip%u active families %u (1 IPv4, 2 IPv6), ifflags 0x%x blocked %u\n",
+        i, active[i], ifnet_flags(p->ifp), blocked);
     }
+    // DAD is CommCenter's, not the traffic policy's: check even while blocked or before IFF_UP,
+    // otherwise the ~10 s DAD window expires and CommCenter stops the context.
+    if (active[i] & cbp_family_bit(6)) bb_pdp_check_dad(p, i + 1u);
   }
 }
 
@@ -1889,7 +2292,10 @@ extern "C" int umi_bb_data_input(uint32_t mux, const uint8_t *ip, uint32_t n)
       }
     }
     if (imsrtp_rx_try_tap(version, ip, n)) {
+      IOLockLock(bb_pdp_lock);
       p->rx++;
+      p->bytes_in += n;
+      IOLockUnlock(bb_pdp_lock);
       return 1;
     }
   }
@@ -1897,12 +2303,19 @@ extern "C" int umi_bb_data_input(uint32_t mux, const uint8_t *ip, uint32_t n)
   if (mbuf_allocpacket(MBUF_DONTWAIT, n, nullptr, &m) || !m) return 0;
   if (mbuf_copyback(m, 0, n, ip, MBUF_DONTWAIT)) { mbuf_freem(m); return 0; }
   mbuf_pkthdr_setrcvif(m, p->ifp);
-  mbuf_pkthdr_setheader(m, nullptr);
+  mbuf_pkthdr_setheader(m, mbuf_data(m));
   struct ifnet_stat_increment_param inc = {};
   inc.packets_in = 1;
   inc.bytes_in = n;
-  if (ifnet_input(p->ifp, m, &inc)) return 0;   // ifnet_input frees the chain on error
-  p->rx++;
+  const errno_t status = ifnet_input(p->ifp, m, &inc);   // ifnet_input consumes the mbuf on success and error
+  IOLockLock(bb_pdp_lock);
+  if (status) p->dropped++;
+  else { p->rx++; p->bytes_in += n; }
+  IOLockUnlock(bb_pdp_lock);
+  if (status) return 0;
+  static uint32_t rx_logged[CBP_INTERFACES];
+  if (rx_logged[mux - 1u]++ == 0)
+    BB_LOG("pdp: pdp_ip%u first rx %u bytes v%u\n", mux - 1u, n, version);
   return 1;
 }
 
@@ -1912,25 +2325,39 @@ extern "C" uint32_t umi_bb_data_take(uint8_t *mux, uint8_t *ip, uint32_t room)
   for (uint32_t k = 0; k < CBP_INTERFACES; k++) {
     const uint32_t i = (bb_pdp_next + k) % CBP_INTERFACES;
     bb_pdp_if *p = &bb_pdp_ifaces[i];
+    if (!p->ifp) continue;
     IOLockLock(bb_pdp_lock);
-    mbuf_t m = p->head;
-    if (m) { p->head = mbuf_nextpkt(m); if (!p->head) p->tail = nullptr; p->queued--; mbuf_setnextpkt(m, nullptr); }
     const uint32_t families = p->blocked ? 0 : p->families;
     IOLockUnlock(bb_pdp_lock);
-    if (!m) continue;
-    const uint32_t n = (uint32_t)mbuf_pkthdr_len(m);
-    const bool ok = n <= room && !mbuf_copydata(m, 0, n, ip) && (families & cbp_family_bit(ip[0] >> 4)) && (ifnet_flags(p->ifp) & IFF_UP);
-    mbuf_freem(m);
-    if (!ok) {
-      IOLockLock(bb_pdp_lock); p->dropped++; IOLockUnlock(bb_pdp_lock);
-      ifnet_stat_increment_out(p->ifp, 0, 0, 1);
-      continue;
+    if (!families || !(ifnet_flags(p->ifp) & IFF_UP)) continue;
+    for (uint32_t tries = 0; tries < 16; tries++) {
+      mbuf_t m = nullptr;
+      if (ifnet_dequeue_multi(p->ifp, 1, &m, nullptr, nullptr, nullptr) || !m) break;
+      const uint32_t n = (uint32_t)mbuf_pkthdr_len(m);
+      uint8_t first = 0;
+      bool ok = n && n <= room && n <= ifnet_mtu(p->ifp) && !mbuf_copydata(m, 0, 1, &first) &&
+                (families & cbp_family_bit(first >> 4)) && !mbuf_copydata(m, 0, n, ip);
+      if (!ok) {
+        mbuf_freem(m);
+        IOLockLock(bb_pdp_lock);
+        p->dropped++;
+        IOLockUnlock(bb_pdp_lock);
+        ifnet_stat_increment_out(p->ifp, 0, 0, 1);
+        continue;
+      }
+      mbuf_freem(m);
+      IOLockLock(bb_pdp_lock);
+      p->tx++;
+      p->bytes_out += n;
+      IOLockUnlock(bb_pdp_lock);
+      ifnet_stat_increment_out(p->ifp, 1, n, 0);
+      static uint32_t tx_logged[CBP_INTERFACES];
+      if (tx_logged[i]++ == 0)
+        BB_LOG("pdp: pdp_ip%u first tx %u bytes v%u\n", i, n, first >> 4);
+      bb_pdp_next = i + 1u;
+      *mux = (uint8_t)(i + 1u);
+      return n;
     }
-    ifnet_stat_increment_out(p->ifp, 1, n, 0);
-    p->tx++;
-    bb_pdp_next = i + 1u;
-    *mux = (uint8_t)(i + 1u);
-    return n;
   }
   return 0;
 }
@@ -2014,9 +2441,39 @@ static void bb_set_baseband_state(uint32_t state)
   if (bb_state_on && bb_nub_service) bb_nub_service->setProperty("BasebandState", (unsigned long long)state, 64);
 }
 
+static void
+bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
+{
+  if (!bb_nub_service) return;
+  IOLockLock(bb_lock);
+  bb_control.in_reset = 1;
+  IOLockUnlock(bb_lock);
+  (void)bb_nub_service->messageClients(0xE3FF8000u, nullptr, 0);
+  BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent\n");
+}
+
+static void
+bb_reset_detected_notify(unsigned delay_ms)
+{
+  if (!bb_nub_service) return;
+  if (!bb_reset_msg_call) {
+    IOLockLock(bb_lock);
+    bb_control.in_reset = 1;
+    IOLockUnlock(bb_lock);
+    (void)bb_nub_service->messageClients(0xE3FF8000u, nullptr, 0);
+    BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent (direct)\n");
+    return;
+  }
+  if (thread_call_isactive(bb_reset_msg_call)) return;
+  uint64_t deadline;
+  clock_interval_to_deadline(delay_ms, kMillisecondScale, &deadline);
+  thread_call_enter_delayed(bb_reset_msg_call, deadline);
+}
+
 static void bb_announce_ready(void)
 {
   if (!bb_state_on) return;
+  bb_control.in_reset = 0;
   bb_set_bootstage(2, true);             /* AMSS: the only "baseband is running" criterion ABM has */
   bb_set_baseband_state(3);              /* Booted */
   if (bb_nub_service) { uint32_t s = 3; (void)bb_nub_service->messageClients(0xE3FF8001u, &s, sizeof s); }
@@ -2062,12 +2519,147 @@ static Service *bb_publish(IOService *provider, uint32_t channel = ~0u, const ch
   return service;
 }
 
+// ------------------------------------------------------------------ ApplePPM: CPMS support key
+// CPMS.framework's +[CPMSAgent isCPMSSupportedForAnyClient] looks up the IORegistry service "ApplePPM"
+// and reads its CFNumber property "CPMSSupported"; without it +sharedCPMSAgent returns nil and
+// libBasebandManagerICE's CPMSModule aborts with ABM ASSERT fCPMSAgent (CommCenter SIGTRAP).
+// guacamole cell2/cell5: publish the stand-in under the platform expert, give it an ApplePPMUserClient
+// whose selector 0xc echoes the admission check, and hide CPMSSupported from every process but CommCenter
+// (audiomxd's haptics/wifid otherwise ask CPMS for power budgets this stand-in cannot grant).
+static OSNumber *ppm_zero;
+
+static bool
+ppm_caller_gets_cpms(void)
+{
+	char n[32] = "";
+	proc_selfname(n, (int)sizeof(n));
+	return strcmp(n, "CommCenter") == 0;
+}
+
+static bool
+ppm_echo_admission(IOExternalMethodArguments *args)
+{
+	if (args->structureInput == nullptr || args->structureInputSize < 7 ||
+	    args->structureOutput == nullptr || args->structureOutputSize < 7)
+		return false;
+	uint32_t n = args->structureInputSize < args->structureOutputSize ? args->structureInputSize :
+	    args->structureOutputSize;
+	bcopy(args->structureInput, args->structureOutput, n);
+	uint32_t level;
+	bcopy((const uint8_t *)args->structureInput + 3, &level, sizeof(level));
+	if (level == 0) {
+		level = 100;
+		bcopy(&level, (uint8_t *)args->structureOutput + 3, sizeof(level));
+	}
+	return true;
+}
+
+class ApplePPMUserClient : public IOUserClient {
+  OSDeclareDefaultStructors(ApplePPMUserClient)
+public:
+  IOReturn clientClose() override
+  {
+    terminate();
+    return kIOReturnSuccess;
+  }
+  IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+                          OSObject *, void *) override
+  {
+    if (args == nullptr) return kIOReturnBadArgument;
+    bool admission = selector == 0xc && ppm_echo_admission(args);
+    static uint32_t logged;
+    if (__atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 24)
+      BB_LOG("ApplePPM user client method %u: scalar in/out %u/%u, struct in/out %u/%u%s\n",
+             selector, args->scalarInputCount, args->scalarOutputCount, args->structureInputSize,
+             args->structureOutputSize, admission ? " (0xc admitted)" : "");
+    if (args->scalarOutput != nullptr && args->scalarOutputCount != 0)
+      memset(args->scalarOutput, 0, (size_t)args->scalarOutputCount * sizeof(uint64_t));
+    if (!admission && args->structureOutput != nullptr && args->structureOutputSize != 0)
+      memset(args->structureOutput, 0, args->structureOutputSize);
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors(ApplePPMUserClient, IOUserClient)
+
+class ApplePPM : public IOService {
+  OSDeclareDefaultStructors(ApplePPM)
+public:
+  OSObject *getProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE;
+  OSPtr<OSDictionary> dictionaryWithProperties(void) const APPLE_KEXT_OVERRIDE;
+  bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE;
+  virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE
+  {
+    if (!IOService::start(provider)) return false;
+    setName("ApplePPM");
+    if (ppm_zero == nullptr) ppm_zero = OSNumber::withNumber(0ULL, 32);
+    setProperty("CPMSSupported", 1ULL, 32);
+    setProperty("CPMSThermalOnlyDevice", 0ULL, 32);
+    setProperty(kIOUserClientClassKey, "ApplePPMUserClient");
+    return true;
+  }
+  IOReturn newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out) override
+  {
+    if (out == nullptr) return kIOReturnBadArgument;
+    *out = nullptr;
+    ApplePPMUserClient *client = OSTypeAlloc(ApplePPMUserClient);
+    if (client == nullptr) return kIOReturnNoMemory;
+    if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
+      client->release();
+      return kIOReturnError;
+    }
+    if (!client->start(this)) {
+      client->detach(this);
+      client->release();
+      return kIOReturnError;
+    }
+    *out = client;
+    return kIOReturnSuccess;
+  }
+  IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out) override
+  {
+    return newUserClient(task, security, type, nullptr, out);
+  }
+};
+OSDefineMetaClassAndStructors(ApplePPM, IOService)
+
+OSObject *
+ApplePPM::getProperty(const OSSymbol *aKey) const
+{
+	if (ppm_zero && aKey && aKey->isEqualTo("CPMSSupported") && !ppm_caller_gets_cpms()) {
+		return ppm_zero;
+	}
+	return IOService::getProperty(aKey);
+}
+
+OSPtr<OSDictionary>
+ApplePPM::dictionaryWithProperties(void) const
+{
+	OSPtr<OSDictionary> d = IOService::dictionaryWithProperties();
+	if (d && ppm_zero && !ppm_caller_gets_cpms()) {
+		d->setObject("CPMSSupported", ppm_zero);
+	}
+	return d;
+}
+
+bool
+ApplePPM::serializeProperties(OSSerialize *s) const
+{
+	if (!ppm_zero || ppm_caller_gets_cpms()) {
+		return IOService::serializeProperties(s);
+	}
+	OSPtr<OSDictionary> d = dictionaryWithProperties();
+	bool ok = d && d->serialize(s);
+	OSSafeReleaseNULL(d);
+	return ok;
+}
+
 extern "C" void umi_bb_publish(void)
 {
   if (bb_published) return;
   bb_lock = IOLockAlloc();
   bb_pdp_lock = IOLockAlloc();
   bb_complete_call = thread_call_allocate(bb_complete, nullptr);
+  bb_reset_msg_call = thread_call_allocate(bb_reset_msg_fire, nullptr);
   if (!bb_lock || !bb_pdp_lock || !bb_complete_call) {
     BB_LOG("no memory for the bridge: nothing published\n");
     return;
@@ -2094,6 +2686,7 @@ extern "C" void umi_bb_publish(void)
   ims_rtpok_on = PE_parse_boot_argn("umi_rtpok", &rtpok, sizeof rtpok) && rtpok == 1;
   cbq_init(&bb_qmux);
   cbc_init(&bb_control);
+  bb_control.manager_state = 3;   /* OneiOS 27.2: fresh session starts MANAGER_STOPPED(3), not 0 */
   cbs_init(&bb_sahara, bb_sahara_images, sizeof bb_sahara_images / sizeof bb_sahara_images[0], 0x10000);
   bb_pdp_init();
   imsrtp_dev_init();
@@ -2113,6 +2706,23 @@ extern "C" void umi_bb_publish(void)
   for (uint32_t c = 0; c < CBH_PUBLISHED; c++) made += provider && bb_publish<AppleBasebandPCIInterface>(provider, c);
   made += provider && bb_publish<AppleBasebandPCIMAVPDPManager>(provider);
   made += provider && bb_publish<AppleIPAppender>(provider);
+  {
+    IOService *ppm_parent = IOService::getPlatform();
+    if (ppm_parent == nullptr) ppm_parent = provider;
+    if (ppm_parent) {
+      ApplePPM *ppm = OSTypeAlloc(ApplePPM);
+      if (ppm && ppm->init() && ppm->attach(ppm_parent) && ppm->start(ppm_parent)) {
+        ppm->registerService();
+        BB_LOG("ApplePPM published under %s: CPMSSupported=1 for CommCenter only (CPMSAgent will not be nil)\n",
+               ppm_parent->getName() ? ppm_parent->getName() : "?");
+      } else {
+        if (ppm) { ppm->detach(ppm_parent); ppm->release(); }
+        BB_LOG("ApplePPM could not be published\n");
+      }
+    } else {
+      BB_LOG("ApplePPM not published: no platform expert or resource service\n");
+    }
+  }
   bb_published = 1;
   BB_LOG("%d of %u services published (AppleBaseband, AppleBasebandPCIControl, %u channels, the Mav PDP manager, AppleIPAppender)\n",
          made, 4u + CBH_PUBLISHED, CBH_PUBLISHED);
@@ -2126,12 +2736,22 @@ extern "C" void umi_bb_modem_ready(void)
   for (uint32_t i = 0; i < CBQ_MAX_SERVERS; i++) servers += bb_qmux.server[i].present;
   bb_modem_ready = true;
   bb_transport_lost = false;   // QMI answers again: ABM's next GetClientId must be served
+  bb_control.in_reset = 0;
   const bool hello = bb_hello_wanted;
   bb_hello_wanted = false;
   if (hello) bb_sahara_restart();
   IOLockUnlock(bb_lock);
   bb_announce_ready();
   BB_LOG("X55 QMI is up (%u services known)%s\n", servers, hello ? ": the held sahara hello is sent" : "");
+  {
+    OSDictionary *cm = IOService::serviceMatching("ApplePPM");
+    IOService *cf = cm ? IOService::copyMatchingService(cm) : nullptr;
+    OSNumber *cv = cf ? OSDynamicCast(OSNumber, cf->getProperty("CPMSSupported")) : nullptr;
+    BB_LOG("ApplePPM later check: found %#llx value %u name %s (kernel thread sees 0 outside CommCenter)\n",
+           (unsigned long long)(uintptr_t)cf, cv ? cv->unsigned32BitValue() : 0, cf ? cf->getName() : "-");
+    if (cf) cf->release();
+    if (cm) cm->release();
+  }
 }
 
 // The X55's transport died (umi_modem.c: MHI/SMMU fault, PERST held). Nothing the bridge holds for that link is valid:
@@ -2147,7 +2767,10 @@ extern "C" void umi_bb_modem_lost(void)
   IOLockLock(bb_lock);
   bb_modem_ready = false;
   bb_transport_lost = true;    // from here on ABM's QMUX requests are dropped, not answered
+  bb_control.in_reset = 1;
   bb_link_ok = false;
+  bzero(bb_wda_ul, sizeof bb_wda_ul);
+  bzero(bb_wda_dl, sizeof bb_wda_dl);
   bb_act_known = 0;
   uint32_t answered = 0;
   for (uint32_t i = 0; i < UBP_MAX; i++) {
@@ -2181,6 +2804,7 @@ extern "C" void umi_bb_modem_lost(void)
   IOLockUnlock(bb_lock);
   bb_set_bootstage(0, true);   /* PBL: to ABM the baseband is down again */
   bb_set_baseband_state(0);
+  bb_reset_detected_notify(10);   /* AppleBaseband 0xE3FF8000 reset detected */
   BB_LOG("X55 transport lost: %u QMI services and %u clients dropped, %u requests answered here, %u queued frames dropped\n",
          servers, freed, answered, queued);
   // The modem thread may end right after this (umi_mdm_restart=0): take pdp_ip0..3's IFF_RUNNING down now
@@ -2273,6 +2897,52 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     }
     return 1;
   }
+  if (dst_port >= BB_NAS_MUX_BASE && dst_port < BB_NAS_MUX_BASE + BB_NAS_MUX_PORTS) {
+    if (!bb_published) return 1;
+    const uint8_t *sdu = static_cast<const uint8_t *>(body);
+    if (!sdu || size < CBQ_SDU_HDR) return 1;
+    IOLockLock(bb_lock);
+    const uint32_t pidx = dst_port - BB_NAS_MUX_BASE;
+    if (sdu[0] == CBQ_QMI_RESPONSE) {
+      struct ubp_entry e;
+      const uint16_t wire_txn = cbd_rd16(sdu + 1);
+      const uint32_t message = cbd_rd16(sdu + 3);
+      if (!ubp_answer(&bb_pending, dst_port, wire_txn, &e)) {
+        if (bb_req_lines++ < BB_REQ_LINES)
+          BB_LOG("rsp svc 0x%x msg 0x%x txn %u owed to nobody on mux port 0x%x: dropped\n", CBD_SVC_NAS, message, wire_txn, dst_port);
+        IOLockUnlock(bb_lock);
+        return 1;
+      }
+      const uint32_t lslot = e.logical_port - CBQ_PORT_BASE;
+      if (lslot >= CBQ_MAX_CLIENTS || !bb_qmux.client[lslot].used || bb_qmux.client[lslot].channel != e.channel ||
+          bb_qmux.client[lslot].service != e.service || bb_qmux.client[lslot].cid != e.cid || CBQ_HDR + size > sizeof bb_out) {
+        IOLockUnlock(bb_lock);
+        return 1;
+      }
+      cbq_frame_header(bb_out, size, e.service, e.cid);
+      memcpy(bb_out + CBQ_HDR, sdu, size);
+      bb_out[CBQ_HDR + 1] = (uint8_t)e.txn;
+      bb_out[CBQ_HDR + 2] = (uint8_t)(e.txn >> 8);
+      if (bb_req_lines++ < BB_REQ_LINES)
+        BB_LOG("rsp svc 0x%x msg 0x%x txn %u cid %u error 0x%x after %u ms\n", e.service, message, e.txn, e.cid,
+               cbd_sdu_ok(sdu, size) ? cbd_error(sdu, size) : 0xfffeu, bb_now_ms() - e.sent_ms);
+      struct cbq_result rr = { CBQ_TO_HOST, size, 0, 0, e.logical_port, e.channel, e.service, e.cid };
+      voice_note("rx", rr, bb_out + CBQ_HDR, size);
+      bb_push(bb_qmux_channel(e.channel), bb_out, CBQ_HDR + size);
+    } else if (sdu[0] == CBQ_QMI_INDICATION && CBQ_HDR + size <= sizeof bb_out) {
+      for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
+        const struct cbq_client &c = bb_qmux.client[i];
+        if (!c.used || c.channel >= CBQ_CHANNELS || c.service != CBD_SVC_NAS || (i % BB_NAS_MUX_PORTS) != pidx) continue;
+        cbq_frame_header(bb_out, size, c.service, c.cid);
+        memcpy(bb_out + CBQ_HDR, sdu, size);
+        struct cbq_result rr = { CBQ_TO_HOST, size, 0, 0, CBQ_PORT_BASE + i, c.channel, c.service, c.cid };
+        voice_note("rx", rr, sdu, size);
+        bb_push(bb_qmux_channel(c.channel), bb_out, CBQ_HDR + size);
+      }
+    }
+    IOLockUnlock(bb_lock);
+    return 1;
+  }
   if (dst_port < CBQ_PORT_BASE || dst_port >= CBQ_PORT_BASE + CBQ_MAX_CLIENTS) return 0;
   if (!bb_published) return 1;
   const uint8_t *sdu = static_cast<const uint8_t *>(body);
@@ -2314,19 +2984,49 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
       BB_LOG("rsp svc 0x%x msg 0x%x txn %u cid %u error 0x%x after %u ms\n", r.service, message, txn, r.cid,
              cbd_sdu_ok(sdu, size) ? cbd_error(sdu, size) : 0xfffeu, bb_now_ms() - e.sent_ms);
   }
+  struct { bool install; uint32_t unit, channel, len; uint8_t v6[17]; uint8_t frame[512]; } pre = {};
   if (r.kind == CBQ_TO_HOST && r.channel < CBQ_CHANNELS) {
     voice_note("rx", r, sdu, size);
     ims_note("rx", r, sdu, size);
     if (r.service == CBD_SVC_WDS) bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
-    if (r.service == BB_SVC_WDA) bb_wda_answer(sdu, size);
+    if (r.service == BB_SVC_WDA) {
+      bb_wda_answer(sdu, size);
+      const uint32_t wslot = dst_port - CBQ_PORT_BASE;
+      if (wslot < CBQ_MAX_CLIENTS && sdu[0] == CBQ_QMI_RESPONSE && cbd_sdu_ok(sdu, size) &&
+          cbd_rd16(sdu + 3) == CBD_WDA_SET_DATA_FORMAT) {
+        if (!cbd_error(sdu, size) && bb_wda_ul[wslot] && r.len >= CBQ_HDR + CBQ_SDU_HDR &&
+            bb_wda_dap(bb_out + CBQ_HDR, r.len - CBQ_HDR, bb_wda_ul[wslot], bb_wda_dl[wslot]))
+          BB_LOG("data format to ABM: echoed link %d uplink %d downlink %d (the X55 keeps basic QMAP %d/%d)\n",
+                 (int)cbd_u32(bb_out + CBQ_HDR, r.len - CBQ_HDR, 0x11), (int)bb_wda_ul[wslot], (int)bb_wda_dl[wslot],
+                 CBD_DAP_QMAP, CBD_DAP_QMAP);
+        bb_wda_ul[wslot] = bb_wda_dl[wslot] = 0;
+      }
+    }
     // An IMS context's 0x2d (runtime settings) reply is held until its pdp_ip has a global IPv6
     // address, at most IMS_DAD_HOLD_MS: CommCenter reads that interface address once, when this reply
     // arrives, and the address is ~57 ms late (umi_ims.inc ims_dad_hold_response).
     const uint32_t bb_channel = r.channel == 0 ? CBH_QMUX1 : CBH_QMUX2;
+    const uint32_t pdp_slot = dst_port - CBQ_PORT_BASE;
+    // CommCenter reads pdp_ip's IPv6 address once, while it handles this 0x2d reply, and keeps it for its DAD
+    // timer. Install the address the reply carries first, or that read is empty and every 0x5561 is ignored.
+    const bool pre_install = pdp_slot < CBQ_MAX_CLIENTS && r.service == CBD_SVC_WDS && cbd_sdu_ok(sdu, size) &&
+        sdu[0] == CBQ_QMI_RESPONSE && cbd_rd16(sdu + 3) == CBP_SETTINGS && !cbd_error(sdu, size) &&
+        bb_pdp_clients[pdp_slot].mux == 1u && bb_pdp_clients[pdp_slot].family == 6u &&
+        cbp_v6_global(bb_pdp_clients[pdp_slot].v6cfg) && r.len <= sizeof pre.frame;
+    if (pre_install) {
+      pre.install = true;
+      pre.unit = bb_pdp_clients[pdp_slot].mux - 1u;
+      pre.channel = bb_channel;
+      pre.len = r.len;
+      memcpy(pre.v6, bb_pdp_clients[pdp_slot].v6cfg, sizeof pre.v6);
+      memcpy(pre.frame, bb_out, r.len);
+    }
     if (!(r.service == CBD_SVC_WDS &&
-          ims_dad_hold_response(bb_channel, dst_port - CBQ_PORT_BASE, sdu, size, bb_out, r.len))) {
-      bb_vops_claim(r.service, bb_out, r.len);   // umi_vops=1: NAS 0x4E/0x4D TLV 0x21 0 -> 1
-      bb_push(bb_channel, bb_out, r.len);
+          ims_dad_hold_response(bb_channel, pdp_slot, sdu, size, bb_out, r.len))) {
+      if (!pre_install) {
+        bb_vops_claim(r.service, bb_out, r.len);   // umi_vops=1: NAS 0x4E/0x4D TLV 0x21 0 -> 1
+        bb_push(bb_channel, bb_out, r.len);
+      }
     }
     // A Start Network refused with a 3GPP / Mobile IP reason: the Packet Service Status indication Apple's baseband sends with
     // that reason, which CommCenter waits for (umi_bb_pending.h). The X55's own reason, family and status, nothing invented.
@@ -2346,6 +3046,14 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     bb_sim_answer(r, sdu, size);   // after the answer itself: bb_activation_indicate reuses bb_out
   }
   IOLockUnlock(bb_lock);
+  if (pre.install) {
+    const errno_t error = bb_pdp_ifaddr_add(bb_pdp_ifaces[pre.unit].ifp, pre.v6);
+    BB_LOG("pdp: 0x2d IPv6 address for pdp_ip%u installed before the reply (prefix %u): result %d\n",
+      pre.unit, pre.v6[16], error);
+    IOLockLock(bb_lock);
+    bb_push(pre.channel, pre.frame, pre.len);
+    IOLockUnlock(bb_lock);
+  }
   return 1;
 }
 
@@ -2428,8 +3136,8 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   struct ubp_entry late;
   while (ubp_expired(&bb_pending, bb_now_ms(), &late)) {
     BB_LOG("no answer from the X55 in %u ms: svc 0x%x msg 0x%x txn %u cid %u port 0x%x\n", UBP_ANSWER_MS, late.service, late.message,
-           late.txn, late.cid, late.port);
-    if (cbq_client_find(&bb_qmux, late.channel, late.service, late.cid) == (int)(late.port - CBQ_PORT_BASE))
+           late.txn, late.cid, late.logical_port);
+    if (cbq_client_find(&bb_qmux, late.channel, late.service, late.cid) == (int)(late.logical_port - CBQ_PORT_BASE))
       bb_answer_error(late.channel, late.service, late.cid, late.txn, late.message, UBP_ERR_INTERNAL, "X55 silent");
   }
   IOLockUnlock(bb_lock);
@@ -2462,9 +3170,12 @@ extern "C" void umi_bb_report(unsigned second)
   IOLockLock(bb_pdp_lock);
   for (uint32_t i = 0; i < CBP_INTERFACES; i++) {
     const bb_pdp_if &p = bb_pdp_ifaces[i];
-    if (p.families || p.tx || p.rx || p.dropped)
-      BB_LOG("pdp: %u s pdp_ip%u families %u blocked %u queued %u tx %llu rx %llu drop %llu\n",
-        second, i, p.families, p.blocked, p.queued, p.tx, p.rx, p.dropped);
+    if (p.families || p.tx || p.rx || p.dropped) {
+      uint32_t queued = 0;
+      if (p.ifp) (void)ifnet_get_sndq_len(p.ifp, &queued);
+      BB_LOG("pdp: %u s pdp_ip%u families %u blocked %u queued %u tx %llu rx %llu drop %llu out %llu in %llu\n",
+        second, i, p.families, p.blocked, queued, p.tx, p.rx, p.dropped, p.bytes_out, p.bytes_in);
+    }
   }
   IOLockUnlock(bb_pdp_lock);
   IOLockLock(bb_lock);

@@ -8,7 +8,7 @@
  * mdm_cc=1. The native AppleBaseband/CommCenter path itself does not need this shim.
  *
  * Leave MobileGestalt's ProductType/HWModelStr untouched (iPhone10,3/D22AP) so
- * AppleBasebandManager finds the matching Mav17 firmware directory cleanly.
+ * AppleBasebandManager finds the matching Mav20 firmware directory cleanly.
  * Interpose RegionInfo -> CH/A (for dual physical SIM policy), patch CommCenter's
  * GOT entry for GsmRadioPersonality::create(registry, hwModel, productType) to call
  * GsmRadioPersonality::create(registry, HardwareConfiguration=28, hwModel, productType)
@@ -28,6 +28,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dirent.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -305,36 +306,193 @@ my_create_trampoline(void)
 	);
 }
 
+
+/* Darwin 27.2: libBasebandManagerICE's CPMSModule asserts (ABM ASSERT fCPMSAgent) when
+ * +[CPMSAgent sharedCPMSAgent] is nil. Force the support methods on, and make
+ * +sharedCPMSAgent return a CPMSAgent instance even if its own once-block cached nil. */
+static BOOL cpms_supported_any(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	return YES;
+}
+static BOOL cpms_supported_client(id self, SEL _cmd, id client)
+{
+	(void)self; (void)_cmd; (void)client;
+	return YES;
+}
+static void (*cpms_orig_register)(id, SEL);
+static BOOL cpms_register_yes(id self, SEL _cmd)
+{
+	if (cpms_orig_register) cpms_orig_register(self, _cmd);
+	return YES;
+}
+static id (*cpms_orig_shared)(id, SEL);
+static id cpms_shared_fallback(id self, SEL _cmd)
+{
+	id a = cpms_orig_shared ? cpms_orig_shared(self, _cmd) : nil;
+	if (a == nil) {
+		a = class_createInstance((Class)self, 0);
+		if (a != nil) {
+			id r = ((id (*)(id, SEL))objc_msgSend)(a, sel_registerName("init"));
+			if (r != nil) a = r;
+		}
+		say_raw("hakios.commcenter: sharedCPMSAgent nil -> fallback CPMSAgent instance\n");
+	}
+	return a;
+}
+static void cpms_install_fallback(void)
+{
+	Class c = objc_getClass("CPMSAgent");
+	char buf[256];
+	Method m1 = nil, m2 = nil, m3 = nil, m4 = nil;
+	IMP i1 = NULL, i2 = NULL, i3 = NULL, i4 = NULL;
+	if (c == Nil) {
+		say_raw("hakios.commcenter: CPMSAgent class absent\n");
+		return;
+	}
+	m1 = class_getClassMethod(c, sel_registerName("isCPMSSupportedForAnyClient"));
+	m2 = class_getClassMethod(c, sel_registerName("isCPMSSupported"));
+	m3 = class_getClassMethod(c, sel_registerName("isCPMSSupportedForClient:"));
+	m4 = class_getClassMethod(c, sel_registerName("sharedCPMSAgent"));
+	if (m1) i1 = method_setImplementation(m1, (IMP)cpms_supported_any);
+	if (m2) i2 = method_setImplementation(m2, (IMP)cpms_supported_any);
+	if (m3) i3 = method_setImplementation(m3, (IMP)cpms_supported_client);
+	if (m4) {
+		cpms_orig_shared = (id (*)(id, SEL))method_getImplementation(m4);
+		i4 = method_setImplementation(m4, (IMP)cpms_shared_fallback);
+	}
+	{
+		Method mr = class_getInstanceMethod(c, sel_registerName("registerForNotifications"));
+		if (mr) cpms_orig_register = (void (*)(id, SEL))method_setImplementation(mr, (IMP)cpms_register_yes);
+	}
+	{
+		BOOL any = ((BOOL (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("isCPMSSupportedForAnyClient"));
+		id agent = ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedCPMSAgent"));
+		snprintf(buf, sizeof(buf),
+		    "hakios.commcenter: CPMSAgent class=%p m=%p/%p/%p/%p old=%p/%p/%p/%p any=%d agent=%p\n",
+		    (void *)c, (void *)m1, (void *)m2, (void *)m3, (void *)m4,
+		    (void *)i1, (void *)i2, (void *)i3, (void *)i4, (int)any, (void *)agent);
+		say_raw(buf);
+	}
+}
+
+/* iOS 27.2: capabilities::abs::shouldBoot() is the BootModule gate; returning 0 selects
+ * ABM's native fake-boot path (waits for bootstage/Baseband alive without BBUpdater/FDR). */
+static uint64_t
+shouldboot_adrp(uint32_t insn, uint64_t pc)
+{
+	int64_t imm = (int64_t)(((insn >> 5) & 0x7ffff) << 2 | ((insn >> 29) & 3));
+	if (imm & (1LL << 20)) imm -= (1LL << 21);
+	return (pc & ~0xfffULL) + ((uint64_t)imm << 12);
+}
+static void
+patch_should_boot(void)
+{
+	void *sym = dlsym(RTLD_DEFAULT, "_ZN12capabilities3abs10shouldBootEv");
+	if (sym == NULL) sym = dlsym(RTLD_DEFAULT, "__ZN12capabilities3abs10shouldBootEv");
+	if (sym == NULL) { say_raw("hakios.commcenter: shouldBoot symbol not found\n"); return; }
+	uint32_t *w = (uint32_t *)sym;
+	if ((w[0] & 0x9f00001f) != 0x90000008 || (w[1] & 0xff8003ff) != 0x91000108 ||
+	    w[2] != 0x38bfc108 || w[3] != 0x36000088 ||
+	    (w[4] & 0x9f00001f) != 0x90000008 || (w[5] & 0xffc003ff) != 0x39400100 ||
+	    w[6] != 0xd65f03c0) {
+		char b[140];
+		snprintf(b, sizeof(b), "hakios.commcenter: shouldBoot prologue mismatch: %08x %08x %08x %08x %08x %08x %08x\n",
+		    w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
+		say_raw(b);
+		return;
+	}
+	uint64_t page = shouldboot_adrp(w[4], (uint64_t)sym + 16);
+	uint64_t flag_addr = page + ((w[5] >> 10) & 0xfff);
+	bool orig = ((bool (*)(void))sym)();
+	uint64_t pg = flag_addr & ~0xfffULL;
+	kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)pg, 0x1000, FALSE,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		char b[128];
+		snprintf(b, sizeof(b), "hakios.commcenter: shouldBoot vm_protect(%p) failed (%d)\n",
+		    (void *)(uintptr_t)pg, kr);
+		say_raw(b);
+		return;
+	}
+	*(volatile uint8_t *)(uintptr_t)flag_addr = 0;
+	__sync_synchronize();
+	char b[160];
+	snprintf(b, sizeof(b), "hakios.commcenter: shouldBoot %d -> 0 (fake boot), sym=%p flag=%p\n",
+	    orig ? 1 : 0, sym, (void *)(uintptr_t)flag_addr);
+	say_raw(b);
+}
+
+static void
+cap_make_writable(uintptr_t addr)
+{
+	vm_address_t page = (vm_address_t)addr & ~(vm_address_t)(vm_page_size - 1);
+	vm_address_t end = (vm_address_t)(addr + 1);
+	vm_address_t last = (end - 1) & ~(vm_address_t)(vm_page_size - 1);
+	for (vm_address_t p = page; p <= last; p += (vm_address_t)vm_page_size) {
+		kern_return_t kr = vm_protect(mach_task_self(), p, (vm_size_t)vm_page_size, FALSE,
+		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+		if (kr != KERN_SUCCESS) {
+			char b[128];
+			snprintf(b, sizeof(b), "hakios.commcenter: vm_protect(%p) failed (%d)\n",
+			    (void *)(uintptr_t)p, kr);
+			say_raw(b);
+		}
+	}
+}
+
+static void
+cap_spoof_bool(const char *sym, size_t res_off, size_t flag_off, const char *name, int enable)
+{
+	void *fn = dlsym(RTLD_DEFAULT, sym);
+	if (fn == NULL) {
+		char b[160];
+		snprintf(b, sizeof(b), "hakios.commcenter: %s symbol missing\n", name);
+		say_raw(b);
+		return;
+	}
+	int before = ((int (*)(void))fn)();
+	if (enable) {
+		uint8_t *res = (uint8_t *)fn + res_off;
+		uint8_t *flag = (uint8_t *)fn + flag_off;
+		cap_make_writable((uintptr_t)res);
+		cap_make_writable((uintptr_t)flag);
+		*res = 1;
+		__sync_synchronize();
+		*flag = 1;
+		__sync_synchronize();
+	}
+	int after = ((int (*)(void))fn)();
+	char b[192];
+	snprintf(b, sizeof(b), "hakios.commcenter: %s %d -> %d\n", name, before, after);
+	say_raw(b);
+}
+
+static void
+cap_log_bool(const char *sym, const char *name)
+{
+	void *fn = dlsym(RTLD_DEFAULT, sym);
+	if (fn == NULL) {
+		char b[160];
+		snprintf(b, sizeof(b), "hakios.commcenter: %s symbol missing\n", name);
+		say_raw(b);
+		return;
+	}
+	int v = ((int (*)(void))fn)();
+	char b[160];
+	snprintf(b, sizeof(b), "hakios.commcenter: %s %d\n", name, v);
+	say_raw(b);
+}
+
 __attribute__((constructor)) static void
 hook_personality_create(void)
 {
-	const struct mach_header_64 *header = NULL;
-
+	patch_should_boot();
+	cpms_install_fallback();
 	if (dualsim_level() < 1) {
 		say_raw("hakios.commcenter: off (dualsim=1 with mdm_cc=1 turns it on)\n");
 		return;
 	}
-	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-		const struct mach_header *cand = _dyld_get_image_header(i);
-		if (cand != NULL && cand->filetype == MH_EXECUTE) {
-			header = (const struct mach_header_64 *)cand;
-			break;
-		}
-	}
-	if (header == NULL || header->magic != MH_MAGIC_64) {
-		say_raw("hakios.commcenter: no MH_EXECUTE header\n");
-		return;
-	}
-	cc_base = (uintptr_t)header;
-
-	size_t cache_len = 0;
-	const void *cache_base = _dyld_get_shared_cache_range(&cache_len);
-	if (cache_base == NULL || cache_len == 0) {
-		say_raw("hakios.commcenter: no dyld shared cache\n");
-		return;
-	}
-	dsc_slide = (uintptr_t)cache_base - CACHE_BASE;
-
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_sigaction = report_fault;
@@ -343,51 +501,18 @@ hook_personality_create(void)
 	sigaction(SIGSEGV, &sa, NULL);
 	sigaction(SIGBUS, &sa, NULL);
 
-	uintptr_t orig_create = CC_CREATE_3ARG_VA + dsc_slide;
-	real_create_with_hw = (void *)(CC_CREATE_4ARG_VA + dsc_slide);
-
-	uintptr_t *slot = (uintptr_t *)(cc_base + CC_PERSONALITY_CREATE_GOT_OFF);
-	if (*slot != orig_create) {
-		char buf[128];
-		snprintf(buf, sizeof(buf),
-		    "hakios.commcenter: GOT %#lx holds %#lx, expected %#lx; left alone\n",
-		    (unsigned long)(uintptr_t)slot, (unsigned long)*slot, (unsigned long)orig_create);
-		say_raw(buf);
-		return;
-	}
-
-	vm_address_t page = (vm_address_t)slot & ~(vm_address_t)(vm_page_size - 1);
-	kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, FALSE,
-	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-	if (kr != KERN_SUCCESS) {
-		char buf[96];
-		snprintf(buf, sizeof(buf), "hakios.commcenter: vm_protect rw failed (%d)\n", kr);
-		say_raw(buf);
-		return;
-	}
-	*slot = (uintptr_t)&my_create_trampoline;
-
-	uintptr_t *hw_slot = (uintptr_t *)(cc_base + CC_PERSONALITY_GET_HW_GOT_OFF);
-	vm_address_t hw_page = (vm_address_t)hw_slot & ~(vm_address_t)(vm_page_size - 1);
-	bool hw_separate_page = (hw_page != page);
-	bool hw_hooked = false;
-
-	if (*hw_slot >= (uintptr_t)cache_base && *hw_slot < (uintptr_t)cache_base + cache_len) {
-		if (!hw_separate_page || vm_protect(mach_task_self(), hw_page, vm_page_size, FALSE,
-		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
-			real_get_hw_config = (const char *(*)(void *))*hw_slot;
-			*hw_slot = (uintptr_t)&my_get_device_hw_config;
-			hw_hooked = true;
-			if (hw_separate_page) {
-				(void)vm_protect(mach_task_self(), hw_page, vm_page_size, FALSE, VM_PROT_READ);
-			}
-		}
-	}
-
-	(void)vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ);
-	say_raw(hw_hooked
-	    ? "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28, getDeviceHardwareConfiguration -> D22\n"
-	    : "hakios.commcenter: hooked GsmRadioPersonality::create -> hwConfig=28 (hwConfig getter left alone)\n");
+	/* iOS 27.2: GsmRadioPersonality moved behind the capabilities::ct table
+	 * (libTelephonyCapabilities).  A Chinese iPhone with two physical SIM slots is
+	 * selected by supportsDualPhysicalSIM()/supportsGemini(); the X55/Mav20
+	 * itself already exposes two UIM slots.  Force the two caches true unless the
+	 * live product already says so, and log the otherwise-unseen values. */
+	cap_spoof_bool("_ZN12capabilities2ct23supportsDualPhysicalSIMEv", 0x1fd4e6faUL, 0x1fd4ec0cUL,
+	    "supportsDualPhysicalSIM", 1);
+	cap_spoof_bool("_ZN12capabilities2ct14supportsGeminiEv", 0x1fd6d0c4UL, 0x1fd6d5ecUL,
+	    "supportsGemini", 1);
+	cap_log_bool("_ZN12capabilities2ct10supports5GEv", "supports5G");
+	cap_log_bool("_ZN12capabilities2ct42supportsDualSIMSingleStackWithCrossMappingEv",
+	    "supportsDualSIMSingleStackWithCrossMapping");
 }
 
 /* --- a stable, predictable label identity per slot ------------------------------------------

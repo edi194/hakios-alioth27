@@ -59,6 +59,7 @@ extern void hakios_mpss_quiesce(void);
 extern void alioth_mdm_quiesce(void);
 extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
+extern void hakios_nfc_quiesce(void);
 extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
@@ -630,6 +631,7 @@ loader_return(void)
 	alioth_mdm_quiesce();          /* nor the external SDX55M on PCIe2 (PERST held, SMMU restored) */
 	hakios_ddr_quiesce();          /* and the vote for the memory's bandwidth taken away */
 	hakios_haptic_quiesce();       /* the vibration motor's chip back into reset, if it was let out */
+	hakios_nfc_quiesce();          /* the NFC chip switched off, if it was switched on */
 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */

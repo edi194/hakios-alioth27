@@ -167,7 +167,7 @@ config TORCH
 	default y
 	select QCOM_SPMI
 	help
-	  The PMIC's flash LED module as a torch Darwin switches (board/torch.c, torch=).
+	  The PMIC's flash LED module (PM8350C or PM8150L) as a torch Darwin switches (board/torch.c, torch=).
 
 endmenu
 
@@ -284,7 +284,14 @@ config HAPTIC
 	default y
 	select QCOM_TLMM
 	help
-	  The haptic driver chip on I2C and the motor Darwin plays (board/haptic.c, haptic=).
+	  The haptic driver chip on I2C (Awinic AW86927 or AW8697) and the motor Darwin plays (board/haptic.c, haptic=).
+
+config NFC_SN100U
+	bool "The NFC controller (NXP SN100U on I2C)"
+	default y
+	select QCOM_TLMM
+	help
+	  The NFC controller on I2C and the reader /dev/hakios-nfc (board/nfc.c, nfc=).
 
 config IMU_LSM6DSO
 	bool "An LSM6DSO or BMI160 accelerometer on I2C: the phone's orientation"

@@ -37,6 +37,8 @@ the two the same. What each key means is in `arch/arm64/boot/dts/_template/soc.d
 | `bluetooth-qca6390` | `pins { }`; `clocks { }`; `rpmh { }` | `bt-qca6390 { }`: `serial-engine`, `wrapper` | `bt=-1 looks; bt=1 identifies the controller; bt=2 is Bluetooth for Darwin` |
 | `modem-sdx55` | `pins { }`; `clocks { }`; `spmi { }`; `rpmh { }`; `smmu { }`: `modem-stream` | nothing | `mdm_step=1..6 (looks and boots the external SDX55M); mdm_cc=1 with dt_baseband=1 is native CommCenter` |
 | `slpi` | `rpmh { }`; `ipc { }`; `smmu { }`: `sensor-stream` | `slpi { }`: `firmware`, `memory`, `memory-size` | `slpi=1 sensors=1` |
+| `haptic-aw8697` | `pins { }` | `haptic { }`: `sda`, `scl`, `reset`, `interrupt`, `f0-calibration` | `haptic=N` |
+| `torch-pm8150l` | `spmi { }`: `channels` | `torch { }`: `flash`, `alarm` | `torch=1 looks; torch=3 is the light for Darwin` |
 
 The brightness (`backlight { }`), the thermal floors (`thermal { }`), the PMIC's clock (`rtc { }`, which
 needs `spmi { }` in the SoC file) and the partition that may be written (`storage { }`) are not

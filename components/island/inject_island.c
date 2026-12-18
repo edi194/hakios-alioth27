@@ -217,13 +217,13 @@ draw_black(void)
 /*
  * Where and how large: SpringBoardUIServices' -[SBUISystemApertureLayoutMetrics sensorRegionSize] (the idle pill, and
  * what the compact and minimal sizes are made from) and -[... _minimumScreenEdgeInset] (its distance from the top), both
- * by the artwork subtype: an unknown one -- this phone's identity, 1792 -- gets 94.67 x 36.67 points 11.33 below the
- * top, an iPhone 14 Pro's island on a screen of 414 x 896 points. This phone's camera is a round hole much nearer the
- * top. The pill is given in the panel's pixels (1080 x 2400, onto which the 414 x 896 points are stretched): boot-arg
+ * by the artwork subtype: an unknown one -- this phone's identity, 2532 -- gets the notched-phone metrics, while
+ * this phone's camera is a round hole much nearer the top. The pill is given in the panel's pixels (1080 x 2400,
+ * onto which the D53gAP identity's 390 x 844 points are stretched): boot-arg
  * island_px=TOP,WIDTH,HEIGHT, default 8,230,88, round a hole whose centre is some 52 pixels down.
  */
 static double island_top = 8, island_width = 230, island_height = 88;
-static double points_x = 414.0 / 1080.0, points_y = 896.0 / 2400.0;
+static double points_x = 390.0 / 1080.0, points_y = 844.0 / 2400.0;
 
 static CGSize
 our_sensor_region_size(id self, SEL _cmd)

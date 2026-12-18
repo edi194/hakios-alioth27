@@ -8,16 +8,16 @@
 # usage:
 #   tools/pull-modem-fw.sh pull [OUT_DIR]       pull from Android over adb (requires Magisk su)
 #   tools/pull-modem-fw.sh unpack-baseband IPSW [OUT_DIR]
-#                                               extract Apple's Mav17 baseband firmware
-#                                               (Firmware/Mav17-*.bbfw inside the iPhone IPSW)
+#                                               extract Apple's Mav20 baseband firmware
+#                                               (Firmware/Mav20-*.bbfw inside the iPhone IPSW)
 #   OUT_DIR defaults to firmware/${BOARD:-alioth}/modem
 #
 # Layout (consumed by darwin/tools/mkimage26.py SDX55_FW=OUT_DIR, staged into the system
-# image's /fw/sdx55m, /fw/mdm and /usr/local/standalone/firmware/Baseband/Mav17):
+# image's /fw/sdx55m, /fw/mdm and /usr/local/standalone/firmware/Baseband/Mav20):
 #   sdx55m/   Android /vendor/firmware_mnt/image/sdx55m (sbl1.mbn, multi_image.mbn, ...)
 #   parts/    mdm1m9kefs{1,2,3}, mdmddr, msadp (mdm1m9kefs* = EFS, private)
 #   mdm/      Android /vendor/firmware_mnt/image/modem_pr and *.jsn, TFTP /readonly/
-#   baseband/Mav17/   Apple Mav17 firmware (.mbn + Info.plist) from the iOS IPSW
+#   baseband/Mav20/   Apple Mav20 firmware (.mbn + Info.plist) from the iOS IPSW
 #   sahara.txt        the SDX55 Sahara image table (from tools/sdx55m-sahara.txt)
 set -euo pipefail
 RN=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -125,28 +125,28 @@ unpack_baseband() {
 	command -v unzip >/dev/null 2>&1 || die "unzip is needed to read the IPSW"
 	local tmp bbfw plist
 	tmp=$(mktemp -d)
-	tbbfw=$(unzip -Z1 "$IPSW" 'Firmware/Mav17-*.bbfw' 2>/dev/null | head -1 || true)
-	plist=$(unzip -Z1 "$IPSW" 'Firmware/Mav17-*.plist' 2>/dev/null | head -1 || true)
-	[ -n "$bbfw" ] || { rm -rf "$tmp"; die "no Firmware/Mav17-*.bbfw in $IPSW (an iOS 27.x IPSW still ships Mav17)"; }
-	unzip -p "$IPSW" "$bbfw" > "$tmp/Mav17.bbfw"
-	[ -z "$plist" ] || unzip -p "$IPSW" "$plist" > "$tmp/Mav17.plist"
-	mkdir -p "$OUT/baseband/Mav17"
-	python3 - "$tmp" "$OUT/baseband/Mav17" <<'EOF'
+	bbfw=$(unzip -Z1 "$IPSW" 'Firmware/Mav20-*.bbfw' 2>/dev/null | head -1 || true)
+	plist=$(unzip -Z1 "$IPSW" 'Firmware/Mav20-*.plist' 2>/dev/null | head -1 || true)
+	[ -n "$bbfw" ] || { rm -rf "$tmp"; die "no Firmware/Mav20-*.bbfw in $IPSW (e.g. iPhone13,2_27.2_24B119_Restore.ipsw)"; }
+	unzip -p "$IPSW" "$bbfw" > "$tmp/Mav20.bbfw"
+	[ -z "$plist" ] || unzip -p "$IPSW" "$plist" > "$tmp/Mav20.plist"
+	mkdir -p "$OUT/baseband/Mav20"
+	python3 - "$tmp" "$OUT/baseband/Mav20" <<'EOF'
 import os, shutil, sys, zipfile
 tmp, dst = sys.argv[1], sys.argv[2]
-z = zipfile.ZipFile(os.path.join(tmp, 'Mav17.bbfw'))
+z = zipfile.ZipFile(os.path.join(tmp, 'Mav20.bbfw'))
 z.extractall(dst)
-plist = os.path.join(tmp, 'Mav17.plist')
+plist = os.path.join(tmp, 'Mav20.plist')
 if os.path.isfile(plist) and not os.path.isfile(os.path.join(dst, 'Info.plist')):
     shutil.copy2(plist, os.path.join(dst, 'Info.plist'))
-print(f'  unpacked {len(z.namelist())} Mav17 images -> {dst}')
+print(f'  unpacked {len(z.namelist())} Mav20 images -> {dst}')
 EOF
 	local f
-	for f in "$OUT/baseband/Mav17"/*; do [ -f "$f" ] && chmod 600 "$f"; done
-	[ -f "$OUT/baseband/Mav17/Info.plist" ] || { rm -rf "$tmp"; die "Mav17 has no Info.plist after unpack"; }
-	ls "$OUT/baseband/Mav17"/*.mbn >/dev/null 2>&1 || { rm -rf "$tmp"; die "Mav17 has no .mbn images after unpack"; }
+	for f in "$OUT/baseband/Mav20"/*; do [ -f "$f" ] && chmod 600 "$f"; done
+	[ -f "$OUT/baseband/Mav20/Info.plist" ] || { rm -rf "$tmp"; die "Mav20 has no Info.plist after unpack"; }
+	ls "$OUT/baseband/Mav20"/*.mbn >/dev/null 2>&1 || { rm -rf "$tmp"; die "Mav20 has no .mbn images after unpack"; }
 	rm -rf "$tmp"
-	echo "pull-modem-fw: Mav17 baseband firmware -> $OUT/baseband/Mav17"
+	echo "pull-modem-fw: Mav20 baseband firmware -> $OUT/baseband/Mav20"
 }
 
 case "$ACTION" in

@@ -50,8 +50,9 @@ say(const char *format, ...)
 	if (fd >= 0) {
 		write(fd, line, (size_t)n);
 		close(fd);
+	} else {
+		write(2, line, (size_t)n);      /* (not both: the console is where stderr goes too, so each line came twice) */
 	}
-	write(2, line, (size_t)n);
 }
 
 /* POST the bytes to sapd and wait for the signature; a straight line, so it blocks on the reply */

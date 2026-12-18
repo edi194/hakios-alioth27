@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660", "slpi", "modem-sdx55";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660", "slpi", "modem-sdx55", "haptic-aw8697", "torch-pm8150l", "nfc-sn100u";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -23,7 +23,7 @@
 		max = <2047>;
 		restore = <307>;
 		bytes = <2>;
-		byte-order = "lsb-first";
+		byte-order = "msb-first";        // mi,mdss-dsi-bl-dcs-big-endian-type: DCS 0x51 high byte first
 	};
 
 	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the peripheral's
@@ -54,6 +54,19 @@
 		coordinates = <1079 2399>;      // the panel's pixels: the tree's display-coords are 8x these
 	};
 
+	// The NFC controller: an NXP SN100U (Android's nq-nci, NCI over I2C) at 0x28 on the I2C bus on
+	// GPIO 4 and 5 (qup1), VEN GPIO 83, FIRM GPIO 110, IRQ GPIO 111, clock request GPIO 7 -- from the
+	// phone's own device tree (nq@28) and the 16.5 port's driver (bsd/dev/hakios.nfc.c).
+	nfc {
+		sda = <4>;
+		scl = <5>;
+		ven = <83>;
+		firm = <110>;
+		interrupt = <111>;
+		clkreq = <7>;
+		address = <0x28>;
+	};
+
 	// The audio DSP, for the feature "adsp": its reserved memory is from the tree (pil_adsp_region@8bb00000); the
 	// directory with this phone's adsp.mdt and its parts is yours to name (arch/arm64/boot/dts/_template/board.dts).
 	// adsp {
@@ -79,6 +92,25 @@
 	rtc {
 		peripheral = <0x060>;
 		name = "the PM8150's RTC";
+	};
+
+	// The vibration motor's chip, for the feature "haptic-aw8697": an Awinic AW8697 on QUP11 I2C
+	// (qupv3_se11_i2c at 0xa8c000: GPIO60 data, GPIO61 clock, address 0x5a), reset GPIO130, interrupt
+	// GPIO129, from the phone's tree (aw8697_haptic@5A) and the 16.5 port's UMI path. The trim is this
+	// motor's f0 calibration from Android's sysfs (aw8697-reg.txt: reg:0x5b=0x00; override with haptic_trim=).
+	haptic {
+		sda = <60>;
+		scl = <61>;
+		reset = <130>;
+		interrupt = <129>;
+		f0-calibration = <0x00>;
+	};
+
+	// The flashlight, for the feature "torch-pm8150l": the PM8150L's flash LED module (SID 5,
+	// 0xd300) and its temperature alarm (SID 4, 0x2400), each SPMI slave << 8 | the high byte.
+	torch {
+		flash = <0x5d3>;
+		alarm = <0x424>;
 	};
 
 	// The GPU: an Adreno 650 (qcom,chipid 0x6050002; speed bin 2 on this phone, so 305 to 670 MHz), from the phone's
@@ -120,7 +152,7 @@
 	// AP2MDM_STATUS 56, AP2MDM_ERRFATAL 57, PERST 85, CLKREQ 86, WAKE 87), MHI channels and SMMU stream 0x1d01
 	// (soc.dtsi smmu modem-stream) are the port's fixed alioth addresses. Off unless a boot-arg starts it:
 	// mdm_step=1..6 with the staged firmware (fw/sdx55m, never in a shared image), or mdm_cc=1 + dt_baseband=1
-	// for the native CommCenter/AppleBaseband bridge with Mav17 baseband firmware and the CommCenter job.
+	// for the native CommCenter/AppleBaseband bridge with Mav20 baseband firmware and the CommCenter job.
 	// The panel's readout is command-mode: display-scan follows its tearing-effect counters on INTF1, and
 	// screen { } gives the firmware's framebuffer reservation (cont_splash_region, 0x9c000000 + 0x2300000)
 	// for frames shown by address (fb_flip/fb_scanout, MiniIOMobileFramebuffer.cpp).
@@ -158,6 +190,6 @@
 	boot {
 		fastboot-product = "alioth";
 		cpus = <7>;                      // core 0 stays with the resident loader (7 cores = 3 small + 4 big)
-		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "bt=2", "touchscreen=1", "fb_hz=120", "gpu_fair_ms=8", "slpi=1", "sensors=1";
+		bootargs = "gpu=1", "metal=1", "cpufreq=1", "cpu_gov=0", "buttons=1", "battery=1", "wifi=1", "bt=2", "touchscreen=1", "fb_hz=120", "gpu_fair_ms=8", "slpi=1", "sensors=1", "backlight=2", "haptic=5", "torch=3";
 	};
 };

@@ -269,6 +269,7 @@ def selection(minimal):
             elif rel.startswith('private/var/'):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+                    rel.startswith('System/Library/Carrier Bundles/') or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and not DSU and flash_resource(sel, rel)):
                 chosen.append((rel, full))
@@ -284,6 +285,40 @@ def selection(minimal):
                 if not rel.startswith(skip):
                     chosen.append((prefix + rel, full))
     return chosen
+
+
+# The IPSW's audio tunings are its own phone's (N104, iPhone12,1). The loader's product identity can name
+# another iPhone model (D53g/D53p in the modem port): VirtualAudio looks for <model>/VAD/<model>_actuator_general
+# and <model>/Haptics/hapticengineconfig.plist. Without them audiomxd starts no haptic VAD/server and
+# CoreHaptics fails to create an engine (4099). Alias N104's tunings under those short model names.
+TUNINGS_ALIASES = {'D53g': 'N104', 'D53p': 'N104'}
+
+
+def model_tunings_aliases():
+    made = 0
+    root = os.path.join(WORK, 'Library/Audio/Tunings')
+    for model, src_model in TUNINGS_ALIASES.items():
+        src, dst = os.path.join(root, src_model), os.path.join(root, model)
+        if not os.path.isdir(src) or os.path.exists(dst):
+            continue
+        old_lower, new_lower = src_model.lower().encode(), model.lower().encode()
+        old_model, new_model = src_model.encode(), model.encode()
+        for dp, dn, fns in os.walk(src):
+            rel = os.path.relpath(dp, src)
+            out_dir = dst if rel == '.' else os.path.join(dst, rel)
+            os.makedirs(out_dir, exist_ok=True)
+            for fn in fns:
+                full = os.path.join(dp, fn)
+                out = os.path.join(out_dir, fn.replace(src_model.lower(), model.lower()))
+                if os.path.islink(full):
+                    os.symlink(os.readlink(full).replace(src_model.lower(), model.lower()), out)
+                else:
+                    data = open(full, 'rb').read().replace(old_lower, new_lower).replace(old_model, new_model)
+                    with open(out, 'wb') as f:
+                        f.write(data)
+                    shutil.copymode(full, out)
+                made += 1
+    return made
 
 
 def english_lprojs():
@@ -380,9 +415,9 @@ def wallpaper_identifier(name):
     raise SystemExit(f"WALLPAPER={name}: one of {', '.join(STRIPE)}")
 
 
-# The screen class the window server draws (MiniIOMobileFramebuffer: 1125 x 2436, an iPhone X's), and the one the
-# IPSW's own wallpapers are made for (iPhone12,1: 828 x 1792)
-SCREEN_CLASS = '375w-812h@3x~iphone'
+# The screen class the window server draws (D53gAP / iPhone13,2: 1170 x 2532 @3x, 390 x 844 points), and the one
+# the iPhone12,1 IPSW's own wallpapers are made for (414 x 896 points @2x)
+SCREEN_CLASS = '390w-844h@3x~iphone'
 IPSW_CLASS = '414w-896h@2x~iphone'
 
 
@@ -524,11 +559,11 @@ def sdx55_modem_firmware():
         sdx55m/      the phone's /vendor/firmware_mnt/image/sdx55m files (sbl1.mbn ...)
         parts/       mdm1m9kefs1.img, ... (EFS/DDR/MSADP; holds the IMEI -- never commit)
         mdm/         TFTP /readonly/firmware/image files (modem_pr, *.jsn), direct/hashed
-        baseband/Mav17/   Apple's baseband firmware extracted from the iOS IPSW (.bbfw unpacked)
+        baseband/Mav20/   Apple's baseband firmware extracted from the iOS IPSW (.bbfw unpacked)
         sahara.txt   default: tools/sdx55m-sahara.txt
 
     Each goes into the system image's /fw/sdx55m, /fw/mdm (the kernel reads it from the ramdisk
-    via hakios_image_file()) and /usr/local/standalone/firmware/Baseband/Mav17 (+ the preboot
+    via hakios_image_file()) and /usr/local/standalone/firmware/Baseband/Mav20 (+ the preboot
     manifest-hash alias BBUpdater checks). Nothing here is published or committed.
     """
     src = os.environ.get('SDX55_FW')
@@ -568,24 +603,24 @@ def sdx55_modem_firmware():
         shutil.copytree(mdm, mdst, dirs_exist_ok=True)
         mdm_count = sum(len(f) for _, _, f in os.walk(mdst))
     print(f'mkimage26: SDX55M modem firmware /fw/sdx55m ({count} files) and /fw/mdm ({mdm_count} files)')
-    bb = os.environ.get('BASEBAND_FW') or os.path.join(src, 'baseband', 'Mav17')
+    bb = os.environ.get('BASEBAND_FW') or os.path.join(src, 'baseband', 'Mav20')
     if not os.path.isdir(bb):
         if os.environ.get('MODEM') == '1':
-            print(f'mkimage26: no Mav17 baseband firmware in {bb}; CommCenter/ABM needs it (pull-modem-fw.sh unpack-baseband)', file=sys.stderr)
+            print(f'mkimage26: no Mav20 baseband firmware in {bb}; CommCenter/ABM needs it (pull-modem-fw.sh unpack-baseband)', file=sys.stderr)
         return
     if not os.path.isfile(os.path.join(bb, 'Info.plist')) or not any(n.endswith('.mbn') for n in os.listdir(bb)):
-        raise SystemExit(f'mkimage26: {bb} lacks Info.plist or .mbn images (Mav17; BBUpdater would declare the baseband dead)')
-    bdst = os.path.join(WORK, 'usr/local/standalone/firmware/Baseband/Mav17')
+        raise SystemExit(f'mkimage26: {bb} lacks Info.plist or .mbn images (Mav20; BBUpdater would declare the baseband dead)')
+    bdst = os.path.join(WORK, 'usr/local/standalone/firmware/Baseband/Mav20')
     os.makedirs(bdst, exist_ok=True)
     for name in sorted(os.listdir(bb)):
         p = os.path.join(bb, name)
         if os.path.isfile(p):
             shutil.copy2(p, os.path.join(bdst, name))
-    # BBUpdater also checks /private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav17;
+    # BBUpdater also checks /private/preboot/<boot-manifest-hash>/usr/local/standalone/firmware/Baseband/Mav20;
     # the loader reports the fixed 48-byte "redwood" hash (arch/arm64/boot/src/unit.c, old alioth port).
     bb_hash = '726564776F6F64' + '0' * 82
     bb_hash_lc = bb_hash.lower()
-    pdst = os.path.join(WORK, 'private/preboot', bb_hash, 'usr/local/standalone/firmware/Baseband/Mav17')
+    pdst = os.path.join(WORK, 'private/preboot', bb_hash, 'usr/local/standalone/firmware/Baseband/Mav20')
     os.makedirs(pdst, exist_ok=True)
     for name in sorted(os.listdir(bdst)):
         s, d = os.path.join(bdst, name), os.path.join(pdst, name)
@@ -598,7 +633,7 @@ def sdx55_modem_firmware():
         link = os.path.join(WORK, 'private/preboot', bb_hash_lc)
         if not os.path.lexists(link):
             os.symlink(bb_hash, link)
-    print(f'mkimage26: Mav17 baseband firmware as /usr/local/standalone/firmware/Baseband/Mav17 ({len(os.listdir(bdst))} files)')
+    print(f'mkimage26: Mav20 baseband firmware as /usr/local/standalone/firmware/Baseband/Mav20 ({len(os.listdir(bdst))} files)')
 
 
 def angels_placed():
@@ -671,6 +706,9 @@ def main():
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
     lprojs = english_lprojs()
+    aliased = model_tunings_aliases()
+    if aliased:
+        print(f'mkimage26: {aliased} audio tunings aliased as {", ".join(sorted(TUNINGS_ALIASES))}')
     # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
     # image on the flash is the one it was made under, as Darwin makes it again after an update and not otherwise
     # (init/var_store.c, launchservices_settle; init/init.c for a data volume on the flash)

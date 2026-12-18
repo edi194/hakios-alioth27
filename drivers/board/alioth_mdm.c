@@ -112,21 +112,26 @@ root_fw_file(const char *name, uint64_t *size)
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
 	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
-	    attributes.va_data_size > (64u << 20)) {
+	    attributes.va_data_size > (128u << 20)) {
 		vnode_put(vnode);
 		return NULL;
 	}
-	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
-	if (data == NULL) {
+	{
+		vm_size_t bytes = round_page((vm_size_t)attributes.va_data_size);
+		vm_offset_t memory = 0;
+
+		if (kmem_alloc(kernel_map, &memory, bytes, KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			vnode_put(vnode);
+			return NULL;
+		}
+		data = (uint8_t *)memory;
+		error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
+		    vfs_context_ucred(context), &left, vfs_context_proc(context));
 		vnode_put(vnode);
-		return NULL;
-	}
-	error = vn_rdwr(UIO_READ, vnode, (caddr_t)data, (int)attributes.va_data_size, 0, UIO_SYSSPACE, 0,
-	    vfs_context_ucred(context), &left, vfs_context_proc(context));
-	vnode_put(vnode);
-	if (error != 0 || left != 0) {
-		kfree_data(data, attributes.va_data_size);
-		return NULL;
+		if (error != 0 || left != 0) {
+			kmem_free(kernel_map, memory, bytes);
+			return NULL;
+		}
 	}
 	*size = attributes.va_data_size;
 	return data;
@@ -227,6 +232,7 @@ static uint32_t mdm_step, mdm_keep = 1, bar_size;
 static bool mdm_cc;
 static volatile int mdm_link_state;
 static volatile uint32_t mdm_wake_seq, mdm_restart_req, mdm_restart_count;
+static uint32_t mdm_auto_restart_ms;
 static uint32_t mdm_modem_node = 2;
 static bool mdm_hello_heard, mcfg_dig_done;
 static volatile bool mdm_quiescing;
@@ -1299,10 +1305,22 @@ hakios_mdm_dma_allocate(size_t size, uint64_t *iova, void **bytes, uint64_t *phy
 	return 0;
 }
 
+static bool mhi_ffff_logged;
 static uint32_t
 mhi_read(__unused void *context, uint32_t offset)
 {
-	return offset < bar_size && !(offset & 3) ? rd(bar + offset) : UINT32_MAX;
+	uint32_t v = offset < bar_size && !(offset & 3) ? rd(bar + offset) : UINT32_MAX;
+
+	if (v == UINT32_MAX && offset == 0x48 && !mhi_ffff_logged) {
+		mhi_ffff_logged = true;
+		say("mdm: MHI: MHISTATUS all ones: again %#x %#x %#x; MHICTRL %#x MHIVER %#x\n",
+		    rd(bar + 0x48), rd(bar + 0x48), rd(bar + 0x48), rd(bar + 0x38), rd(bar + 0x08));
+		say("mdm: MHI: at fault: link %#x LTSSM %#x; conf %#x/%#x/%#x\n",
+		    rd(dbi + 0x80), rd(parf + 0x24), rd(conf), rd(conf + 4), rd(conf + 8));
+		say("mdm: MHI: at fault: pins status %d errfatal %d\n",
+		    gpio_in(GPIO_MDM2AP_STATUS), gpio_in(GPIO_MDM2AP_ERRFATAL));
+	}
+	return v;
 }
 
 static void
@@ -3680,7 +3698,7 @@ efs_packet(const uint8_t *p, uint32_t length)
 
 #define IPHW_TO_DEVICE          100u
 #define IPHW_FROM_DEVICE        101u
-#define IPHW_ELEMENTS           32u
+#define IPHW_ELEMENTS           128u
 #define IPHW_PACKET             32768u
 
 static bool iphw_open, iphw_tx_open, iphw_rx_open;
@@ -4794,6 +4812,11 @@ step_cc(void)
 			say("mdm: cc: IP_HW0 deferred (err %d); retry scheduled\n", derr);
 		}
 	}
+	if (mhi.poisoned || mdm_quiescing) {
+		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+		umi_bb_modem_lost();
+		return false;
+	}
 	cc_dsd_settings_client(ans, sizeof(ans));
 	cc_dsd_arm(ans, sizeof(ans));
 
@@ -5222,7 +5245,9 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 			break;
 		}
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
-		say("mdm: cc: waiting for restart request (restarts %u/4)\n", mdm_restart_count);
+		say("mdm: cc: waiting for restart request (restarts %u/4%s)\n", mdm_restart_count,
+		    mdm_auto_restart_ms ? ", auto-restart armed" : "");
+		uint32_t waited_ms = 0;
 		while (!mdm_quiescing && __atomic_load_n(&mdm_restart_req, __ATOMIC_ACQUIRE) == 0) {
 			uint32_t wake_before = os_atomic_load(&mdm_wake_seq, relaxed);
 
@@ -5231,6 +5256,12 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 				clear_wait(current_thread(), THREAD_AWAKENED);
 			} else {
 				(void)thread_block(THREAD_CONTINUE_NULL);
+			}
+			waited_ms += 1000;
+			if (mdm_auto_restart_ms && waited_ms >= mdm_auto_restart_ms) {
+				say("mdm: cc: no ABM restart request after %u ms; requesting restart\n", waited_ms);
+				__atomic_store_n(&mdm_restart_req, 1, __ATOMIC_RELEASE);
+				break;
 			}
 		}
 		if (mdm_quiescing) {
@@ -5268,6 +5299,7 @@ alioth_mdm_init(void)
 		mdm_step = 6;
 	}
 	PE_parse_boot_argn("mdm_keep", &mdm_keep, sizeof(mdm_keep));
+	PE_parse_boot_argn("mdm_auto_restart_ms", &mdm_auto_restart_ms, sizeof(mdm_auto_restart_ms));
 	if (mdm_cc) {
 		umi_bb_publish();
 	}

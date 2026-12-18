@@ -14,7 +14,7 @@ Home screen on the phone (1080x2400 panel), drawn by the Adreno 650 through Arct
 
 <img src="docs/alioth27-home-battery.png" width="360" alt="iOS 27.2 home screen on alioth (Adreno 650, Metal)">
 
-## Hardware support (2026-12-17)
+## Hardware support (2026-12-18)
 
 What this alioth port actually enables today. A driver existing for another HakiOS phone does not mean it is
 wired up here.
@@ -28,6 +28,7 @@ wired up here.
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
 | 🎆 GPU | Adreno 650 through Arcturus Engine with demand clock scaling (305 MHz idle, `490 MHz active floor, 587 MHz boost; `adreno_dcvs=0` / `adreno_speed=N` fix it), `gpu_fair_ms=8`; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
 | 🖥️ Display | 1080x2400 K11A command-mode panel: DSI0 switches the UEFI's 60 Hz timing to 120 Hz (DCS + tear-check + MDP 400 MHz); `display-scan` + `fb_flip`/`fb_scanout` show window-server surfaces by address through VIG0 (0 underruns, sustained `120 fps) | ✅ |
+| 🔆 Brightness | K11A DCS backlight (1..2047, 2 bytes MSB-first) through `hw.backlight.*`; Control Center and Settings sliders work through BackBoardServices `BKSDisplayBrightness*` and `BrightnessSystemClientInternal` hooks (`backlight=2`, optional `bl_trace=1`) | ✅ |
 | 🧩 Metal / SpringBoard | iOS 27.2 (24B119) boots to the home screen; wallpaper, icons, dock and labels drawn (`iconservicesagent` and `WidgetRenderer_Default` on Metal); baked Arcturus stage cache preloads 356 entries and cuts CoreAnimation warm-up from `53 s to `2.6 s | ✅ |
 | 🧠 CPU | 7 cores (3×A55 + 4×big/prime; core 0 stays with the resident loader); EPSS frequency scaling with `cpufreq=1 cpu_gov=0` holds top rows | ✅ |
 | 👆 Touch | FocalTech FT3658U on QUP SPI; touch input works | ✅ |
@@ -37,11 +38,11 @@ wired up here.
 | 🪵 USB | Loader/fastboot USB works; kernel USB for Darwin is not ported yet | ⚠️ |
 | 🧭 Sensors | Sensor hub (SSC) on the SLPI over FastRPC + QRTR (`slpi=1 sensors=1`): LSM6DSO accelerometer and gyroscope, AK0991x magnetometer, TCS3701 ambient light, step counter, pick-up/raise-to-wake; device orientation works. Proximity is not exposed by SSC (alioth uses a separate ultrasonic HAL) | ✅ |
 | 🔌 Type-C Charge | Qualcomm UEFI charger firmware manages charging and reports presence/current/state; the loader passes read-only status to Darwin | ✅ |
-| 📳 Vibration motor | Not ported yet | ❌ |
-| 🔦 LED | Torch/flash not ported yet | ❌ |
+| 📳 Vibration motor | Awinic AW8697 on QUP11 I2C (`haptic=1..5`): waveforms loaded to RAM, boost-short interrupt handled as Android does (`haptic_bst_ignore=1`), CoreHaptics through D53p audio tuning aliases; taps, CoreHaptics vibrations and system feedbacks work (`sound_test haptic`, `rc.jobs.haptic`) | ✅ |
+| 🔦 LED | PM8150L flash LED module (`torch=3`): AVFlashlight / FigFlashlight through `/dev/hakios-torch`, phone torch and Control Center flashlight work (`torch_test`, `rc.jobs.torch`) | ✅ |
 | 📸 Camera | Not ported yet | ❌ |
 | 📸 Camera Flash | Not ported yet | ❌ |
-| 🏷️ NFC | Not ported yet | ❌ |
+| 🏷️ NFC | NXP SN100U on QUP1 I2C (`nfc=2`): kernel reader `/dev/hakios-nfc`, CoreNFC via `com.hakios.corenfc` job and `corenfc_probe` (reader session, tag activation and connect callback work; ISO-DEP bank-card APDU still to verify); Wallet/Apple Pay need AppleNFC kext + SE/SEP | ✅ |
 | 🧬 Fingerprint | Side-mounted fingerprint sensor not ported yet | ❌ |
 
 Also currently open: widget cards (`Weather`, `Calendar`) render as blank white placeholders; a few glass

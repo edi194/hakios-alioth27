@@ -50,7 +50,9 @@ repository.
 ## What the build needs
 
 On Linux:
-- Go 1.25 or newer (ipatool's `go.mod`);
+- Go 1.25.5 (ipatool's `go.mod` asks 1.25). Not Go 1.26+: its arm64 runtime reads
+  `CNTFRQ_EL0`/`CNTVCT_EL0` at EL0, which HakiOS-family kernels have trapped with SIGILL; the 1.25.5
+  binary has no such instruction (checked in the built Mach-O);
 - `clang`, `clang++`, `llvm-ar`, `llvm-ranlib` and `llvm-install-name-tool` in `/usr/bin` (the script
   calls them by that path);
 - CMake, Ninja, curl, patch and `ldid`;
@@ -122,6 +124,31 @@ builds the image without it. If `SAPD_DIR` is not set, it prints nothing about s
 its daemons, the media apps, Weather and WeatherKit's token service. The library hooks only the
 processes that have the AMS Mescal classes and does nothing in the others. The boot job runner is not a shell and always sets `HOME=/var/mobile`. sapd therefore sets its own `HOME` to
 `sapd-home`, next to its own file, so it can find its asset files.
+
+### Weather
+
+Weather needs the signature, not the App Store's storefront: `MESCAL=1` when the RAM disk is made
+(the signing library in Weather, WeatherWidget and com.apple.weatherkit.authservice, sapd's boot job,
+and the FairPlay stand-in in fairplayd.H2), and `SAPD_DIR` when the system image is made, so
+`/usr/local/sapd` and its cache exist. `STOREFRONT=1` does the same and adds the storefront library;
+the App Store's `STORE_CONF` switches are not needed for Weather.
+
+fairplayd is not needed and cannot work here: the stand-in only answers its two Mach services
+(`com.apple.fairplayd`, `com.apple.fairplayd.versioned`) with MIG errors so nothing waits on them,
+and sapd makes the signature in software. Weather signs in the Weather app and in WeatherKit's auth
+service, so `weatherd` is not in the injection list (it carries no signer of its own, and loading a
+library into a daemon has deadlocked one before -- locationd).
+
+With Wi-Fi up, `/var/sapd.log` shows `sign(...)` lines when Weather asks for a signature, and the
+boot log shows `hakios: mescal: ...` from those processes.
+
+For a test boot with the network joined and Weather opened by itself -- no Settings and no password
+prompt -- put the Wi-Fi name and passphrase in `firmware/BOARD/fw/network` (two lines; it is a
+secret and is never committed) and build the RAM disk with
+`MESCAL=1 RC_JOBS=darwin/userland/rc.jobs.weather-test`. That list waits for en0, opens
+`com.apple.weather` through rwtouch, and runs `sapd_tail`, which copies `/var/sapd.log` to the
+console, so the serial log has sapd's own lines without SSH. Changing sapd's rc line to
+`>> /dev/console` instead shows its output directly, but gives up the file.
 
 ### App Store catalog
 

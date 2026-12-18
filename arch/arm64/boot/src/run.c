@@ -608,10 +608,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 	/* the product: screen class, artwork scale, name ... as on the real phone */
 	dt_begin(&w, "product");
-	dt_identity(&w, id.product.props, id.product.count, id.product.data);
-	if (baseband_cc) {
-		dt_prop_str(&w, "baseband-chipset", "mav17");
-	}
+	extern void dt_product_identity(struct dt_writer *, const struct identity_prop *, uint32_t, const unsigned char *, int);
+	dt_product_identity(&w, id.product.props, id.product.count, id.product.data, baseband_cc);
 	/*
 	 * and its haptics: "closed-loop" (MobileGestalt's DeviceSupportsClosedLoopHaptics) makes Darwin play
 	 * its vibrations and feedbacks as waveforms on the "Actuator" audio device (the audio plug-in
