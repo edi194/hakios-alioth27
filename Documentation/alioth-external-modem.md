@@ -119,6 +119,7 @@ Boot arguments (all opt-in; plain boots do not touch the modem):
 | `mdm_bhi_probe=N`, `mdm_bhi_corrupt=N`, `mdm_bhi_corrupt_at=N`, `mdm_ats=1`, `mdm_gen=N`, `mdm_pon_type=N` | Low-level diagnostic probes from the 16.5 port (see `alioth_mdm.c`); leave at defaults for normal runs. |
 | `mdm_dma_reuse=0` | Turn off the restart's reuse of the last bring-up's DMA memory: by default a restarted X55 gets that same physical memory at new modem addresses instead of another `kmem_alloc_contig` (after a few bring-ups there is no 4 MB piece left for it). |
 | `wds_serial=0` | Turn off the WDS start gate: by default the bridge keeps one WDS Start Network in flight to the X55 and holds the others in order (the X55's WDS blocks on the first and answers the ones behind it "device not ready"); after 30 s without an answer the waiting ones are answered by the bridge, not sent. |
+| `wds_restart_delay_ms=N` | Milliseconds to wait after a Stop answer before the next Start of that client (default 1500); 0 sends it at once. |
 
 A typical native test boot cmdline adds `mdm_cc=1` (which adds the baseband tree via the
 loader) or explicitly `dt_baseband=1 mdm_cc=1`. Use `loader_return_after=` large enough for
@@ -157,9 +158,15 @@ and last 1 MB).
   drivers) is dormant by default (`voice_audio=0`); `drivers/board/umi_voice_stub.c` makes its
   hooks return ENOSYS/off so the bridge links. QRTR forwarding to the audio DSP is off
   (`hakios_adsp_fwd_node() == 0`); the satellite/MHI-offload hooks are no-ops.
-- `libhakios-commcenter.dylib::inject_commcenter.c` is the 16.5 dual-SIM personality shim,
-  dormant unless `dualsim=1/2` with `mdm_cc=1`; its 16.5 GOT checks refuse to patch Darwin 27.2
-  addresses and only log the mismatch.
+- `libhakios-commcenter.dylib::inject_commcenter.c` is the dual-SIM personality shim,
+  dormant unless `dualsim=1/2` with `mdm_cc=1`; `sim_single=1` (with `dualsim=1`) caches
+  `supportsDualPhysicalSIM` and `supportsGemini` as 0 instead. Its GOT offsets are Darwin 27.2's
+  and every word is checked before it is written.
 - Hardware validation (PCIe2 link training, BHI/Sahara timing, SMMU grants, CommCenter/ABM
   bring-up, QMAP data path, Mav20 matching, antenna/RF calibration) remains to be run on the
   phone. Use `mdm_step=1..6` first, one step at a time.
+- Data activation is iOS's on demand. With Wi-Fi joined, a run can have LTE PS registered
+  (`lte_svc=2 vops=1`), the bridge live and the X55 healthy, and still no WDS Start Network at all:
+  nothing asked for cellular data (2026-12-18: two runs with the same root image and `rc.jobs`, one
+  started a context and the other did not). Boot with `wifi=0`, or with a client that asks for
+  cellular data, to exercise the Start/Stop path.
