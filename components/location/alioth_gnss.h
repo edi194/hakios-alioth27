@@ -12,9 +12,10 @@
  * kern.hakios.alioth_gnss_xtra for XTRA. This file is the alioth side of the first two, so that
  * gpsd's device library (gnss_device.cpp) reads either driver.
  *
- * A position is taken with the report's status: 0 (success) or 1 (in progress), a position and
- * its uncertainty -- the same test the iOS 16 port's gnss_feed made on this driver, and the one
- * umi_gnss_qmi.h makes on the same modem. What the newer interface has and this one has not is the
+ * A position is taken only from a report whose status is 0 (success), with a position and its
+ * uncertainty: status 1 (in progress) is the engine's estimate closing in -- 9,999,000 m of
+ * uncertainty on the first ones -- not a fix, and the same test is made by umi_gnss_qmi.h on this
+ * modem and was made by the iOS 16 port's gnss_feed. What the newer interface has and this one has not is the
  * position's technology mask: kern.hakios.gnss marks a Wi-Fi or cell position, which loc.c refuses,
  * while here an early report that only gives back the position injected into the engine cannot be
  * told from a GNSS one. The satellites used are counted for the log; the device checks the
@@ -161,7 +162,7 @@ hakios_alioth_gnss_position(const struct alioth_gnss *g, struct hakios_gnss_posi
 	if (g->valid & ALIOTH_GNSS_V_UTC) {
 		position->utc_ms = (int64_t)g->utc_ms;
 	}
-	position->valid = g->session_status == 0 || g->session_status == 1;
+	position->valid = g->session_status == 0;
 	return position->valid ? 1 : 0;
 }
 
