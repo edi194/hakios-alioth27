@@ -600,6 +600,46 @@ source_type(id self, SEL selector)
 	return value;
 }
 
+/*
+ * Where a source would enter: FigCaptureSourceManager and FigCaptureSourceServer (the names the shared cache
+ * has) with addSource: or registerSource:. Logged, with the source's fields, so it is seen whether our
+ * device is made into a source at all.
+ */
+typedef void (*source_fn)(id, SEL, id);
+static source_fn original_source_add;
+
+static void
+source_added(id self, SEL selector, id source)
+{
+	say("hakios: cameracaptured: %s -%s %s (port %s, uniqueID %s)\n", object_getClassName(self), sel_getName(selector),
+	    object_text(source), object_text(attribute_of(source, "portType")), object_text(attribute_of(source, "uniqueID")));
+	original_source_add(self, selector, source);
+}
+
+static void
+hook_source_registration(void)
+{
+	static const struct { const char *class_name, *selector; } hooks[] = {
+		{ "FigCaptureSourceManager", "addSource:" }, { "FigCaptureSourceServer", "addSource:" },
+		{ "FigCaptureSourceManager", "registerSource:" }, { "FigCaptureSourceServer", "registerSource:" },
+	};
+
+	for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+		Class cls = objc_getClass(hooks[i].class_name);
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(hooks[i].selector)) : NULL;
+
+		if (m == NULL) {
+			continue;
+		}
+		const char *types = method_getTypeEncoding(m);
+
+		say("hakios: cameracaptured: -[%s %s], type %s\n", hooks[i].class_name, hooks[i].selector, types);
+		if (strcmp(types, "v@:@") == 0) {
+			original_source_add = (source_fn)method_setImplementation(m, (IMP)source_added);
+		}
+	}
+}
+
 static void
 camera_init(void)
 {
@@ -654,6 +694,7 @@ camera_init(void)
 			original_source_type = (attribute_getter)was;
 		}
 	}
+	hook_source_registration();
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
 	 * makes of them: logged now (names and types), so the next hook knows what to replace.
