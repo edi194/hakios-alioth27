@@ -117,6 +117,7 @@ Boot arguments (all opt-in; plain boots do not touch the modem):
 | `mdm_loc=1` | Start a QMI LOC GNSS session over QRTR; exposes `kern.hakios.gnss`, `gnss_seed`, `gnss_time`, `gnss_xtra`. |
 | `mdm_xtra=0`, `mdm_time=0`, `mdm_xtra_part=N` | LOC assistance switches. |
 | `mdm_bhi_probe=N`, `mdm_bhi_corrupt=N`, `mdm_bhi_corrupt_at=N`, `mdm_ats=1`, `mdm_gen=N`, `mdm_pon_type=N` | Low-level diagnostic probes from the 16.5 port (see `alioth_mdm.c`); leave at defaults for normal runs. |
+| `wds_serial=0` | Turn off the WDS start gate: by default the bridge keeps one WDS Start Network in flight to the X55 and holds the others in order (the X55's WDS blocks on the first and answers the ones behind it "device not ready"); after 30 s without an answer the waiting ones are answered by the bridge, not sent. |
 
 A typical native test boot cmdline adds `mdm_cc=1` (which adds the baseband tree via the
 loader) or explicitly `dt_baseband=1 mdm_cc=1`. Use `loader_return_after=` large enough for
