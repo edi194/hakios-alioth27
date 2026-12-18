@@ -9,10 +9,11 @@
  *   oslog 'eventMessage CONTAINS "exception"'
  * One line per event: time, process[pid], type, subsystem:category, message.
  *
- * oslog --boot[ --modem]: from the start of the run (a line of rc.jobs), for what happens once, as the system comes up,
- * and is gone by the time anyone can log in: with boot-arg oslog=NAME[,NAME...] the events of the processes whose name
- * contains one of the NAMEs go to /dev/console; without the boot-arg it does nothing. --modem keeps only the modem's
- * own lines (CommCenter, abm-helper), as the DAD debugging read them.
+ * oslog --boot[ --modem][ --debug]: from the start of the run (a line of rc.jobs), for what happens once, as the system
+ * comes up, and is gone by the time anyone can log in: with boot-arg oslog=NAME[,NAME...] the events of the processes
+ * whose name contains one of the NAMEs go to /dev/console; without the boot-arg it does nothing. --modem keeps only the
+ * modem's own lines (CommCenter, abm-helper), as the DAD debugging read them. --debug takes debug-level events in as
+ * well (they are most of the output, and every line is a slow console write).
  */
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -83,8 +84,14 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		NSPredicate *predicate = nil;
 		NSDateFormatter *clock = [NSDateFormatter new];
+		const bool boot = argc > 1 && strcmp(argv[1], "--boot") == 0;
+		const bool modem = boot && argc > 2 && strcmp(argv[2], "--modem") == 0;
+		bool debugLevel = false;
 
-		if (argc > 1 && strcmp(argv[1], "--boot") == 0) {
+		for (int i = boot ? 2 : 1; i < argc; i++) {
+			if (strcmp(argv[i], "--debug") == 0) debugLevel = true;
+		}
+		if (boot) {
 			predicate = boot_predicate();
 			if (predicate == nil) {
 				return 0;
@@ -114,13 +121,13 @@ main(int argc, char **argv)
 			}
 			id<OSLogEventLiveStream> stream = [[NSClassFromString(@"OSLogEventLiveStream") alloc] initWithLiveSource:source];
 
-			/* (info and debug too: 0x1 | 0x2, as `log stream --level debug`) */
-			[stream setFlags:0x3];
+			/* (info: 0x1; debug too, 0x2, only when asked: as `log stream --level debug`) */
+			[stream setFlags:debugLevel ? 0x3 : 0x1];
 			if (predicate != nil) {
 				[stream setFilterPredicate:predicate];
 			}
 			[stream setEventHandler:^(id<OSLogEventProxy> e) {
-				if (argc > 1 && strcmp(argv[1], "--boot") == 0 && argc > 2 && strcmp(argv[2], "--modem") == 0) {
+				if (modem) {
 					const char *p = e.process.UTF8String ?: "";
 					if (strcmp(p, "CommCenter") != 0 && strcmp(p, "abm-helper") != 0) return;
 					const char *sub = e.subsystem.UTF8String ?: "";
