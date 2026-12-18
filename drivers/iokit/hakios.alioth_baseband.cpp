@@ -785,6 +785,11 @@ bb_wds_start_dispatch(void)
     bb_wds_held_count--;
     if (!q.used)
       continue;
+    const uint32_t slot = q.local_port - CBQ_PORT_BASE;
+    if (slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].stop_pending && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
+      bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "WDS Stop pending");
+      continue;
+    }
     memset(&r, 0, sizeof r);
     r.kind = CBQ_TO_MODEM;
     r.local_port = q.local_port; r.node = q.node; r.port = q.port;
@@ -1362,7 +1367,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
       static uint32_t said;
       if (said++ < 8)
-        BB_LOG("WDS host bind subscription %u cid %u\n", v && len == 1u ? v[0] : 0xffffu, r.cid);
+        BB_LOG("WDS host bind subscription %u (TLV %u bytes) cid %u\n", v && len ? v[0] : 0xffffu, len, r.cid);
     }
     if (msg == CBP_START) {
       uint32_t len = 0;
@@ -1371,15 +1376,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (said++ < 16)
         BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
-    }
-    // One start in flight: the others wait (see the gate above).
-    if (msg == CBP_START && bb_wds_serial && (bb_wds_start_busy || bb_wds_held_count) && bb_wds_start_hold(r, sdu, n))
-      break;
-    if (msg == CBP_START && bb_wds_serial && !bb_wds_start_busy) {
-      bb_wds_start_busy = true;
-      bb_wds_start_port = r.local_port;
-      bb_wds_start_txn = cbd_rd16(sdu + 1);
-      bb_wds_start_at = bb_now_ms();
     }
     // A Stop Network is being processed by the X55: send nothing else on this client until it answers,
     // or 5 s pass. The post-Stop 0x2d/0x5569/0x5568 (the SIM swap's reconfiguration) are what used to
@@ -1401,6 +1397,15 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     const enum wds_bind_action action = wds_bind_action_for(binding, msg);
     if (action == WDS_BIND_BEFORE && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
       binding = WDS_FALLBACK;
+    // One start in flight: the others wait (see the gate above).
+    if (msg == CBP_START && bb_wds_serial && (bb_wds_start_busy || bb_wds_held_count) && bb_wds_start_hold(r, sdu, n))
+      break;
+    if (msg == CBP_START && bb_wds_serial && !bb_wds_start_busy) {
+      bb_wds_start_busy = true;
+      bb_wds_start_port = r.local_port;
+      bb_wds_start_txn = cbd_rd16(sdu + 1);
+      bb_wds_start_at = bb_now_ms();
+    }
     if (bb_forward(r, sdu, n)) {
       if (action == WDS_RECORD_EXPLICIT)
         binding = WDS_EXPLICIT;
