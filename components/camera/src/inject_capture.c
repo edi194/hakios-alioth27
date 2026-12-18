@@ -679,6 +679,82 @@ source_backings_get(id self, SEL selector)
 	return backings;
 }
 
+/* the source manager and the provider of its backings: made where, with what */
+static id (*original_shared_provider)(id, SEL);
+static id (*original_shared_manager)(id, SEL);
+static id (*original_manager_backings)(id, SEL, id);
+static id (*original_copy_sources)(id, SEL, int);
+
+static id
+shared_provider(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the shared source backings provider is asked\n");
+	return original_shared_provider(self, selector);
+}
+
+static id
+shared_manager(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the shared source manager is asked\n");
+	return original_shared_manager(self, selector);
+}
+
+static id
+manager_with_backings(id self, SEL selector, id backings)
+{
+	long count = backings != NULL ? ((long (*)(id, SEL))objc_msgSend)(backings, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured: the source manager is made with %ld backing(s)\n", count);
+	return original_manager_backings(self, selector, backings);
+}
+
+static id
+copy_sources(id self, SEL selector, int type)
+{
+	id sources = original_copy_sources(self, selector, type);
+	long count = sources != NULL ? ((long (*)(id, SEL))objc_msgSend)(sources, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured: %ld source(s) of type %d are copied out\n", count, type);
+	return sources;
+}
+
+static void
+hook_source_manager(void)
+{
+	IMP was;
+	bool init = false, getter = false, shared = false, manager = false, with_backings = false, copied = false;
+
+	if (replace("FigCaptureSourceBackingsProvider", "initWithSourceInfoDictionaries:commonSettings:", "@@:@@",
+	    (IMP)source_backings_init, &was)) {
+		original_source_backings_init = (object_init2)was;
+		init = true;
+	}
+	if (replace("FigCaptureSourceBackingsProvider", "sourceBackings", "@@:", (IMP)source_backings_get, &was)) {
+		original_source_backings = (object_get)was;
+		getter = true;
+	}
+	if (replace_class_method("FigCaptureSourceBackingsProvider", "sharedCaptureSourceBackingsProvider", "@@:",
+	    (IMP)shared_provider, &was)) {
+		original_shared_provider = (id (*)(id, SEL))was;
+		shared = true;
+	}
+	if (replace_class_method("FigCaptureSourceManager", "sharedCaptureSourceManager", "@@:", (IMP)shared_manager, &was)) {
+		original_shared_manager = (id (*)(id, SEL))was;
+		manager = true;
+	}
+	if (replace_class_method("FigCaptureSourceManager", "captureSourceManagerWithBackings:", "@@:@",
+	    (IMP)manager_with_backings, &was)) {
+		original_manager_backings = (id (*)(id, SEL, id))was;
+		with_backings = true;
+	}
+	if (replace("FigCaptureSourceManager", "copySourcesWithType:", "@@:i", (IMP)copy_sources, &was)) {
+		original_copy_sources = (id (*)(id, SEL, int))was;
+		copied = true;
+	}
+	say("hakios: cameracaptured: the source hooks: provider init %d, backings %d, shared provider %d, shared manager %d, "
+	    "manager with backings %d, copy sources %d\n", init, getter, shared, manager, with_backings, copied);
+}
+
 static void
 camera_init(void)
 {
@@ -734,17 +810,7 @@ camera_init(void)
 		}
 	}
 	hook_source_registration();
-	{
-		IMP was;
-
-		if (replace("FigCaptureSourceBackingsProvider", "initWithSourceInfoDictionaries:commonSettings:", "@@:@@",
-		    (IMP)source_backings_init, &was)) {
-			original_source_backings_init = (object_init2)was;
-		}
-		if (replace("FigCaptureSourceBackingsProvider", "sourceBackings", "@@:", (IMP)source_backings_get, &was)) {
-			original_source_backings = (object_get)was;
-		}
-	}
+	hook_source_manager();
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
 	 * makes of them: logged now (names and types), so the next hook knows what to replace.
