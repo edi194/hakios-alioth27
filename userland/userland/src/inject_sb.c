@@ -591,29 +591,93 @@ lock_long_press(id self, SEL selector, id recognizer)
 /* ---- remote control ------------------------------------------------------------------------------ */
 
 #define UNLOCK_SOURCE_COVER_SHEET       24      /* what the lock screen itself passes */
+#define UNLOCK_TRIES                    12      /* five seconds apart: a minute of asking */
 
+static void unlock(void);
+static bool unlock_wanted;                     /* asked for, and the screen still locked */
+static bool unlock_pending;                    /* a try is scheduled */
+static int unlock_tries;
+
+/* an ask that did not unlock: again in five seconds, for a minute at most */
+static void
+unlock_again(void)
+{
+	if (!unlock_wanted || unlock_pending || unlock_tries >= UNLOCK_TRIES) {
+		return;
+	}
+	unlock_tries++;
+	unlock_pending = true;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		unlock_pending = false;
+		if (unlock_wanted) {
+			unlock();
+		}
+	});
+}
+
+/*
+ * The lock screen away: unlockUIFromSource:withOptions: as the lock screen itself would ask, and if that
+ * answers no (it did on 27.2: "asked, answer 0", and the screen stayed locked over a running Camera),
+ * the lock screen's own view controller dismissed. Asked again every five seconds until it is gone or a
+ * minute has passed: the screen is sometimes ready later than the first ask.
+ */
 static void
 unlock(void)
 {
 	Class cls = objc_getClass("SBLockScreenManager");
 	SEL shared = sel_registerName("sharedInstance"), locked = sel_registerName("isUILocked");
-	SEL unlock_ui = sel_registerName("unlockUIFromSource:withOptions:");
 	id manager;
+	BOOL done = NO;
 
-	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, locked) == NULL ||
-	    class_getInstanceMethod(cls, unlock_ui) == NULL) {
+	if (cls == NULL || class_getClassMethod(cls, shared) == NULL || class_getInstanceMethod(cls, locked) == NULL) {
 		say("hakios: unlock: SBLockScreenManager is not what it was\n");
 		return;
 	}
 	manager = ((id (*)(Class, SEL))objc_msgSend)(cls, shared);
 	if (manager == NULL) {
 		say("hakios: unlock: no lock screen manager yet\n");
-	} else if (!((BOOL (*)(id, SEL))objc_msgSend)(manager, locked)) {
+		unlock_wanted = true;
+		unlock_again();
+		return;
+	}
+	if (!((BOOL (*)(id, SEL))objc_msgSend)(manager, locked)) {
 		say("hakios: unlock: not locked\n");
-	} else {
-		BOOL done = ((BOOL (*)(id, SEL, long, id))objc_msgSend)(manager, unlock_ui, UNLOCK_SOURCE_COVER_SHEET, NULL);
+		unlock_wanted = false;
+		return;
+	}
+	unlock_wanted = true;
+	SEL unlock_ui = sel_registerName("unlockUIFromSource:withOptions:");
 
+	if (class_getInstanceMethod(cls, unlock_ui) != NULL) {
+		done = ((BOOL (*)(id, SEL, long, id))objc_msgSend)(manager, unlock_ui, UNLOCK_SOURCE_COVER_SHEET, NULL);
 		say("hakios: unlock: asked, answer %d\n", done);
+	}
+	if (!done) {
+		SEL get_vc = sel_registerName("lockScreenViewController");
+		id vc = class_getInstanceMethod(cls, get_vc) != NULL ? ((id (*)(id, SEL))objc_msgSend)(manager, get_vc) : nil;
+
+		if (vc != nil) {
+			SEL answers = sel_registerName("respondsToSelector:"), dismiss_lock = sel_registerName("dismissLockScreen");
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, answers, dismiss_lock)) {
+				((void (*)(id, SEL))objc_msgSend)(vc, dismiss_lock);
+				say("hakios: unlock: the lock screen controller told to dismiss itself\n");
+			} else {
+				SEL dismiss = sel_registerName("dismissViewControllerAnimated:completion:");
+
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, answers, dismiss)) {
+					((void (*)(id, SEL, BOOL, id))objc_msgSend)(vc, dismiss, NO, NULL);
+					say("hakios: unlock: the lock screen controller dismissed\n");
+				}
+			}
+		}
+	}
+	done = !((BOOL (*)(id, SEL))objc_msgSend)(manager, locked);
+	unlock_wanted = !done;
+	if (done) {
+		say("hakios: unlock: unlocked\n");
+	} else {
+		unlock_again();
 	}
 }
 
