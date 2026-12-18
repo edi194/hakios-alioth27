@@ -856,6 +856,9 @@ camcc_bus_put(struct camcc_bus *bus)
 	say("camera: the camera AHB %s (%#x)\n", now & CLOCK_OFF ? "put back, halted" : "left running: it did not halt again", now);
 }
 
+/* the camera AHB held on for the whole use: it halts again by itself after each camcc read that puts it back */
+static struct camcc_bus ahb_held;
+
 static void
 show_clocks(void)
 {
@@ -4904,6 +4907,18 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	gcc = ml_io_map(GCC_PHYS, 0x30000);
 	camcc = ml_io_map(CAMCC_PHYS, CAMCC_SIZE);
+	/*
+	 * The camera AHB for the whole use: a camcc read while its branch is halted is an external abort
+	 * (an SError, as cam=2 took at the MCLK step's GDSC read: the bus halts again a few ms after a read
+	 * puts it back). Held until the work is done, then put back.
+	 */
+	if (camcc_bus_on(&ahb_held)) {
+		if (ahb_held.switched) {
+			say("camera: the camera AHB was halted: held on for the camera's work\n");
+		}
+	} else {
+		say("camera: the camera AHB does not come on: camcc is not to be touched\n");
+	}
 	if (!hakios_spmi_map(&arb)) {
 		say("camera: PMIC arbiter version %#x, not 5, 7 or 8: the PM8008i's reset GPIO is left alone\n", arb.version);
 		arb.channels = 0;       /* (no channel is looked for, so nothing of a PMIC is read or written) */
@@ -4934,6 +4949,7 @@ camera_thread(__unused void *parameter, __unused wait_result_t result)
 		power_down();
 		look();
 	}
+	camcc_bus_put(&ahb_held);
 	say("camera: done\n");
 	thread_terminate(current_thread());
 }
@@ -5001,8 +5017,14 @@ hakios_camera_init(void)
 void
 hakios_camera_quiesce(void)
 {
+	struct camcc_bus bus;
+	bool mapped = false;
+
 	if (level < 2 || tlmm == 0) {
 		return;
+	}
+	if (gcc != 0 && camcc != 0) {
+		mapped = camcc_bus_on(&bus);   /* (the thread's hold, while it is still there: nothing is switched) */
 	}
 	leaving = true;
 	broken = false;                 /* (one last time, whatever went before) */
@@ -5010,4 +5032,7 @@ hakios_camera_quiesce(void)
 	titan_down();
 	af_down();                      /* (the lens motor's supply vote too: it stayed on after the kernel had left) */
 	power_down();
+	if (mapped) {
+		camcc_bus_put(&bus);
+	}
 }
