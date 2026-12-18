@@ -802,6 +802,18 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 {
 	bool ok;
 
+	/*
+	 * Where the SMMU is: the SoC file's smmu { }. Sound's own bring-up (hakios_sound_dsp_up()) sets it,
+	 * and with no sound= boot arg that has not run -- the microphone's memory is asked for all the same.
+	 * With it 0 the first read would go to address 0 and never come back.
+	 */
+	if (apps_smmu.phys == 0) {
+		apps_smmu.phys = hakios_board()->smmu.apps;
+	}
+	if (apps_smmu.phys == 0) {
+		say("sound: the SoC file does not say where the SMMU is: the microphone's memory is not taken\n");
+		return false;
+	}
 	say("sound: the microphone's memory: taking the SMMU lock\n");
 	/*
 	 * The SMMU lock is the Wi-Fi's, the modem's and the sound's as well, and one of them stuck under it
