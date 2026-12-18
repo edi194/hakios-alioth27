@@ -168,5 +168,11 @@ and last 1 MB).
 - Data activation is iOS's on demand. With Wi-Fi joined, a run can have LTE PS registered
   (`lte_svc=2 vops=1`), the bridge live and the X55 healthy, and still no WDS Start Network at all:
   nothing asked for cellular data (2026-12-18: two runs with the same root image and `rc.jobs`, one
-  started a context and the other did not). Boot with `wifi=0`, or with a client that asks for
-  cellular data, to exercise the Start/Stop path.
+  started a context and the other did not; the location-test root, with Maps, did start one).
+- 2026-12-18, LTE PS and the location-test root: iOS stopped the only context about 10 s after its
+  Start, the X55 answered the Stop, and the next Start (held, then sent 1.5 s later,
+  `wds_restart_delay_ms`) was never answered. The 5 s silent-Start wedge restarted the modem
+  before the reset that used to follow at about 8 s; the restarted modem reached mission mode, the
+  bridge came live again and WDS was served again. One such Start was answered with QMI error 3
+  after about 7.4 s, i.e. after the restart decision: the 5 s threshold is a trade-off. Next to try:
+  recycle the WDS client after a Stop instead of restarting the modem.
