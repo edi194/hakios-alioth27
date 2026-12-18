@@ -640,6 +640,45 @@ hook_source_registration(void)
 	}
 }
 
+/*
+ * The source backings provider, where the sources of the capture stack are made: its input
+ * (source info dictionaries) and what it holds, said as they come. FigCaptureSourceBackingsProvider
+ * initWithSourceInfoDictionaries:commonSettings:
+ */
+typedef id (*object_init2)(id, SEL, id, id);
+typedef id (*object_get)(id, SEL);
+static object_init2 original_source_backings_init;
+static object_get original_source_backings;
+
+static id
+source_backings_init(id self, SEL selector, id dictionaries, id settings)
+{
+	long count = dictionaries != NULL && CFGetTypeID(dictionaries) == CFArrayGetTypeID() ? CFArrayGetCount(dictionaries) : -1;
+
+	say("hakios: cameracaptured: the source backings provider made from %ld dictionary/dictionaries\n", count);
+	if (count > 0) {
+		CFDictionaryRef first = CFArrayGetValueAtIndex(dictionaries, 0);
+		const void *keys[32], *values[32];
+		CFIndex n = CFDictionaryGetCount(first);
+
+		CFDictionaryGetKeysAndValues(first, keys, values);
+		for (CFIndex i = 0; i < n && i < 32; i++) {
+			say("hakios: cameracaptured:   source info key %s\n", object_text((id)keys[i]));
+		}
+	}
+	return original_source_backings_init(self, selector, dictionaries, settings);
+}
+
+static id
+source_backings_get(id self, SEL selector)
+{
+	id backings = original_source_backings(self, selector);
+	long count = backings != NULL ? ((long (*)(id, SEL))objc_msgSend)(backings, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured: the backings provider has %ld source backing(s)\n", count);
+	return backings;
+}
+
 static void
 camera_init(void)
 {
@@ -695,6 +734,17 @@ camera_init(void)
 		}
 	}
 	hook_source_registration();
+	{
+		IMP was;
+
+		if (replace("FigCaptureSourceBackingsProvider", "initWithSourceInfoDictionaries:commonSettings:", "@@:@@",
+		    (IMP)source_backings_init, &was)) {
+			original_source_backings_init = (object_init2)was;
+		}
+		if (replace("FigCaptureSourceBackingsProvider", "sourceBackings", "@@:", (IMP)source_backings_get, &was)) {
+			original_source_backings = (object_get)was;
+		}
+	}
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
 	 * makes of them: logged now (names and types), so the next hook knows what to replace.
