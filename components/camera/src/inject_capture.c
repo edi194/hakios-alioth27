@@ -567,6 +567,26 @@ camera_init(void)
 	    (IMP)no_prewarm, NULL);
 	preview_path();
 	register_hevc_encoder();
+	/*
+	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
+	 * makes of them: logged now (names and types), so the next hook knows what to replace.
+	 */
+	{
+		static const char *const classes[] = { "FigCaptureSourceAttributes", "FigCaptureSource" };
+		static const char *const names[] = { "deviceType", "position", "sourceType", "sensorID", "uniqueID", "portType" };
+
+		for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+			Class cls = objc_getClass(classes[i]);
+
+			for (unsigned n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+				Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(names[n])) : NULL;
+
+				if (m != NULL) {
+					say("hakios: cameracaptured: %s has -%s, type %s\n", classes[i], names[n], method_getTypeEncoding(m));
+				}
+			}
+		}
+	}
 	say("hakios: cameracaptured: the camera is the kernel's (/dev/hakios-camera)\n");
 }
 

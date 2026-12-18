@@ -11,6 +11,7 @@
  * the picture fills the preview, as AVLayerVideoGravityResizeAspectFill would with one camera.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <math.h>
 #include <objc/message.h>
@@ -216,6 +217,68 @@ hook_layout(void)
 	}
 }
 
+/* a string object as a C string, for a line (four at a time: each stays until four more are asked) */
+static const char *
+text_of(id object)
+{
+	static char buffers[4][96];
+	static unsigned n;
+	char *buffer = buffers[n++ % 4];
+	SEL responds = sel_registerName("respondsToSelector:"), utf8 = sel_registerName("UTF8String");
+	const char *text = NULL;
+
+	if (object != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, utf8)) {
+		text = ((const char *(*)(id, SEL))objc_msgSend)(object, utf8);
+	}
+	if (text == NULL) {
+		return "?";
+	}
+	strlcpy(buffer, text, sizeof(buffers[0]));
+	return buffer;
+}
+
+/*
+ * The capture devices AVCapture has made, and what each is: the device type and position Camera asks for by
+ * name ("Failed to get device from -[AVCaptureDevice defaultDeviceWithDeviceType:... position:1]"), with the
+ * formats it offers and whether the camera is authorized at all.
+ */
+static void
+list_devices(void)
+{
+	Class cls = objc_getClass("AVCaptureDevice");
+	id media = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
+	    sel_registerName("stringWithUTF8String:"), "vide");      /* AVMediaTypeVideo */
+	id devices;
+	long n;
+
+	if (cls == Nil) {
+		say("hakios: Camera: no AVCaptureDevice to list\n");
+		return;
+	}
+	devices = ((id (*)(Class, SEL, id))objc_msgSend)(cls, sel_registerName("devicesWithMediaType:"), media);
+	n = devices != NULL ? ((long (*)(id, SEL))objc_msgSend)(devices, sel_registerName("count")) : 0;
+	say("hakios: Camera: %ld video device(s), camera authorization %ld\n", n,
+	    (long)((long (*)(Class, SEL, id))objc_msgSend)(cls, sel_registerName("authorizationStatusForMediaType:"), media));
+	for (long i = 0; i < n; i++) {
+		id d = ((id (*)(id, SEL, long))objc_msgSend)(devices, sel_registerName("objectAtIndex:"), i);
+		id formats = ((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("formats"));
+		long nf = formats != NULL ? ((long (*)(id, SEL))objc_msgSend)(formats, sel_registerName("count")) : 0;
+
+		say("hakios: Camera: device %ld: type %s position %ld formats %ld uniqueID %s model %s\n", i,
+		    text_of(((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("deviceType"))),
+		    (long)((long (*)(id, SEL))objc_msgSend)(d, sel_registerName("position")), nf,
+		    text_of(((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("uniqueID"))),
+		    text_of(((id (*)(id, SEL))objc_msgSend)(d, sel_registerName("modelID"))));
+	}
+}
+
+static void
+list_devices_after(void *context)
+{
+	(void)context;
+	list_devices();
+}
+
 __attribute__((constructor))
 static void
 camera_app_init(void)
@@ -238,4 +301,6 @@ camera_app_init(void)
 	original_set_frame = (void (*)(id, SEL, rect))method_setImplementation(frame, (IMP)set_frame);
 	hook_layout();
 	say("hakios: Camera: a sublayer of the preview layer without a size takes the preview's\n");
+	/* in 20 s: the devices are registered by then, and the app has asked for them */
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, list_devices_after);
 }

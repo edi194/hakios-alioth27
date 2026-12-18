@@ -2279,6 +2279,8 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (options != NULL) {
 		say_value("device: create options", CFSTR("create"), options);
 	}
+	say_value("device: port back", CFSTR("back"), port_back);
+	say_value("device: port front", CFSTR("front"), port_front);
 	if (!found) {
 		found = true;
 		usable = find_functions();
