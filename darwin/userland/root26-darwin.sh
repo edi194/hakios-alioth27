@@ -75,6 +75,15 @@ pac_strip "$OBJ/apfsrw_test"
 # XTRA, Qualcomm's predicted orbits, fetched for the modem's GNSS receiver and given to the kernel (darwin/userland/xtra_fetch.m)
 $DYN -fobjc-arc -framework Foundation -o "$OBJ/xtra_fetch" "$RN/userland/xtra_fetch.m"
 pac_strip "$OBJ/xtra_fetch"
+# what the location stack has, said on the console for a test boot (darwin/userland/rc.jobs.location-test): the
+# modem's GNSS state, XTRA's, and the two daemons' logs (userland/userland/src/location_status.c)
+$DYN -I"$IOS_REPO/components/location" -o "$OBJ/location_status" "$US/src/location_status.c"
+pac_strip "$OBJ/location_status"
+# Location Services' switch and an application's authorization as Settings sets them (rc.jobs.location-test
+# runs it; userland/userland/src/loc_enable.m), with locationd's entitlements
+$DYN -fobjc-arc -framework Foundation -framework CoreLocation -o "$OBJ/loc_enable" "$US/src/loc_enable.m"
+pac_strip "$OBJ/loc_enable"
+"$LDID" -S"$US/src/loc_enable.entitlements" "$OBJ/loc_enable"
 # the system's sleep from a shell (darwin/userland/pm_test.c: what keeps it awake, sleep now, a wake asked for)
 $DYN -Wall -Wextra -framework CoreFoundation -framework IOKit -o "$OBJ/pm_test" "$RN/userland/pm_test.c"
 pac_strip "$OBJ/pm_test"
@@ -143,6 +152,8 @@ cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
+cp "$OBJ/location_status" "$T/bin/location_status"
+cp "$OBJ/loc_enable" "$T/bin/loc_enable"
 cp "$OBJ/pm_test" "$T/bin/pm_test"
 "$LDID" -S "$T/bin/pm_test"
 cp "$OBJ/record_test" "$T/bin/record_test"

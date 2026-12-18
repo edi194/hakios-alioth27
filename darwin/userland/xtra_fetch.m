@@ -151,6 +151,83 @@ give(NSData *data, const struct hakios_loc_xtra *before)
 	return -1;
 }
 
+/*
+ * The external SDX55M's own XTRA interface (kern.hakios.alioth_gnss_xtra, drivers/board/alioth_mdm.c): a read gives
+ * the state -- 0 not asked (no GNSS session), 1 waiting for a file, 2 giving it, 3 given, 4 refused by the modem --
+ * and a file is taken while it is 1. It says nothing of what the receiver has (validity, servers): the fallback list
+ * is used, and the state is the receiver's word.
+ */
+static int
+alioth_state(uint32_t *state)
+{
+	size_t size = sizeof(*state);
+
+	if (sysctlbyname("kern.hakios.alioth_gnss_xtra", state, &size, NULL, 0) != 0) {
+		return errno;
+	}
+	return size == sizeof(*state) ? 0 : EINVAL;
+}
+
+/* the file to the external modem's receiver: 0 taken, 1 refused, -1 no word (or not taken at all) */
+static int
+alioth_give(NSData *data)
+{
+	uint32_t state = 0;
+
+	if (data.length < 64 || data.length > 256 * 1024) {
+		say("the file is %lu bytes: the receiver takes 64 to 262144", (unsigned long)data.length);
+		return -1;
+	}
+	if (sysctlbyname("kern.hakios.alioth_gnss_xtra", NULL, NULL, (void *)data.bytes, data.length) != 0) {
+		say("the kernel did not take the file: %s", strerror(errno));
+		return -1;
+	}
+	for (int waited = 0; waited < 120; waited++) {
+		sleep(1);
+		if (alioth_state(&state) != 0) {
+			continue;
+		}
+		if (state == 3) {
+			return 0;
+		}
+		if (state == 4) {
+			return 1;
+		}
+	}
+	return -1;
+}
+
+/*
+ * One round of the state machine. 1 is the only state a file can be given in; after a give the state stays 3 and
+ * nothing is fetched for six hours, a refusal is tried again in ten minutes, and with no session (0) it is asked
+ * again every minute.
+ */
+static void
+alioth_round(uint32_t state)
+{
+	if (state == 1) {
+		bool given = false;
+
+		for (unsigned i = 0; i < sizeof(fallback) / sizeof(fallback[0]) && !given; i++) {
+			NSData *data = fetch(fallback[i]);
+
+			if (data == nil) {
+				continue;
+			}
+			int status = alioth_give(data);
+
+			say("%s: %lu bytes, %s", fallback[i].UTF8String, (unsigned long)data.length,
+				status == 0 ? "the receiver took them" : status > 0 ? "the receiver refused them" :
+				"no word from the receiver");
+			given = status == 0;
+		}
+		sleep(given ? 6 * 3600 : 600);
+	} else {
+		sleep(state == 2 ? 5 : state == 3 ? 6 * 3600 : state == 4 ? 600 : 60);
+	}
+}
+
+
 int
 main(void)
 {
@@ -158,7 +235,15 @@ main(void)
 		setvbuf(stdout, NULL, _IOLBF, 0);
 		for (unsigned asked = 0;;) {
 			struct hakios_loc_xtra x;
-			int error = info(&x);
+			uint32_t alioth;
+			int error;
+
+			/* (the external SDX55M first: on alioth the generic interface is there, its receiver not) */
+			if (alioth_state(&alioth) == 0) {
+				alioth_round(alioth);
+				continue;
+			}
+			error = info(&x);
 
 			if (error == ENOENT) {
 				say("this kernel has no kern.hakios.gnss_xtra_info: nothing to do");
