@@ -206,13 +206,18 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 #define BB_WDS_HELD 8u
 #define BB_WDS_HELD_BYTES 192u
 #define BB_WDS_START_MS 30000u
-#define BB_WDS_WEDGE_MS 3000u
+#define BB_WDS_STOP_MS 3000u     /* a Stop without an answer this long is a wedge */
+#define BB_WDS_WEDGE_MS 1000u
 struct bb_wds_held_entry { uint8_t used, channel; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
 static struct bb_wds_held_entry bb_wds_held[BB_WDS_HELD];
 static uint32_t bb_wds_held_head, bb_wds_held_count;
 static bool bb_wds_start_busy, bb_wds_serial = true;
 static uint32_t bb_wds_start_port, bb_wds_start_at;
 static uint16_t bb_wds_start_txn;
+// A new Start waits while the Stop of that client has no answer: sent anyway, it is what the X55 was seen
+// hanging on (its WDS then stops answering every client until it resets).
+static bool bb_wds_start_blocked;
+static uint32_t bb_wds_start_blocked_at;
 // A WDS request the X55 never answered (the Stop after a call is what wedges it): the driver is asked to
 // take the link down and bring the modem up again, which is a real restart now that DMA is reused.
 static volatile uint32_t bb_wds_wedged_at;
@@ -779,7 +784,7 @@ static void
 bb_wds_start_dispatch(void)
 {
   static uint32_t said;
-  if (!bb_wds_start_go)
+  if (!bb_wds_start_go || bb_wds_start_blocked)
     return;
   bb_wds_start_go = false;
   while (!bb_wds_start_busy && bb_wds_held_count) {
@@ -1440,6 +1445,15 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     const enum wds_bind_action action = wds_bind_action_for(binding, msg);
     if (action == WDS_BIND_BEFORE && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
       binding = WDS_FALLBACK;
+    // A Start while that client's Stop has no answer waits: the X55's WDS was seen hanging on exactly that.
+    if (msg == CBP_START && bb_wds_serial && bb_pdp_clients[slot].stop_pending && bb_wds_start_hold(r, sdu, n)) {
+      if (!bb_wds_start_busy && !bb_wds_start_blocked) {
+        bb_wds_start_blocked = true;
+        bb_wds_start_blocked_at = bb_now_ms();
+        BB_LOG("WDS start blocked until the Stop of cid %u is resolved\n", r.cid);
+      }
+      break;
+    }
     // One start in flight: the others wait (see the gate above).
     if (msg == CBP_START && bb_wds_serial && (bb_wds_start_busy || bb_wds_held_count) && bb_wds_start_hold(r, sdu, n))
       break;
@@ -2902,6 +2916,7 @@ extern "C" void umi_bb_modem_ready(void)
   bb_modem_ready = true;
   bb_transport_lost = false;   // QMI answers again: ABM's next GetClientId must be served
   bb_wds_wedged_at = 0;        // a fresh link: the WDS wedge of the one before is gone
+  bb_wds_start_blocked = false;
   bb_control.in_reset = 0;
   const bool hello = bb_hello_wanted;
   bb_hello_wanted = false;
@@ -2955,6 +2970,7 @@ extern "C" void umi_bb_modem_lost(void)
   }
   bb_wds_start_busy = false;
   bb_wds_start_go = false;
+  bb_wds_start_blocked = false;
   uint32_t queued = 0;
   while (bb_tx_count) {
     IOFreeData(bb_txq[bb_tx_head].data, bb_txq[bb_tx_head].len);
@@ -3155,8 +3171,11 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     // it answered a Stop on that port: the next held start may go.
     if (r.service == CBD_SVC_WDS && message == CBP_START)
       bb_wds_start_release(dst_port, (uint16_t)txn, "answered");
-    else if (r.service == CBD_SVC_WDS && message == CBP_STOP)
+    else if (r.service == CBD_SVC_WDS && message == CBP_STOP) {
+      bb_wds_start_blocked = false;
+      bb_wds_start_go = true;
       bb_wds_start_release(dst_port, 0, "after the stop");
+    }
     if (!ubp_answer(&bb_pending, dst_port, txn, &e)) {
       // Already answered here (timeout) or never asked: ABM must not get a second answer.
       if (bb_req_lines++ < BB_REQ_LINES)
@@ -3283,6 +3302,18 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   // before bb_lock because the ifnet walk takes ifnet locks and may sleep (Z_WAITOK).
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   IOLockLock(bb_lock);
+  // A Stop the X55 does not answer in 3 s is a wedge: its call is gone (a 0x22 says so) but its WDS does not
+  // answer, and the Start iOS sends next only piles on it. The driver is asked to restart the modem.
+  if (bb_wds_wedged_at == 0) {
+    for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
+      if (bb_pdp_clients[i].stop_pending && bb_now_ms() - bb_wds_stop_at[i] >= BB_WDS_STOP_MS) {
+        bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
+        BB_LOG("WDS wedged: the Stop of port 0x%x has no answer in %u ms; the modem is restarted in %u ms\n",
+               CBQ_PORT_BASE + i, BB_WDS_STOP_MS, BB_WDS_WEDGE_MS);
+        break;
+      }
+    }
+  }
   if (bb_wds_start_busy && bb_now_ms() - bb_wds_start_at >= BB_WDS_START_MS) {
     // The X55 never answered the start in flight: do not hand it another one (it is what ended in the modem
     // resetting); answer the waiting ones here so the host's own retry can decide.
