@@ -140,6 +140,26 @@ dualsim_level(void)
 	return seen;
 }
 
+/* sim_single=1 with dualsim=1: the CommCenter personality is one physical SIM, whatever the baseband reports
+ * (the X55's UIM has two slots); the data subscription then has no second line to switch to. */
+static int
+sim_single_level(void)
+{
+	static int level = -1;
+	int seen = __atomic_load_n(&level, __ATOMIC_RELAXED);
+
+	if (seen < 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+
+		seen = 0;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0)
+			seen = boot_arg(args, "sim_single", 0) != 0;
+		__atomic_store_n(&level, seen, __ATOMIC_RELAXED);
+	}
+	return seen;
+}
+
 static CFTypeRef
 my_MGCopyAnswer(CFStringRef key)
 {
@@ -452,12 +472,12 @@ cap_spoof_bool(const char *sym, size_t res_off, size_t flag_off, const char *nam
 		return;
 	}
 	int before = ((int (*)(void))fn)();
-	if (enable) {
+	if (enable != 0) {
 		uint8_t *res = (uint8_t *)fn + res_off;
 		uint8_t *flag = (uint8_t *)fn + flag_off;
 		cap_make_writable((uintptr_t)res);
 		cap_make_writable((uintptr_t)flag);
-		*res = 1;
+		*res = enable > 0 ? 1 : 0;   /* (the cached answer, then its valid flag) */
 		__sync_synchronize();
 		*flag = 1;
 		__sync_synchronize();
@@ -506,10 +526,14 @@ hook_personality_create(void)
 	 * selected by supportsDualPhysicalSIM()/supportsGemini(); the X55/Mav20
 	 * itself already exposes two UIM slots.  Force the two caches true unless the
 	 * live product already says so, and log the otherwise-unseen values. */
+	const int single = sim_single_level();
+
+	if (single)
+		say_raw("hakios.commcenter: sim_single=1: supportsDualPhysicalSIM and supportsGemini forced 0\n");
 	cap_spoof_bool("_ZN12capabilities2ct23supportsDualPhysicalSIMEv", 0x1fd4e6faUL, 0x1fd4ec0cUL,
-	    "supportsDualPhysicalSIM", 1);
+	    "supportsDualPhysicalSIM", single ? -1 : 1);
 	cap_spoof_bool("_ZN12capabilities2ct14supportsGeminiEv", 0x1fd6d0c4UL, 0x1fd6d5ecUL,
-	    "supportsGemini", 1);
+	    "supportsGemini", single ? -1 : 1);
 	cap_log_bool("_ZN12capabilities2ct10supports5GEv", "supports5G");
 	cap_log_bool("_ZN12capabilities2ct42supportsDualSIMSingleStackWithCrossMappingEv",
 	    "supportsDualSIMSingleStackWithCrossMapping");
