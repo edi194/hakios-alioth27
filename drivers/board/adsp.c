@@ -894,6 +894,7 @@ image_file(const char *name, uint64_t *size, bool *owned)
 
 #include "mdt.h"                    /* the header file and its segments, checked */
 #define MAX_SEGMENTS            48
+#define MDT_RELOCATABLE          (1u << 27)     /* a segment's flag: the image's addresses are from its lowest on */
 
 static struct {
 	const uint8_t *header;
@@ -935,7 +936,9 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, segment_base;
+	unsigned loadable = 0;
+	bool relocatable = false;
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
@@ -951,6 +954,38 @@ step_firmware(void)
 		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
+	/*
+	 * A Qualcomm MDT may be relocatable (a segment's flag, bit 27): its addresses are then relative to
+	 * the lowest segment, and PAS memory setup puts that span into the carveout the board names.
+	 */
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t at_end;
+
+		mdt_segment(header, i, &segment);
+		if (!mdt_loaded(&segment)) {
+			continue;
+		}
+		at_end = (uint64_t)segment.paddr + segment.memory_size;
+		if (segment.file_size > segment.memory_size || at_end > UINT32_MAX) {
+			printf("adsp: %u: segment %u (%#x, %u file bytes, %u memory bytes) is not an image\n", step, i,
+			    segment.paddr, segment.file_size, segment.memory_size);
+			goto fail;
+		}
+		relocatable |= (segment.flags & MDT_RELOCATABLE) != 0;
+		lowest = segment.paddr < lowest ? segment.paddr : lowest;
+		highest = (uint32_t)at_end > highest ? (uint32_t)at_end : highest;
+		loadable++;
+	}
+	segment_base = relocatable ? lowest : ADSP_MEMORY;
+	if (loadable == 0 || lowest < segment_base || highest < segment_base ||
+	    highest - segment_base > ADSP_MEMORY_SIZE ||
+	    ((highest - segment_base + 0xfff) & ~0xfffu) > ADSP_MEMORY_SIZE ||
+	    (!relocatable && lowest != ADSP_MEMORY)) {
+		printf("adsp: %u: the image span %#x..%#x (%s) does not fit the DSP's %#x-byte carveout at %#x\n", step, lowest,
+		    highest, relocatable ? "relocatable" : "fixed", ADSP_MEMORY_SIZE, ADSP_MEMORY);
+		goto fail;
+	}
+	image.size = (highest - segment_base + 0xfff) & ~0xfffu;
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
@@ -958,19 +993,15 @@ step_firmware(void)
 		if (!mdt_loaded(&segment)) {
 			continue;
 		}
-		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
-			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
-			    segment.memory_size);
-			goto fail;
-		}
 		for (uint32_t j = 0; j < image.segments; j++) {
-			if (!mdt_apart(segment.paddr - ADSP_MEMORY, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
+			if (!mdt_apart(segment.paddr - segment_base, segment.memory_size, image.segment[j].at,
+			    image.segment[j].memory_size)) {
 				printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
 				    segment.memory_size);
 				goto fail;
 			}
 		}
-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
+		image.segment[image.segments].at = segment.paddr - segment_base;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -992,21 +1023,19 @@ step_firmware(void)
 			}
 			files += file_size;
 		}
-		lowest = segment.paddr < lowest ? segment.paddr : lowest;
-		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
+	if (image.segments != loadable || !mdt_header_whole(header, count, size, &hashes)) {
 		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
-	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
-	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
-	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
+	printf("adsp: %u: the image is whole (%s, %s MDT): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, "
+	    "span %#x from %#x relocated into the DSP's %#x-byte carveout at %#x\n", step,
+	    from_root ? "from /fw on the root" : "from the small image", relocatable ? "relocatable" : "fixed", size, hashes,
+	    image.segments, files, image.size, segment_base, ADSP_MEMORY_SIZE, ADSP_MEMORY);
 	return true;
 fail:
 	image_forget();
