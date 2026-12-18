@@ -126,7 +126,7 @@ T:	workbench/camera_driver_test.c
 T:	workbench/camera_isp_test.c
 T:	workbench/camera_wiring_test.c
 T:	workbench/torch_driver_test.c
-K:	camera-sm7325, torch-pm8350c; cam=, torch=
+K:	camera-sm7325, camera-sm8250, torch-pm8350c; cam=, torch=
 
 CLOCK AND THE TIME OF DAY
 F:	drivers/board/rtc.c

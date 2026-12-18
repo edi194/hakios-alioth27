@@ -25,7 +25,8 @@
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
 	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, haptic-aw8697, imu-lsm6dso, imu-bmi160,
-	// torch-pm8350c, torch-pm8150l, camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
+	// torch-pm8350c, torch-pm8150l, camera-sm7325 (or camera-sm8250: the same driver, on an SM8250), wifi-wcn6750, mic-wcd938x,
+	// modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750, bluetooth-qca6390, slpi
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
 	features = <>;
@@ -154,6 +155,7 @@
 		// pmic-pins = <4 5>;           // the PM8008's I2C bus: the pins of its qcom,i2c node's pinctrl, SDA then SCL
 		// pmic-reset = <0x28a>;        // the PMIC GPIO its reset is on (its node's reset-gpio: <&pm8350c_gpios 3 ...>),
 		//                              // as SPMI slave << 8 | the GPIO's peripheral's high byte: GPIO n is 0x88 + n - 1
+		// pmic-reset-pin = <77>;       // ... or, instead, the pin of the SoC it is on (an SM8250's PM8008: TLMM 77)
 		// test-sensor = "macro";       // optional: the one cam=1 to cam=4 work on (the first, if not said)
 		// darwin-sensor = "wide";         // optional: Darwin's back camera, whose frames it gets with cam=5 (the first, if not said)
 		// darwin-front = "front";         // optional: Darwin's front camera (none, if not said)
@@ -167,10 +169,11 @@
 			// mclk = <1>;          // which MCLK: the node's clock-names "cam_clk" is cam_cc_mclkN_clk
 			// mclk-pin = <65>;     // ... and its pin (the gpios' first, cam_sensor_mclkN pinctrl)
 			// csiphy = <1>;        // the node's csiphy-sd-index
-			// vana = "gpio106 2800mV 135us"; // optional, each of the three: how the supply is switched -- "ldoN MVmV", the
+			// vana = "gpio106 2800mV 135us"; // optional, each of the four: how the supply is switched -- "ldoN MVmV", the
 			// vdig = "ldo1 1000mV"; // PM8008's LDO N at that set point (cam_vana-supply and the like name it, its
-			// vio = "ldo5 1800mV"; // rgltr-min-voltage the set point), or "gpioN MVmV USus", a fixed regulator a
-			//                      // pin switches (its gpio, its voltage, its startup-delay-us); left out: not switched
+			// vio = "ldo5 1800mV"; // rgltr-min-voltage the set point), "gpioN MVmV USus", a fixed regulator a pin
+			// custom1 = "ldo6 1800mV"; // switches (its gpio, its voltage, its startup-delay-us), or "rpmh:NAME MVmV",
+			//                      // a regulator RPMh gives by name (a PM8150A LDO: "rpmh:ldoc5 1800mV"); left out: not switched
 			// focus-motor = "dw9800"; // optional: a DW9800 moves the lens (an actuator node with compatible dw9800)
 			// focus-supply = "ldoc9 2800mV"; // optional: its supply, when it is switched (the actuator's
 			//                      // cam_vaf-supply: its RPMh name, and the node's rgltr-min-voltage)

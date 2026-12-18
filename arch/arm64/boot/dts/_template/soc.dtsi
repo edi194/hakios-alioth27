@@ -75,7 +75,8 @@
 		                                // ID and mask: the iommus of qcom,msm-audio-ion
 		wifi-stream = <0x1c00 0x1>;     // for "wifi-wcn6750": the Wi-Fi DSP's (the iommus of qcom,wpss or its
 		                                // remoteproc node)
-		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
+		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325" or "camera-sm8250": the IFEs' (the iommus of msm_cam_smmu_ife)
+		// camera-stream2 = <0x840 0x400>; // optional, and a second pair: another stream the IFEs write on (an SM8250's)
 	};
 
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the
@@ -86,6 +87,10 @@
 		                                // "lite" one (qcom,ife-lite, reg "ife-lite")
 		csid = <0x0acc8000>;            // ... and its CSI decoder (qcom,csid-lite, reg "csid-lite")
 		csiphy = <0x0ace0000>;          // the first CSI receiver (qcom,csiphy, cell-index 0); the others follow at 0x2000
+		// ife-version = "vfe165";      // optional: the IFE's layout, "vfe165" (default: the SM7325's) or "vfe480" (the SM8250's;
+		                                // there the CSID-lite is a part of the IFE-lite's registers, and one mapping serves both)
+		// rcg-khz = <80000 400000 400000 300000 400000 400000>;  // optional: the six RCG rates (slow AHB, CAMNOC AXI, C-PHY RX,
+		                                // CSI PHY timer, IFE CSID, IFE); left out, the SM7325's
 		// Where the clocks the driver switches are: offsets in camcc, as Linux's camcc-CODENAME.c has them (each
 		// clock's .halt_reg for a branch, .cmd_rcgr for an RCG, .gdscr for the power domain, .offset for a PLL),
 		// and the GCC's camera clocks in the GCC (gcc-CODENAME.c). How the PLLs are set up, and the dividers, are
@@ -119,6 +124,9 @@
 		ife-csid-branch = <0xc038>;     // cam_cc_ife_lite_0_csid_clk
 		ife-cphy-rx-branch = <0xc040>;  // cam_cc_ife_lite_0_cphy_rx_clk
 		ife-branch = <0xc01c>;          // cam_cc_ife_lite_0_clk
+		// ife-ahb-branch = <0xc040>;   // optional, where the SoC has them (an SM8250): cam_cc_ife_lite_ahb_clk
+		// ife-axi-branch = <0xc044>;   // cam_cc_ife_lite_axi_clk
+		// camnoc-dcd-xo-branch = <0xc11c>; // cam_cc_camnoc_dcd_xo_clk
 		gcc-ahb-branch = <0x26004>;     // gcc_camera_ahb_clk, in the GCC
 		gcc-xo-branch = <0x26028>;      // gcc_camera_xo_clk
 		gcc-hf-axi-branch = <0x26010>;  // gcc_camera_hf_axi_clk

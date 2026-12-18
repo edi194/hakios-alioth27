@@ -41,6 +41,8 @@ python3 "$HERE/bench_test.py" 2>&1 | tail -3 || failed=1
 echo "== boards (arch/arm64/boot/dts/, tools/boards.py)"
 python3 "$HERE/boards_test.py" 2>&1 | tail -3 || failed=1
 "$HERE/../tools/boards.py" check || failed=1
+echo "== the camera modules' tables (components/camera/tools/camsensor.py, V2 and V3)"
+python3 "$HERE/camsensor_v2_test.py" 2>&1 | tail -3 || failed=1
 echo "== device packages (tools/device.py)"
 python3 "$HERE/device_test.py" 2>&1 | tail -3 || failed=1
 echo "== the boot image a phone is started with (arch/arm64/boot/mkboot.py)"

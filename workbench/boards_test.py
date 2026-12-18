@@ -865,11 +865,11 @@ class Generate(Sandbox):
         path.write_text(camera(wide, front))
         self.assertEqual(self.problems(), '')
         table = boards.table_text(*boards.load())
-        for line in ('.pmic_sda = 4, .pmic_scl = 5, .pmic_reset = 0x28a, .sensor_count = 2,', '.test_sensor = 0, .darwin_sensor = 0, .darwin_front = 0xff,',
+        for line in ('.pmic_sda = 4, .pmic_scl = 5, .pmic_reset = 0x28a, .pmic_reset_pin = 255, .sensor_count = 2,', '.test_sensor = 0, .darwin_sensor = 0, .darwin_front = 0xff,',
                      '{ .name = "wide", .chip = "S5KHM2SD", .cci = 0, .cci_master = 1, .sda = 71, .scl = 72, .reset = 21,',
                      '.mclk = 1, .mclk_pin = 65, .csiphy = 1, .focus_motor = 1, .upside_down = 0, .focus_supply = "ldoc9", .focus_mv = 2800,',
-                     '.vana = { 2, 0, 2800, 106, 135 }, .vdig = { 1, 1, 1000, 0, 0 }, .vio = { 0, 0, 0, 0, 0 } },',
-                     '.vana = { 1, 3, 2800, 0, 0 }, .vdig = { 0, 0, 0, 0, 0 }, .vio = { 0, 0, 0, 0, 0 } },'):
+                     '.vana = { 2, 0, 2800, 106, 135, "" }, .vdig = { 1, 1, 1000, 0, 0, "" }, .vio = { 0, 0, 0, 0, 0, "" }, .custom1 = { 0, 0, 0, 0, 0, "" } },',
+                     '.vana = { 1, 3, 2800, 0, 0, "" }, .vdig = { 0, 0, 0, 0, 0, "" }, .vio = { 0, 0, 0, 0, 0, "" }, .custom1 = { 0, 0, 0, 0, 0, "" } },'):
             self.assertIn(line, table)
         # what a sensor's node may not say, each with the reason
         for wrong, said in ((wide.replace('"S5KHM2SD"', '"IMX766"'), 'chip = \'IMX766\': one of OV02B10'),

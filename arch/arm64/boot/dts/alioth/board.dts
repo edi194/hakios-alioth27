@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660", "slpi", "modem-sdx55", "haptic-aw8697", "torch-pm8150l", "nfc-sn100u";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "camera-sm8250", "gpu-a660", "slpi", "modem-sdx55", "haptic-aw8697", "torch-pm8150l", "nfc-sn100u";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -81,6 +81,78 @@
 		firmware = "fw";
 		memory = <0x88c00000>;
 		memory-size = <0x02f00000>;
+	};
+
+	// The cameras, for the feature "camera-sm8250" (the same driver as "camera-sm7325"): an SM8250's camera blocks,
+	// the sensors powered by the PM8008 on QUP SE16 and by the PM8150A's LDOs. Every number is from the phone's tree
+	// (alioth-input: cam-sensor0 wide, cam-sensor1 front, cam-sensor2 ultra, cam-sensor3 macro) and the iOS 16 port of
+	// this phone (ref/hakios-alioth16, devices/redmi-k40). NOT SEEN ON THE PHONE with this driver: cam= bring-up is
+	// still to do; the modules' tables are made from firmware/alioth/fw-camera.
+	camera {
+		pmic-pins = <48 49>;           // the PM8008's I2C: SE16's data and clock
+		pmic-reset-pin = <77>;          // the PM8008's reset: a pin of the SoC (Android's pm8008_active), not a PMIC GPIO
+		test-sensor = "wide";          // the one cam=1 to cam=4 work on (the main camera)
+		darwin-sensor = "wide";        // Darwin's back camera
+		darwin-front = "front";        // ... and its front one
+
+		sensor@0 {
+			name = "wide";
+			chip = "IMX582";           // 48 MP, Sony; Android's cam-sensor0
+			cci = <0 0>;
+			pins = <101 102>;          // CCI0 master 0
+			reset = <93>;
+			mclk = <0>;
+			mclk-pin = <94>;
+			csiphy = <1>;
+			vana = "ldo7 2900mV";      // PM8008 L7
+			vdig = "ldo2 1100mV";      // PM8008 L2
+			vio = "rpmh:ldoc5 1800mV"; // PM8150A L5, shared by the four sensors
+			custom1 = "ldo6 1800mV";   // PM8008 L6: the module's CUSTOM1 (power step kind 6)
+			focus-motor = "dw9800";    // the lens motor on the sensor's bus
+			focus-supply = "ldoc7 2856mV"; // PM8150A L7
+		};
+
+		sensor@1 {
+			name = "front";
+			chip = "S5K3T2";           // 20 MP, Samsung; cam-sensor1
+			cci = <1 1>;
+			pins = <107 108>;          // CCI1 master 1
+			reset = <109>;
+			mclk = <3>;
+			mclk-pin = <97>;
+			csiphy = <4>;
+			vana = "ldo5 2800mV";      // PM8008 L5
+			vdig = "ldo1 1050mV";      // PM8008 L1
+			vio = "rpmh:ldoc5 1800mV";
+		};
+
+		sensor@2 {
+			name = "ultra-wide";
+			chip = "IMX355";           // 8 MP, Sony; cam-sensor2
+			cci = <1 0>;
+			pins = <105 106>;          // CCI1 master 0
+			reset = <78>;
+			mclk = <2>;
+			mclk-pin = <96>;
+			csiphy = <2>;
+			vana = "ldo3 2700mV";      // PM8008 L3
+			vdig = "rpmh:ldoc3 1200mV"; // PM8150A L3
+			vio = "rpmh:ldoc5 1800mV";
+		};
+
+		sensor@3 {
+			name = "macro";
+			chip = "S5K5E9";           // 5 MP, Samsung; cam-sensor3 (an OFilm one is a HI556: list it instead)
+			cci = <0 1>;
+			pins = <103 104>;          // CCI0 master 1
+			reset = <92>;
+			mclk = <1>;
+			mclk-pin = <95>;
+			csiphy = <0>;
+			vana = "ldo4 2800mV";      // PM8008 L4
+			vdig = "rpmh:ldoc2 1200mV"; // PM8150A L2 (the display's too: never switched off by this driver)
+			vio = "rpmh:ldoc5 1800mV";
+		};
 	};
 
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.

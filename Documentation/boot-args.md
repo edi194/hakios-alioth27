@@ -306,7 +306,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `cam_fake_fps` | cam_fake_fps: frames a second (default 5: QEMU's processor is slow). |
 | `cam_frames` | cam_frames=N: how many frames are taken, 1 to 300 (default 8) |
 | `cam_gain` | LINES, cam_gain=N (OV02B10: 0x22, 16 is 1x; |
-| `cam_keep_mb` | Memory in one piece for the host (cam_keep_mb, default 24: a 12-megapixel NV12 picture of cam=5, or two frames of cam=3 and cam=4 up to 12 MB each), taken now, while the system's memory still is in large pieces. |
+| `cam_keep_mb` | Memory in one piece for the host (cam_keep_mb, default 48: a 12-megapixel NV12 picture of cam=5, or two frames of cam=3 and cam=4 -- a 4000x3000 RAW10 frame is 14.3 MB each), taken now, while the system's memory still is in large pieces. |
 | `cam_mode` | table ("resN": boot-arg cam_mode=N, or the mode with the fewest pixels: the macro's 1600x1200 RAW10 on one lane at 665.6 Mbit/s, 30 frames a second; the wide one's 1920x1080 RAW10 on three C-PHY trios at 3.11 Gbit/s each, 120 frames a second); the sensor's CSIPHY, CSID-lite 0's RX from that PHY and… |
 | `cam_pattern` | The OV02B10's own colour bars (cam_pattern=1) are still taken for GBRG, as before: the module file says nothing of them. |
 | `cam_sensor` | cam_sensor=NAME picks one by its name in the board (the start of it, up to a dash, will do: "ultra"); without it, the board's test-sensor, and for cam=5 its darwin-sensor (the back camera; darwin-front, the front one). |

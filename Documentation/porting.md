@@ -374,7 +374,7 @@ Stated plainly, so nobody finds out the hard way:
   managers are named MC0, SH0 and ACV. `ddr=1` only looks and prints what your SoC has.
 - **Sound, microphones, camera and Wi-Fi** are drivers of particular parts: a WCD938x codec on
   SoundWire, a WCN6750 radio on the SoC's Wi-Fi DSP, four camera sensor chips (`chips[]` in
-  `board/camera.c`) on an SM7325's camera blocks. They are the largest share of the work on a new
+  `board/camera.c`) on an SM7325's or an SM8250's camera blocks. They are the largest share of the work on a new
   phone. Everything that differs between phones with those parts is data:
   - in the SoC file: where the blocks are (`pins { }`, `clocks { }`, `rpmh { }`, `ipc { }`, `lpass { }`,
     `camera { }`), the LPASS pins of the microphones' SoundWire (`lpass { }` `swr-tx-pins`), and the

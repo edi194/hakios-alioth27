@@ -91,6 +91,13 @@ enum {
 	HAKIOS_SUPPLY_NONE = 0,                 /* not switched: always on, or not there */
 	HAKIOS_SUPPLY_LDO  = 1,                 /* "ldoN MVmV": a regulator of the sensors' PMIC (a PM8008's LDO1 to LDO7), at a set point */
 	HAKIOS_SUPPLY_GPIO = 2,                 /* "gpioN MVmV USus": a fixed regulator that a pin of the SoC switches */
+	HAKIOS_SUPPLY_RPMH = 3,                 /* "rpmh:NAME MVmV": a regulator RPMh knows by name (a PM8150A LDO, "ldocN"), at a set point */
+};
+
+/* the image front end's register layout (soc: camera { } ife-version; board/camera.c) */
+enum {
+	HAKIOS_IFE_VFE165 = 0,                  /* the SM7325's (Titan 165): its own top, bus and write master */
+	HAKIOS_IFE_VFE480 = 1,                  /* the SM8250's (Titan 480, the VFE-lite 480) */
 };
 
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
@@ -187,7 +194,7 @@ struct hakios_board {
 	struct {
 		uint32_t apps;
 		/* the streams parts' DMA comes in on: ID and mask (the device tree's iommus); 0, 0: not said */
-		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], sensor_stream[2], modem_stream[2];
+		uint16_t audio_stream[2], wifi_stream[2], camera_stream[2], camera_stream2[2], sensor_stream[2], modem_stream[2];
 	} smmu;
 
 	/* the camera subsystem's blocks (soc: camera { }) */
@@ -204,11 +211,14 @@ struct hakios_board {
 		uint32_t pll0_config[9], pll2_config[5];
 		uint8_t pll0_even_source, pll0_odd_source, pll2_source;
 		uint8_t mclk_count, csiphy_count;
+		uint8_t ife_version;            /* the IFE's layout: HAKIOS_IFE_* */
+		uint32_t rcg_khz[6];            /* the camera's RCG rates, in the driver's order (0: the SM7325's) */
 		uint32_t mclk_rcg[HAKIOS_CAMERA_CLOCKS], mclk_branch[HAKIOS_CAMERA_CLOCKS];
 		uint32_t csiphy_branch[HAKIOS_CAMERA_CLOCKS], csiphy_timer_rcg[HAKIOS_CAMERA_CLOCKS],
 		    csiphy_timer_branch[HAKIOS_CAMERA_CLOCKS];
 		uint32_t slow_ahb_rcg, camnoc_axi_rcg, cphy_rx_rcg, ife_csid_rcg, ife_rcg;
 		uint32_t cpas_ahb_branch, camnoc_axi_branch, ife_csid_branch, ife_cphy_rx_branch, ife_branch;
+		uint32_t ife_ahb_branch, ife_axi_branch, camnoc_dcd_xo_branch;   /* 0: not there (an SM8250 has them) */
 		/* ... and in the global clock controller (clocks { } gcc): the camera's bus and crystal clocks */
 		uint32_t gcc_ahb_branch, gcc_xo_branch, gcc_hf_axi_branch, gcc_sf_axi_branch;
 	} camera;
@@ -404,7 +414,8 @@ struct hakios_board {
 	/* the cameras as the phone has them wired (board: camera { } and its sensor@N { }) */
 	struct {
 		uint8_t pmic_sda, pmic_scl;     /* the I2C bus of the PMIC whose regulators feed the sensors (a PM8008) */
-		uint16_t pmic_reset;            /* the PMIC GPIO its reset is on: SPMI slave << 8 | the peripheral's high byte */
+		uint16_t pmic_reset;            /* the PMIC GPIO its reset is on: SPMI slave << 8 | the peripheral's high byte; 0: none */
+		uint16_t pmic_reset_pin;        /* ... or the SoC's pin it is on instead (a TLMM GPIO); 0xff: none */
 		uint8_t sensor_count;           /* 0: the board says nothing of its cameras */
 		uint8_t test_sensor;            /* which the driver works on by itself (cam=1..4) */
 		uint8_t darwin_sensor, darwin_front;  /* Darwin's back camera (cam=5) and its front one (0xff: none) */
@@ -425,7 +436,8 @@ struct hakios_board {
 				uint8_t ldo;            /* _LDO: which */
 				uint16_t mv;            /* the set point (for _GPIO: what the switched regulator gives) */
 				uint16_t gpio, ramp_us; /* _GPIO: the pin, active high, and how long the regulator takes */
-			} vana, vdig, vio;
+				char rail[8];   /* _RPMH: the regulator's name in RPMh's command database */
+			} vana, vdig, vio, custom1;
 		} sensors[4];
 	} cameras;
 
