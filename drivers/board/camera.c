@@ -752,7 +752,7 @@ ldo_off(unsigned n)
 
 #define GCC_PHYS                (hakios_board()->clocks.gcc)    /* the SoC file's clocks { } */
 #define CAMERA                  (hakios_board()->camera)        /* the SoC file's camera { } */
-#define GCC_CAMERA_AHB_CBCR     (CAMERA.gcc_ahb_branch)         /* always on (Linux keeps it so) */
+#define GCC_CAMERA_AHB_CBCR     (CAMERA.gcc_ahb_branch)         /* [0] enable, [31] the clock is off */
 #define GCC_CAMERA_XO_CBCR      (CAMERA.gcc_xo_branch)
 #define CAMCC_PHYS              (CAMERA.camcc)
 #define CAMCC_SIZE              0x20000UL
@@ -765,6 +765,8 @@ ldo_off(unsigned n)
 #define TITAN_TOP_GDSCR         (CAMERA.top_gdsc)       /* [0] collapse, [11] keep the registers, [31] on */
 #define GDSC_COLLAPSE           1u
 #define GDSC_ON                 (1u << 31)
+#define CLOCK_ENABLE            1u              /* a branch register's [0]: the gate open */
+#define CLOCK_OFF               (1u << 31)      /* ... and [31]: the clock is halted */
 
 static vm_offset_t gcc, camcc;
 static bool gdsc_switched, mclk_switched, pll2_switched;
@@ -812,10 +814,43 @@ mclk_24mhz_n(void)
 static void
 show_clocks(void)
 {
-	say("camera: GCC: camera AHB %#x, camera XO %#x\n", rd(gcc + GCC_CAMERA_AHB_CBCR), rd(gcc + GCC_CAMERA_XO_CBCR));
-	say("camera: camcc: titan top GDSC %#x; the sensor's MCLK RCG cmd %#x cfg %#x m %#x n %#x d %#x, branch %#x\n", rd(camcc + TITAN_TOP_GDSCR),
-	    rd(camcc + MCLK_CMD_RCGR), rd(camcc + MCLK_CFG_RCGR), rd(camcc + MCLK_M), rd(camcc + MCLK_N), rd(camcc + MCLK_D),
-	    rd(camcc + MCLK_CBCR));
+	uint32_t ahb = rd(gcc + GCC_CAMERA_AHB_CBCR), xo = rd(gcc + GCC_CAMERA_XO_CBCR), gdscr;
+	bool switched = false;
+
+	say("camera: GCC: camera AHB %#x, camera XO %#x\n", ahb, xo);
+	/*
+	 * camcc is not to be read while the camera AHB's branch is halted: on this phone that read was an
+	 * external abort, an SError ("Unhandled implementation specific error", cam=1, AHB 0x80000000).
+	 * The bus is switched on for the reads and put back afterwards, as the reference port of this
+	 * phone does before it touches CamCC.
+	 */
+	if (ahb & CLOCK_OFF) {
+		wr(gcc + GCC_CAMERA_AHB_CBCR, ahb | CLOCK_ENABLE);
+		for (uint32_t waited = 0; waited <= 1000 && !switched; waited += 10) {
+			switched = !(rd(gcc + GCC_CAMERA_AHB_CBCR) & CLOCK_OFF);
+			if (!switched) {
+				spin_us(10);
+			}
+		}
+		if (!switched) {
+			say("camera: the camera AHB did not come on (still %#x): camcc not read\n", rd(gcc + GCC_CAMERA_AHB_CBCR));
+			wr(gcc + GCC_CAMERA_AHB_CBCR, ahb);
+			return;
+		}
+		say("camera: the camera AHB was halted: on for the camcc reads\n");
+	}
+	gdscr = rd(camcc + TITAN_TOP_GDSCR);
+	say("camera: camcc: titan top GDSC %#x", gdscr);
+	if (gdscr & GDSC_ON) {
+		say("; the sensor's MCLK RCG cmd %#x cfg %#x m %#x n %#x d %#x, branch %#x\n", rd(camcc + MCLK_CMD_RCGR),
+		    rd(camcc + MCLK_CFG_RCGR), rd(camcc + MCLK_M), rd(camcc + MCLK_N), rd(camcc + MCLK_D), rd(camcc + MCLK_CBCR));
+	} else {
+		say(" (the power domain is off: the MCLK registers are not read)\n");
+	}
+	if (switched) {
+		wr(gcc + GCC_CAMERA_AHB_CBCR, (rd(gcc + GCC_CAMERA_AHB_CBCR) & ~CLOCK_ENABLE) | (ahb & CLOCK_ENABLE));
+		say("camera: the camera AHB back as it was (%#x)\n", rd(gcc + GCC_CAMERA_AHB_CBCR));
+	}
 }
 
 /* camcc's registers: only these, each read back (an RCG's update bit and a GDSC's status by waiting for them) */
