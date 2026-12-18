@@ -77,6 +77,7 @@ main(int argc, char **argv)
 		printf("loc_enable: Location Services %s (asked %s)\n",
 		    [CLLocationManager locationServicesEnabled] ? "on" : "off", on ? "on" : "off");
 		dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+	dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW);
 		for (int i = first; i < argc; i++) {
 			NSString *bundle = [NSString stringWithUTF8String:argv[i]];
 			int before, now;

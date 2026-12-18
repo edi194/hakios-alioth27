@@ -2,3 +2,4 @@
 /hakios/bin/location_status debug
 /hakios/bin/loc_enable 1 com.apple.Maps &
 /hakios/bin/location_status loop 10 &
+/hakios/bin/rwtouch wait 45 open com.apple.Maps
