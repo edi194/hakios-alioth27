@@ -3297,6 +3297,35 @@ run_steps(void)
 	printf("adsp: over after step %u; %s\n", done, last_write);
 }
 
+/*
+ * The firmware may be in the small image (hakios_image_file) or on the root, which is switched to
+ * the system image after this thread starts (init/stage0dsu.c): wait for either, as the modem's
+ * driver does (board/mpss.c, wait_for_image), up to two minutes.
+ */
+static void
+wait_for_image(void)
+{
+	vfs_context_t context = vfs_context_kernel();
+	uint64_t size;
+
+	for (unsigned waited = 0; waited < 600; waited++) {
+		vnode_t vnode = NULLVP;
+
+		if (hakios_image_file("fw", "adsp.mdt", &size, NULL) != NULL) {
+			return;
+		}
+		if (rootvnode != NULLVP && vnode_lookup("/fw/adsp.mdt", 0, &vnode, context) == 0) {
+			vnode_put(vnode);
+			if (waited != 0) {
+				printf("adsp: the root has its image after %u ms\n", waited * 200);
+			}
+			return;
+		}
+		sleep_ms(200);
+	}
+	printf("adsp: no adsp.mdt in the small image nor on the root after two minutes\n");
+}
+
 static void
 whole_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -3307,6 +3336,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
 		sleep_ms(200);
 	}
+	wait_for_image();
 	run_steps();
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
