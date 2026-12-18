@@ -4697,6 +4697,56 @@ cc_bb_release(uint32_t local_port)
 	    QRTR_NODE_BCAST, QRTR_PORT_CTRL, del, sizeof(del), false));
 }
 
+/* mdm_loc=1 and what it brings (time, XTRA, opmode): once per boot, for both the CommCenter path
+ * (step_cc) and the plain QRTR one (step_qrtr). The LOC service is taken only when loc.wanted is set
+ * before the QRTR services are seen: (!mdm_cc || loc.wanted) in the service loop. */
+static void
+loc_args(void)
+{
+	static bool done;
+
+	if (done) {
+		return;
+	}
+	done = true;
+	{
+		uint32_t want = 0;
+
+		loc.wanted = PE_parse_boot_argn("mdm_loc", &want, sizeof(want)) && want != 0;
+		/* low power (airplane) keeps only GNSS; with CommCenter the radio stays online (mdm_opmode still wins) */
+		loc.opmode_wanted = mdm_cc ? 0 : 1;
+		(void)PE_parse_boot_argn("mdm_opmode", &loc.opmode_wanted, sizeof(loc.opmode_wanted));
+		{
+			uint32_t time_arg = 0;
+
+			/*
+			 * (2026-11-14, the owner: "能加的辅助就都要给") every assistance ON with the session: the time (mdm_time=0
+			 * leaves it out), XTRA (mdm_xtra=0), and the seed position and precise time from userland
+			 * (kern.hakios.gnss_seed / gnss_time, always taken when written)
+			 */
+			time_arg = 1;
+			(void)PE_parse_boot_argn("mdm_time", &time_arg, sizeof(time_arg));
+			loc.time_wanted = loc.wanted && time_arg != 0;
+			/* (kern.hakios.gnss_xtra waits for the file from userland; mdm_xtra_part=N bytes a part) */
+			time_arg = 1;
+			(void)PE_parse_boot_argn("mdm_xtra", &time_arg, sizeof(time_arg));
+			if (loc.wanted && time_arg != 0) {
+				xtra.part_size = XTRA_PART_MAX;
+				(void)PE_parse_boot_argn("mdm_xtra_part", &xtra.part_size, sizeof(xtra.part_size));
+				time_arg = 0;
+				if (PE_parse_boot_argn("mdm_xtra_msg", &time_arg, sizeof(time_arg)) &&
+				    (time_arg == LOC_INJECT_PREDICTED || time_arg == LOC_INJECT_XTRA_DATA)) {
+					xtra.msg = (uint16_t)time_arg;
+					xtra.msg_forced = true;
+				}
+				__atomic_store_n(&xtra.state, 1, __ATOMIC_RELEASE);
+			}
+		}
+		say("mdm: 7: loc: %s\n", loc.wanted ? "a GNSS session once LOC is there (mdm_loc=1), listened to for 240 s" :
+		    "not asked for (mdm_loc=1 starts a GNSS session)");
+	}
+}
+
 static bool
 step_cc(void)
 {
@@ -4707,6 +4757,7 @@ step_cc(void)
 	uint64_t data_retry_ms = 0;
 	int err;
 
+	loc_args();
 	memset(&ipcr, 0, sizeof(ipcr));
 	memset(&efsq, 0, sizeof(efsq));
 	memset(&cc_wait, 0, sizeof(cc_wait));
@@ -5036,41 +5087,7 @@ step_qrtr(void)
 	say("mdm: 6: QRTR on the IPCR channels: our HELLO, then what the modem tells of its services\n");
 	memset(&ipcr, 0, sizeof(ipcr));
 	server_count = 0;
-	{
-		uint32_t want = 0;
-
-		loc.wanted = PE_parse_boot_argn("mdm_loc", &want, sizeof(want)) && want != 0;
-		loc.opmode_wanted = 1;                          /* low power (airplane): GNSS on, cellular radio off */
-		(void)PE_parse_boot_argn("mdm_opmode", &loc.opmode_wanted, sizeof(loc.opmode_wanted));
-		{
-			uint32_t time_arg = 0;
-
-			/*
-			 * (2026-11-14, the owner: "能加的辅助就都要给") every assistance ON with the session: the time (mdm_time=0
-			 * leaves it out), XTRA (mdm_xtra=0), and the seed position and precise time from userland
-			 * (kern.hakios.gnss_seed / gnss_time, always taken when written)
-			 */
-			time_arg = 1;
-			(void)PE_parse_boot_argn("mdm_time", &time_arg, sizeof(time_arg));
-			loc.time_wanted = loc.wanted && time_arg != 0;
-			/* (kern.hakios.gnss_xtra waits for the file from userland; mdm_xtra_part=N bytes a part) */
-			time_arg = 1;
-			(void)PE_parse_boot_argn("mdm_xtra", &time_arg, sizeof(time_arg));
-			if (loc.wanted && time_arg != 0) {
-				xtra.part_size = XTRA_PART_MAX;
-				(void)PE_parse_boot_argn("mdm_xtra_part", &xtra.part_size, sizeof(xtra.part_size));
-				time_arg = 0;
-				if (PE_parse_boot_argn("mdm_xtra_msg", &time_arg, sizeof(time_arg)) &&
-				    (time_arg == LOC_INJECT_PREDICTED || time_arg == LOC_INJECT_XTRA_DATA)) {
-					xtra.msg = (uint16_t)time_arg;
-					xtra.msg_forced = true;
-				}
-				__atomic_store_n(&xtra.state, 1, __ATOMIC_RELEASE);
-			}
-		}
-		say("mdm: 7: loc: %s\n", loc.wanted ? "a GNSS session once LOC is there (mdm_loc=1), listened to for 240 s" :
-		    "not asked for (mdm_loc=1 starts a GNSS session)");
-	}
+	loc_args();
 	error = alioth_mhi_open(&mhi, IPCR_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPCR_EVENT_RING, IPCR_ELEMENTS, IPCR_SLOT, NULL, NULL);
 	if (error == 0) {
 		error = alioth_mhi_open(&mhi, IPCR_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPCR_EVENT_RING, IPCR_ELEMENTS, IPCR_SLOT,
