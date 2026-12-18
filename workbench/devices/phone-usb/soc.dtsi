@@ -1,0 +1,20 @@
+/dts-v1/;
+
+// A made-up chip with the blocks a USB controller's driver looks at: GCC, the apps SMMU and the
+// DWC3's window (the Qualcomm wrapper 0xf8800 into it). Addresses where no real chip has them.
+/ {
+	name = "soc-usb";
+	description = "A made-up chip for the tests, a DWC3 USB controller";
+
+	clocks {
+		gcc = <0x00100000>;
+	};
+
+	smmu {
+		apps = <0x15000000>;
+	};
+
+	usb {
+		controller = <0x0a600000>;
+	};
+};

@@ -73,6 +73,12 @@
 		                                // N x 0x1000 into the qcom,tcsr-mutex block (0x1f40000 + 3 x 0x1000)
 	};
 
+	// The USB 3.0 DRD controller (usb_1): the DWC3's window; the Qualcomm wrapper (QSCRATCH) is 0xf8800 into
+	// it, and the apps SMMU's stream 0 is its DMA's (Linux's sm8250.dtsi usb_1 / usb_1_dwc3).
+	usb {
+		controller = <0x0a600000>;
+	};
+
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {

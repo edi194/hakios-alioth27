@@ -67,6 +67,13 @@
 		//                              // Optional; 0 (the first bus) if left out
 	};
 
+	// The USB controller, for the feature "usb-dwc3": the DWC3 core's window (Linux's usb_1_dwc3 reg, the
+	// Qualcomm wrapper at +0xf8800). Its PHYs, the Type-C port and its PD PHY are named here when a driver
+	// needs them; the SMMU stream is smmu { }'s.
+	usb {
+		controller = <0x0a600000>;
+	};
+
 	// The SMMU between the SoC's devices and memory, for the part drivers that give a device its addresses
 	// (the speakers' audio path, the cameras, Wi-Fi). The GPU's own is in adreno { }.
 	smmu {

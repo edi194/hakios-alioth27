@@ -34,6 +34,7 @@ extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
 extern void hakios_nfc_init(void);              /* bsd/dev/board/nfc.c */
+extern void hakios_usb_init(void);              /* bsd/dev/board/usb.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void alioth_mdm_init(void);              /* bsd/dev/board/alioth_mdm.c */
 
@@ -156,6 +157,9 @@ hakios_drivers_init(void)
 	}
 	if (CONFIG_TORCH) {
 		hakios_torch_init();  /* boot-arg torch=N: the flashlight */
+	}
+	if (CONFIG_USB_DWC3) {
+		hakios_usb_init();  /* boot-arg usb=N: the USB controller, a look or a serial port */
 	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */

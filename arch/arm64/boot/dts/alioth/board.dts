@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "camera-sm8250", "gpu-a660", "adsp", "mic-wcd938x", "slpi", "modem-sdx55", "haptic-aw8697", "torch-pm8150l", "nfc-sn100u";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "camera-sm8250", "gpu-a660", "adsp", "mic-wcd938x", "slpi", "modem-sdx55", "haptic-aw8697", "torch-pm8150l", "nfc-sn100u", "usb-dwc3";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
