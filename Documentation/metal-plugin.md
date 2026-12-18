@@ -180,6 +180,11 @@ this machine: `metal_air_dump=1`, `components/metal/plugin/tools/airdump.py`, `s
   pixel with any alpha at all -- measured inside Preferences, on the `_image` of each row's `_SwiftUIProxyImage`;
   the same rows on every opening, with the icon cache moved aside or the agent restarted. With the device all ten
   rows of the first screen have their icons and the home screen's are whole.
+- **`metal_not=` is a bisect switch, not a setting.** `metal_not=NAME,NAME` takes a process back off the device
+  (backboardd never). It was needed while `iconservicesagent`'s RenderBox effects did not link and its icons came
+  out empty; they link now and the agent draws the home screen's icons whole on the device (its 192x192 `RGhA`
+  surfaces in the log), so no boot needs `metal_not=iconservicesagent` any more. Keep it for taking one process
+  off while a new trouble is narrowed down.
 - **Tile shaders** stay refused while `supportsTileShaders` is NO, as it is.
 - **Other phones' GPUs.** The driver's tables are the A635's (chip 0x06030500, redwood's Adreno 642L). It
   refuses another chip by name rather than hang it (`hakios_metal_chip_known`). Renoir's Adreno 642

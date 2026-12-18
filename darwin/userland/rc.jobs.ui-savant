@@ -1,0 +1,23 @@
+# UI test: RC_JOBS=darwin/userland/rc.jobs.ui-savant
+# Boot with oslog=WidgetRenderer,Weather,weatherd,Calendar,chronod,SpringBoard (and optionally metal_fps=1):
+# oslog --boot then copies those processes' os_log lines to /dev/console, where the fastboot log has them.
+# The home screen's Weather and Calendar widgets, Weather and Calendar themselves, and the glass while paging.
+# The Wi-Fi network is joined by the kernel from firmware/alioth/fw/network (never committed).
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+# What the Weather widget waits on: weatherd has a Mach service but nothing looks it up at boot.
+/hakios/bin/xpc_wake com.apple.weatherd.weatherkit com.apple.weatherd.database &
+/hakios/bin/sapd_tail 20 >> /dev/console &
+# the lock screen up, then the home screen with its widgets
+/hakios/bin/rwtouch wait 100 swipe 0.5 0.985 0.5 0.3 200 wait 25
+/bin/ps -A
+# Weather, then Calendar, then back to the home screen (each close draws the widgets again)
+/hakios/bin/rwtouch open com.apple.weather wait 15 swipe 0.5 0.995 0.5 0.55 150 wait 5
+/hakios/bin/rwtouch open com.apple.mobilecal wait 15 swipe 0.5 0.995 0.55 0.5 150 wait 5
+# pages, for the glass of the dock, the search field and the widget corners
+/hakios/bin/rwtouch swipe 0.85 0.5 0.15 0.5 250 wait 1 swipe 0.15 0.5 0.85 0.5 250 wait 5
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A
