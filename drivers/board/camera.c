@@ -811,32 +811,64 @@ mclk_24mhz_n(void)
 	return n;
 }
 
+/*
+ * The camera AHB, switched on for a camcc read and put back after it: a camcc read while the branch is
+ * halted is an external abort on this phone (an SError: "Unhandled implementation specific error",
+ * seen with cam=1 and AHB 0x80000000). The reference port of this phone switches it on too before it
+ * touches CamCC.
+ */
+struct camcc_bus {
+	uint32_t        ahb;
+	bool            switched;
+};
+
+static bool
+camcc_bus_on(struct camcc_bus *bus)
+{
+	bus->ahb = rd(gcc + GCC_CAMERA_AHB_CBCR);
+	bus->switched = false;
+	if (!(bus->ahb & CLOCK_OFF)) {
+		return true;
+	}
+	wr(gcc + GCC_CAMERA_AHB_CBCR, bus->ahb | CLOCK_ENABLE);
+	for (uint32_t waited = 0; waited <= 1000; waited += 10) {
+		if (!(rd(gcc + GCC_CAMERA_AHB_CBCR) & CLOCK_OFF)) {
+			bus->switched = true;
+			return true;
+		}
+		spin_us(10);
+	}
+	wr(gcc + GCC_CAMERA_AHB_CBCR, (rd(gcc + GCC_CAMERA_AHB_CBCR) & ~CLOCK_ENABLE) | (bus->ahb & CLOCK_ENABLE));
+	return false;
+}
+
+static void
+camcc_bus_put(struct camcc_bus *bus)
+{
+	uint32_t now;
+
+	if (!bus->switched) {
+		return;
+	}
+	wr(gcc + GCC_CAMERA_AHB_CBCR, (rd(gcc + GCC_CAMERA_AHB_CBCR) & ~CLOCK_ENABLE) | (bus->ahb & CLOCK_ENABLE));
+	bus->switched = false;
+	now = rd(gcc + GCC_CAMERA_AHB_CBCR);
+	say("camera: the camera AHB %s (%#x)\n", now & CLOCK_OFF ? "put back, halted" : "left running: it did not halt again", now);
+}
+
 static void
 show_clocks(void)
 {
-	uint32_t ahb = rd(gcc + GCC_CAMERA_AHB_CBCR), xo = rd(gcc + GCC_CAMERA_XO_CBCR), gdscr;
-	bool switched = false;
+	struct camcc_bus bus;
+	uint32_t xo = rd(gcc + GCC_CAMERA_XO_CBCR), gdscr;
+	bool on = camcc_bus_on(&bus);
 
-	say("camera: GCC: camera AHB %#x, camera XO %#x\n", ahb, xo);
-	/*
-	 * camcc is not to be read while the camera AHB's branch is halted: on this phone that read was an
-	 * external abort, an SError ("Unhandled implementation specific error", cam=1, AHB 0x80000000).
-	 * The bus is switched on for the reads and put back afterwards, as the reference port of this
-	 * phone does before it touches CamCC.
-	 */
-	if (ahb & CLOCK_OFF) {
-		wr(gcc + GCC_CAMERA_AHB_CBCR, ahb | CLOCK_ENABLE);
-		for (uint32_t waited = 0; waited <= 1000 && !switched; waited += 10) {
-			switched = !(rd(gcc + GCC_CAMERA_AHB_CBCR) & CLOCK_OFF);
-			if (!switched) {
-				spin_us(10);
-			}
-		}
-		if (!switched) {
-			say("camera: the camera AHB did not come on (still %#x): camcc not read\n", rd(gcc + GCC_CAMERA_AHB_CBCR));
-			wr(gcc + GCC_CAMERA_AHB_CBCR, ahb);
-			return;
-		}
+	say("camera: GCC: camera AHB %#x, camera XO %#x\n", bus.ahb, xo);
+	if (!on) {
+		say("camera: the camera AHB did not come on: camcc not read\n");
+		return;
+	}
+	if (bus.switched) {
 		say("camera: the camera AHB was halted: on for the camcc reads\n");
 	}
 	gdscr = rd(camcc + TITAN_TOP_GDSCR);
@@ -847,10 +879,7 @@ show_clocks(void)
 	} else {
 		say(" (the power domain is off: the MCLK registers are not read)\n");
 	}
-	if (switched) {
-		wr(gcc + GCC_CAMERA_AHB_CBCR, (rd(gcc + GCC_CAMERA_AHB_CBCR) & ~CLOCK_ENABLE) | (ahb & CLOCK_ENABLE));
-		say("camera: the camera AHB back as it was (%#x)\n", rd(gcc + GCC_CAMERA_AHB_CBCR));
-	}
+	camcc_bus_put(&bus);
 }
 
 /* camcc's registers: only these, each read back (an RCG's update bit and a GDSC's status by waiting for them) */
@@ -1657,6 +1686,17 @@ show_smmu(void)
 static void
 show_plls(void)
 {
+	struct camcc_bus bus;
+
+	if (!camcc_bus_on(&bus)) {
+		say("camera: camcc's PLLs not read: the camera AHB did not come on\n");
+		return;
+	}
+	if (!(rd(camcc + TITAN_TOP_GDSCR) & GDSC_ON)) {
+		say("camera: camcc's PLLs not read: the titan top power domain is off\n");
+		camcc_bus_put(&bus);
+		return;
+	}
 	for (unsigned p = 0; p <= 6; p += 6) {
 		vm_offset_t pll = camcc + 0x1000UL * p;
 
@@ -1664,6 +1704,7 @@ show_plls(void)
 		    "alpha %#x\n", p, rd(pll + 0x00), rd(pll + 0x04), rd(pll + 0x08), rd(pll + 0x0c), rd(pll + 0x10), rd(pll + 0x18),
 		    rd(pll + 0x1c), rd(pll + 0x20), rd(pll + 0x38), rd(pll + 0x30), rd(pll + 0x40));
 	}
+	camcc_bus_put(&bus);
 }
 
 static void
@@ -4802,14 +4843,17 @@ look(void)
 	if (hw->vana.kind == HAKIOS_SUPPLY_GPIO) {
 		show_pin(hw->vana.gpio, "the sensor's VANA switch");
 	}
-	if (!pgpio_found || pgpio_read(PGPIO_TYPE, &type) != NULL || pgpio_read(PGPIO_SUBTYPE, &subtype) != NULL ||
+	if (PMIC_RESET_PIN != 0xff) {
+		show_pin(PMIC_RESET_PIN, "the PM8008's reset (a pin of the SoC)");
+	} else if (!pgpio_found || pgpio_read(PGPIO_TYPE, &type) != NULL || pgpio_read(PGPIO_SUBTYPE, &subtype) != NULL ||
 	    pgpio_read(PGPIO_RT_STS, &sts) != NULL || !pgpio_read_all(regs)) {
 		say("camera: the PM8008i's reset GPIO cannot be read\n");
 		return;
+	} else {
+		say("camera: the PM8008i's reset GPIO: type 0x%02x subtype 0x%02x, at %u; vin 0x%02x pull 0x%02x mode 0x%02x "
+		    "source 0x%02x enable 0x%02x: %s\n", type, subtype, sts & 1, regs[0], regs[1], regs[2], regs[3], regs[4],
+		    pgpio_active(regs) ? "as Android's pm8008i_active (out of reset)" : "not as Android's pm8008i_active");
 	}
-	say("camera: the PM8008i's reset GPIO: type 0x%02x subtype 0x%02x, at %u; vin 0x%02x pull 0x%02x mode 0x%02x "
-	    "source 0x%02x enable 0x%02x: %s\n", type, subtype, sts & 1, regs[0], regs[1], regs[2], regs[3], regs[4],
-	    pgpio_active(regs) ? "as Android's pm8008i_active (out of reset)" : "not as Android's pm8008i_active");
 	if (!pm8008_get(PM8008_CHIP, REVID_BASE, revid, 4)) {
 		say("camera: the PM8008i does not answer (in reset, or its bus is not at rest)\n");
 		return;
