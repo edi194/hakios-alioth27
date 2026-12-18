@@ -597,7 +597,7 @@ pins_restore(void)
 #define CODEC_TX_ID                     0x000d01170223ull       /* the tree's wcd938x-tx-slave */
 #define SWRS_SCP_INT_STATUS_MASK_1      0x41
 
-static bool tx_clocks_taken, master_taken;
+static bool tx_clocks_taken, master_taken, hctl_taken;
 static uint32_t found_hctl;
 static uint8_t read_id = 0;
 
@@ -653,18 +653,24 @@ static bool
 master_on(void)
 {
 	uint32_t ssp = SWR_BUS_HZ * 2 / (SWR_ROWS * SWR_COLUMNS * SWR_FRAME_SYNC_HZ), cfg;
+	uint32_t version = swr_rd(0);           /* COMP_HW_VERSION */
 	bool linked = false;
 
-	if (tx_hctl.base == 0) {
-		tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
-	}
-	found_hctl = rd(tx_hctl.base + HCTL);
 	master_taken = true;
-	/* "SW workaround to gate hw_ctl for SWR version >= 1.6" */
-	if (!put(&tx_hctl, "HCTL: bit 1 cleared", HCTL, found_hctl & ~2u, 0x3)) {
-		return false;
+	/* "SW workaround to gate hw_ctl for SWR version >= 1.6": alioth's master is 1.5.1 (0x1050001), without HCTL */
+	if (version >= 0x1060000) {
+		if (tx_hctl.base == 0) {
+			tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
+		}
+		found_hctl = rd(tx_hctl.base + HCTL);
+		hctl_taken = true;
+		if (!put(&tx_hctl, "HCTL: bit 1 cleared", HCTL, found_hctl & ~2u, 0x3)) {
+			return false;
+		}
+		spin_us(505);
+	} else {
+		say("mic: the SoundWire master is version %#x: no HCTL workaround (that is for 1.6 and later)\n", version);
 	}
-	spin_us(505);
 	/* swrm_runtime_resume(): the reset written twice, as it does */
 	if (!put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0) || !put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0) ||
 	    !put(&tx_swr, "MCP_BUS_CTRL", SWRM_MCP_BUS_CTRL, 1, 0)) {
@@ -709,7 +715,10 @@ master_off(void)
 	(void)put(&tx_swr, "INTERRUPT_EN: none", SWRM_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "CPU1_INTERRUPT_EN: none", SWRM_CPU1_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0);
-	(void)put(&tx_hctl, "HCTL, as it was found", HCTL, found_hctl, 0x3);
+	if (hctl_taken) {
+		(void)put(&tx_hctl, "HCTL, as it was found", HCTL, found_hctl, 0x3);
+		hctl_taken = false;
+	}
 	master_taken = false;
 }
 

@@ -287,6 +287,7 @@ static void
 the_socs_hctl(void)
 {
 	blocks_from_board();
+	*cell(tx_swr.phys) = 0x1060000;  /* a 1.6 master: the HCTL workaround is for that and later */
 	*cell(HCTL_REGISTER) = 0x3;
 	(void)master_on();              /* (no link comes up: nothing answers on the bus) */
 	CHECK(written(HCTL_REGISTER) == 1 && *cell(HCTL_REGISTER) == 0x1, "bit 1 cleared there: %u writes, %#x",
@@ -295,6 +296,19 @@ the_socs_hctl(void)
 	    "nor where an SM7325 has it");
 	master_off();
 	CHECK(written(HCTL_REGISTER) == 2 && *cell(HCTL_REGISTER) == 0x3, "put back as found: %#x", *cell(HCTL_REGISTER));
+}
+
+/* a 1.5.1 master (alioth's): no HCTL workaround, and none put back */
+static void
+no_hctl_before_1_6(void)
+{
+	blocks_from_board();
+	*cell(tx_swr.phys) = 0x1050001;
+	*cell(HCTL_REGISTER) = 0x3;
+	(void)master_on();
+	CHECK(written(HCTL_REGISTER) == 0, "no HCTL write for a 1.5.1 master: %u", written(HCTL_REGISTER));
+	master_off();
+	CHECK(written(HCTL_REGISTER) == 0, "and none put back: %u", written(HCTL_REGISTER));
 }
 
 /* ---- the DSP's answers to the driver's commands ------------------------------------------------------- */
@@ -1168,7 +1182,7 @@ main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "nothing_after_the_run_ends", nothing_after_the_run_ends },
-		{ "the_socs_pins", the_socs_pins }, { "the_socs_hctl", the_socs_hctl },
+		{ "the_socs_pins", the_socs_pins }, { "the_socs_hctl", the_socs_hctl }, { "no_hctl_before_1_6", no_hctl_before_1_6 },
 		{ "nothing_to_say_again", nothing_to_say_again }, { "the_run_said_again", the_run_said_again },
 		{ "the_latest_lines_said_again", the_latest_lines_said_again }, { "the_dsps_answers", the_dsps_answers },
 		{ "an_answer_of_its_own", an_answer_of_its_own }, { "the_votes", the_votes },
