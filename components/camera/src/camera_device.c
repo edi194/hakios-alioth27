@@ -309,6 +309,8 @@ static const struct prop stream_props[] = {
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
+	/* what AVCaptureFigVideoDevice makes of a source: the wide camera of the back (Camera.app asks for it by name) */
+	{ "DeviceType", "String", "ReadOnly" }, { "Position", "Number", "ReadOnly" },
 };
 
 static CFDictionaryRef
@@ -2152,6 +2154,10 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	say_once("device: get", key, NULL);
 	if (key_is(key, "StreamArray")) {
 		value = CFRetain(d->streams);
+	} else if (key_is(key, "DeviceType")) {
+		value = CFRetain(CFSTR("AVCaptureDeviceTypeBuiltInWideAngleCamera"));
+	} else if (key_is(key, "Position")) {
+		value = number_i(1);           /* back */
 	} else if (key_is(key, "Clock")) {
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
@@ -2270,7 +2276,9 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	CMBaseObjectRef device = NULL, stream[2];
 	struct device *d;
 
-	(void)options;
+	if (options != NULL) {
+		say_value("device: create options", CFSTR("create"), options);
+	}
 	if (!found) {
 		found = true;
 		usable = find_functions();

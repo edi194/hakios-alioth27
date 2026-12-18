@@ -155,6 +155,11 @@ main(int argc, char **argv)
 					              strstr(msg, "firmware") || strstr(msg, "preboot") || strstr(msg, "Mav20"))) want = 1;
 					if (!want) return;
 				}
+				if (argc > 1 && strcmp(argv[1], "--boot") == 0 &&
+				    strcmp(e.process.UTF8String ?: "", "CommCenter") != 0 && strcmp(e.process.UTF8String ?: "", "abm-helper") != 0 &&
+				    e.logType != 0x10 && e.logType != 0x11) {
+					return;         /* (not the modem: errors and faults only, or the console is drowned) */
+				}
 				printf("%s %s[%d] %s %s:%s %s\n", [clock stringFromDate:e.date].UTF8String, e.process.UTF8String ?: "?",
 				    e.processIdentifier, type_name(e.logType), e.subsystem.UTF8String ?: "", e.category.UTF8String ?: "",
 				    e.composedMessage.UTF8String ?: "");
