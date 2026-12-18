@@ -1017,6 +1017,20 @@ read_place_kept(void)
 	CHECK(!place_written(writing, next) && place[1].state == PLACE_READING, "nor made ready under it");
 }
 
+/*
+ * power_down() after a power-up that failed before titan_up(): the camera's blocks were never mapped, so
+ * nothing of them is written. cam=2 took a kernel data abort at csid + 0x100 with csid 0.
+ */
+static void
+down_without_up(void)
+{
+	csid = 0;
+	ife = 0;
+	accesses = 0;
+	paths_down();
+	CHECK(accesses == 0, "nothing written: %u accesses", accesses);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1031,6 +1045,7 @@ main(int argc, char **argv)
 		{ "vaf_given_back", vaf_given_back }, { "rpmh_supply", rpmh_supply }, { "rails_given_back", rails_given_back },
 		{ "ife_v480", ife_v480 }, { "mode_past_limits", mode_past_limits },
 		{ "read_place_kept", read_place_kept },
+		{ "down_without_up", down_without_up },
 	};
 
 	if (argc < 2) {
