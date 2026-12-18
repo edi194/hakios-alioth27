@@ -19,12 +19,11 @@ camera-sm8250 (an alias of camera-sm7325: the same driver).
   packets 16851, ecc 0, crc 0, bytes whole.
 - cam=5 (the kernel's side, /dev/hakios-camera): the wide camera's
   tables and modes are read and the device serves frames. The probe
-  (camera_test raw 5, a program reading the device directly) got the
-  first frame whole (4000x3000, stride 5008) and then no second one: the
-  write master stayed at the first buffer though the CSID counted the
-  second frame's bytes. A fix that re-arms the address after the frame's
-  done interrupt (as cam=4 does) is committed but NOT yet tested on the
-  phone.
+  (camera_test raw 5, a program reading the device directly) got five
+  frames of five in 0.7 s, none skipped, and made the picture (2000x1500
+  NV12) in 62.7 ms; no "no frame in its time", no panic (log
+  logdump-camera-probe2.bin). Re-arming the write master's address after
+  the frame's done interrupt (as cam=4 does) was the fix.
 
 ## What does not work: Camera.app
 
@@ -53,8 +52,8 @@ flash setting is not acted on. That is separate work in camera_device.c.
 
 ## Next steps
 
-1. The kernel's cam=5 stream: test the write-master re-arm fix with the
-   probe payload, then more frames and a still.
+1. The kernel's cam=5 stream: a still through the device is the next
+   thing to try; the probe's five frames and its NV12 picture are in.
 2. Camera.app: reverse engineer how iOS 27.2's FigCaptureSourceManager
    makes sources of a capture device (and what goes over XPC to
    AVFoundation), or iterate in QEMU; or write our own application that
