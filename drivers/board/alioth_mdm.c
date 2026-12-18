@@ -758,7 +758,7 @@ static struct mdm_allocation allocations[128];
 static unsigned allocation_count;
 /* The bring-up before this one, in the order it asked: a restart (the X55 held in reset, not running)
  * gets that memory again instead of another kmem_alloc_contig, which after a few bring-ups has no
- * 4 MB piece left. Only an allocation that does not match grows the window. */
+ * 4 MB piece left. Each piece still takes a new address from the window, as it did before. */
 static struct mdm_allocation replay_source[128];
 static unsigned replay_count, replay_at;
 static bool replaying;
@@ -987,8 +987,8 @@ mdm_map_ptes(uint64_t offset, uint64_t physical, size_t size)
 /*
  * MHI's memory (alioth_mhi.h): in one physical piece, seen by the modem at the next addresses of the window and by
  * us through an uncached mapping (lx_os_radio_memory()'s way), so that neither side's caches stand between.
- * Handed out upwards; a bring-up after a reset is given the memory of the one before again (mdm_dma_begin()),
- * so only an allocation that does not match the last bring-up grows the window.
+ * Handed out upwards; a bring-up after a reset is given the memory of the one before again, at new
+ * addresses (mdm_dma_begin()), so no new physical memory is needed for it.
  */
 static int
 mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
@@ -1002,12 +1002,17 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 		lck_mtx_unlock(&mdm_dma_lock);
 		return ENODEV;
 	}
-	/* A restart gets the memory of the bring-up before, at the same modem addresses: the X55 was
-	 * held in reset and nothing of it can still be using them. */
+	/* A restart gets the memory of the bring-up before, at new modem addresses: the X55 was held in
+	 * reset and nothing of it can still be using them, and the addresses the run before was given
+	 * stay out of the way (an X55 that died on one of them is not handed it again). */
 	if (replaying && replay_at < replay_count) {
 		const struct mdm_allocation *a = &replay_source[replay_at];
 
 		if (a->size == size) {
+			if (window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
+				lck_mtx_unlock(&mdm_dma_lock);
+				return ENOMEM;
+			}
 			replay_at++;
 			physical = a->physical;
 			uncached = a->bytes;
@@ -1018,13 +1023,14 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 				}
 				__asm__ volatile ("dsb sy" ::: "memory");
 			}
-			mdm_map_ptes(a->iova - MDM_WINDOW, physical, size);
+			mdm_map_ptes(window_next, physical, size);
 			dma->bytes = (void *)uncached;
-			dma->address = a->iova;
+			dma->address = MDM_WINDOW + window_next;
 			dma->size = size;
 			if (allocation_count < sizeof(allocations) / sizeof(allocations[0])) {
-				allocations[allocation_count++] = (struct mdm_allocation){ a->iova, physical, size, uncached };
+				allocations[allocation_count++] = (struct mdm_allocation){ dma->address, physical, size, uncached };
 			}
+			window_next += size;
 			lck_mtx_unlock(&mdm_dma_lock);
 			return 0;
 		}
@@ -1069,13 +1075,20 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 static void
 mdm_dma_begin(void)
 {
+	uint32_t reuse = 1;
+
+	PE_parse_boot_argn("mdm_dma_reuse", &reuse, sizeof reuse);
 	lck_mtx_lock(&mdm_dma_lock);
 	memcpy(replay_source, allocations, sizeof replay_source);
 	replay_count = allocation_count;
 	replay_at = 0;
-	replaying = replay_count != 0;
+	replaying = reuse != 0 && replay_count != 0;
 	allocation_count = 0;
 	lck_mtx_unlock(&mdm_dma_lock);
+	if (replay_count != 0) {
+		say("mdm: dma: the bring-up before's %u pieces are %s (mdm_dma_reuse)\n", replay_count,
+		    replaying ? "reused at new modem addresses" : "not reused");
+	}
 }
 
 /* Map an existing physical buffer/MMIO range (e.g. ADSP offload rings in 0x80b00000) into the modem's SMMU window. */
