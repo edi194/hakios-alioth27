@@ -791,28 +791,36 @@ static const uint8_t *
 root_file(const char *name, uint64_t *size)
 {
 	char path[64];
+	const char *const prefixes[] = { "", "/flash" };   /* the system image is /, or /flash before the root switch */
 	vfs_context_t context = vfs_context_kernel();
 	vnode_t vnode = NULLVP;
 	struct vnode_attr attributes;
 	uint8_t *data;
-	int left = 0, error;
+	int left = 0, error = 0;
 
 	if (rootvnode == NULLVP) {
 		return NULL;
 	}
-	snprintf(path, sizeof(path), "/%s/%s", adsp_firmware, name);
-	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+	for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]) && vnode == NULLVP; i++) {
+		snprintf(path, sizeof(path), "%s/%s/%s", prefixes[i], adsp_firmware, name);
+		error = vnode_lookup(path, 0, &vnode, context);
+	}
+	if (vnode == NULLVP) {
+		tell("adsp: %u: %s: not on the root (/fw or /flash/fw): lookup %d\n", step, name, error);
 		return NULL;
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
 	if (vnode_getattr(vnode, &attributes, context) != 0 || attributes.va_data_size == 0 ||
 	    attributes.va_data_size > ADSP_MEMORY_SIZE) {
+		tell("adsp: %u: %s: its size %llu is not one the DSP's %#x bytes take\n", step, name,
+		    (unsigned long long)attributes.va_data_size, ADSP_MEMORY_SIZE);
 		vnode_put(vnode);
 		return NULL;
 	}
 	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
 	if (data == NULL) {
+		tell("adsp: %u: %s: no memory for %llu bytes\n", step, name, (unsigned long long)attributes.va_data_size);
 		vnode_put(vnode);
 		return NULL;
 	}
@@ -820,11 +828,14 @@ root_file(const char *name, uint64_t *size)
 	    vfs_context_ucred(context), &left, vfs_context_proc(context));
 	vnode_put(vnode);
 	if (error != 0 || left != 0) {
-		printf("adsp: %u: %s: read error %d, %d bytes left\n", step, path, error, left);
+		tell("adsp: %u: %s: read error %d, %d bytes left\n", step, path, error, left);
 		kfree_data(data, attributes.va_data_size);
 		return NULL;
 	}
 	*size = attributes.va_data_size;
+	if (strcmp(name, "adsp.mdt") == 0) {
+		tell("adsp: %u: %s: %llu bytes read from %s\n", step, name, (unsigned long long)*size, path);
+	}
 	return data;
 }
 
@@ -887,7 +898,7 @@ image_file(const char *name, uint64_t *size, bool *owned)
 			return data;
 		}
 	}
-	printf("adsp: %u: no fw/%s in the small image nor /%s/%s on the root: put the phone's /vendor/firmware_mnt/image/%s into "
+	tell("adsp: %u: no fw/%s in the small image nor /%s/%s on the root: put the phone's /vendor/firmware_mnt/image/%s into "
 	    "fw-audio/ and run SYSTEM=1 userland/build.sh (or ADSP=1, for the small image)\n", step, name, adsp_firmware, name, name);
 	return NULL;
 }
@@ -930,6 +941,29 @@ image_forget(void)
 	from_root = false;
 }
 
+/*
+ * The header file is the ELF header, the table and the block of hashes: exactly one hash segment, and
+ * the file ends with its bytes. Its p_offset is not to be trusted (alioth's is 0x1000, past the file's
+ * 8220 bytes, though the file is 692 + 7528): the 16.5 port checked only that sum, as TrustZone's use
+ * of the block suggests.
+ */
+static bool
+header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t *hashes)
+{
+	struct elf_segment segment;
+	uint32_t seen = 0;
+
+	*hashes = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (MDT_HASH(segment.flags)) {
+			seen++;
+			*hashes = segment.file_size;
+		}
+	}
+	return seen == 1 && *hashes != 0 && MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + *hashes == size;
+}
+
 static bool
 step_firmware(void)
 {
@@ -951,7 +985,7 @@ step_firmware(void)
 	image.header_size = size;
 	count = mdt_segment_count(header, size, MAX_SEGMENTS, PAGE_SIZE);
 	if (count == 0) {
-		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
+		tell("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
 	/*
@@ -967,7 +1001,7 @@ step_firmware(void)
 		}
 		at_end = (uint64_t)segment.paddr + segment.memory_size;
 		if (segment.file_size > segment.memory_size || at_end > UINT32_MAX) {
-			printf("adsp: %u: segment %u (%#x, %u file bytes, %u memory bytes) is not an image\n", step, i,
+			tell("adsp: %u: segment %u (%#x, %u file bytes, %u memory bytes) is not an image\n", step, i,
 			    segment.paddr, segment.file_size, segment.memory_size);
 			goto fail;
 		}
@@ -977,11 +1011,13 @@ step_firmware(void)
 		loadable++;
 	}
 	segment_base = relocatable ? lowest : ADSP_MEMORY;
+	tell("adsp: %u: %u segments to load, %s, span %#x..%#x, base %#x, carveout %#x + %#x\n", step, loadable,
+	    relocatable ? "relocatable" : "fixed", lowest, highest, segment_base, ADSP_MEMORY, ADSP_MEMORY_SIZE);
 	if (loadable == 0 || lowest < segment_base || highest < segment_base ||
 	    highest - segment_base > ADSP_MEMORY_SIZE ||
 	    ((highest - segment_base + 0xfff) & ~0xfffu) > ADSP_MEMORY_SIZE ||
 	    (!relocatable && lowest != ADSP_MEMORY)) {
-		printf("adsp: %u: the image span %#x..%#x (%s) does not fit the DSP's %#x-byte carveout at %#x\n", step, lowest,
+		tell("adsp: %u: the image span %#x..%#x (%s) does not fit the DSP's %#x-byte carveout at %#x\n", step, lowest,
 		    highest, relocatable ? "relocatable" : "fixed", ADSP_MEMORY_SIZE, ADSP_MEMORY);
 		goto fail;
 	}
@@ -996,7 +1032,7 @@ step_firmware(void)
 		for (uint32_t j = 0; j < image.segments; j++) {
 			if (!mdt_apart(segment.paddr - segment_base, segment.memory_size, image.segment[j].at,
 			    image.segment[j].memory_size)) {
-				printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
+				tell("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
 				    segment.memory_size);
 				goto fail;
 			}
@@ -1017,7 +1053,7 @@ step_firmware(void)
 			}
 			image.segment[image.segments].owned_size = owned ? file_size : 0;
 			if (file_size != segment.file_size) {
-				printf("adsp: %u: fw/%s has %llu bytes, the header says %u\n", step, name, file_size, segment.file_size);
+				tell("adsp: %u: fw/%s has %llu bytes, the header says %u\n", step, name, file_size, segment.file_size);
 				image.segments++;               /* (for its file to be given back) */
 				goto fail;
 			}
@@ -1025,14 +1061,14 @@ step_firmware(void)
 		}
 		image.segments++;
 	}
-	if (image.segments != loadable || !mdt_header_whole(header, count, size, &hashes)) {
-		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
+	if (image.segments != loadable || !header_whole(header, count, size, &hashes)) {
+		tell("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	printf("adsp: %u: the image is whole (%s, %s MDT): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, "
+	tell("adsp: %u: the image is whole (%s, %s MDT): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, "
 	    "span %#x from %#x relocated into the DSP's %#x-byte carveout at %#x\n", step,
 	    from_root ? "from /fw on the root" : "from the small image", relocatable ? "relocatable" : "fixed", size, hashes,
 	    image.segments, files, image.size, segment_base, ADSP_MEMORY_SIZE, ADSP_MEMORY);
@@ -3339,20 +3375,33 @@ wait_for_image(void)
 
 	for (unsigned waited = 0; waited < 600; waited++) {
 		vnode_t vnode = NULLVP;
+		int on_root = -1, on_flash = -1;
 
 		if (hakios_image_file("fw", "adsp.mdt", &size, NULL) != NULL) {
 			return;
 		}
-		if (rootvnode != NULLVP && vnode_lookup("/fw/adsp.mdt", 0, &vnode, context) == 0) {
-			vnode_put(vnode);
-			if (waited != 0) {
-				printf("adsp: the root has its image after %u ms\n", waited * 200);
+		if (rootvnode != NULLVP) {
+			on_root = vnode_lookup("/fw/adsp.mdt", 0, &vnode, context);
+			if (on_root == 0) {
+				vnode_put(vnode);
+				tell("adsp: 2: the root has /fw/adsp.mdt after %u ms\n", waited * 200);
+				return;
 			}
-			return;
+			vnode = NULLVP;
+			on_flash = vnode_lookup("/flash/fw/adsp.mdt", 0, &vnode, context);
+			if (on_flash == 0) {
+				vnode_put(vnode);
+				tell("adsp: 2: /flash/fw/adsp.mdt is there after %u ms (the root not switched yet)\n", waited * 200);
+				return;
+			}
+		}
+		if (waited == 0 || waited % 50 == 0) {
+			tell("adsp: 2: waiting for adsp.mdt (%u ms): root %s, /fw %d, /flash/fw %d\n", waited * 200,
+			    rootvnode != NULLVP ? "mounted" : "none", on_root, on_flash);
 		}
 		sleep_ms(200);
 	}
-	printf("adsp: no adsp.mdt in the small image nor on the root after two minutes\n");
+	tell("adsp: 2: no adsp.mdt in the small image, /fw or /flash/fw after two minutes\n");
 }
 
 static void
