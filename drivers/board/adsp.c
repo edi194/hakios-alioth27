@@ -2262,6 +2262,25 @@ glink_pump(void)
 }
 
 /*
+ * The GLINK lock, given up on after two seconds: a thread that died holding it (or one stuck in a register
+ * access under it) would otherwise leave every sender waiting for ever, saying nothing.
+ */
+#define LOCK_WAIT_MS    2000
+
+static bool
+glink_lock_wait(void)
+{
+	for (unsigned waited = 0; !lck_mtx_try_lock(&glink_lock); waited++) {
+		if (waited >= LOCK_WAIT_MS) {
+			printf("adsp: glink: the lock is not given back in %u ms: the message is not sent\n", LOCK_WAIT_MS);
+			return false;
+		}
+		sleep_ms(1);
+	}
+	return true;
+}
+
+/*
  * One whole message to the DSP on a channel; waits up to five seconds for an intent of the DSP's that it fits, and
  * not at all once the DSP has said it has given up: a DSP that has died gives no intent back (board/wifi.c).
  */
@@ -2275,7 +2294,9 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	bool asked = false, fits;
 	int found = -1;
 
-	lck_mtx_lock(&glink_lock);
+	if (!glink_lock_wait()) {
+		return EBUSY;
+	}
 	if (glink.up && length + sizeof(header) + 8 > glink.ours_size - GLINK_RESERVE) {
 		lck_mtx_unlock(&glink_lock);
 		return EMSGSIZE;
@@ -2312,7 +2333,9 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 		}
 		lck_mtx_unlock(&glink_lock);
 		sleep_ms(1);
-		lck_mtx_lock(&glink_lock);
+		if (!glink_lock_wait()) {
+			return EBUSY;
+		}
 	}
 	channel->their_intents[found].in_use = true;
 	header.message.param2 = channel->their_intents[found].id;
@@ -2824,7 +2847,13 @@ hakios_adsp_apr(uint8_t service, uint16_t port, uint32_t token, uint32_t opcode,
 		apr_out += error == 0;
 		return error == 0;
 	}
-	lck_mtx_lock(&apr_lock);
+	for (unsigned waited = 0; !lck_mtx_try_lock(&apr_lock); waited++) {
+		if (waited >= LOCK_WAIT_MS) {
+			printf("adsp: apr: the lock is not given back in %u ms: the command %#x is not sent\n", LOCK_WAIT_MS, opcode);
+			return false;
+		}
+		sleep_ms(1);
+	}
 	if (token == 0) {
 		token = apr_next_token++;
 		if (apr_next_token >= 0x01000000u) {
