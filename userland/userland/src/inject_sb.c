@@ -653,11 +653,19 @@ unlock(void)
 		say("hakios: unlock: asked, answer %d\n", done);
 	}
 	if (!done) {
-		SEL get_vc = sel_registerName("lockScreenViewController");
-		id vc = class_getInstanceMethod(cls, get_vc) != NULL ? ((id (*)(id, SEL))objc_msgSend)(manager, get_vc) : nil;
+		SEL answers = sel_registerName("respondsToSelector:"), get_vc = sel_registerName("lockScreenViewController");
+		SEL get_vc2 = sel_registerName("_lockScreenViewController");
+		id vc = nil;
 
-		if (vc != nil) {
-			SEL answers = sel_registerName("respondsToSelector:"), dismiss_lock = sel_registerName("dismissLockScreen");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, answers, get_vc)) {
+			vc = ((id (*)(id, SEL))objc_msgSend)(manager, get_vc);
+		} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, answers, get_vc2)) {
+			vc = ((id (*)(id, SEL))objc_msgSend)(manager, get_vc2);
+		}
+		if (vc == nil) {
+			say("hakios: unlock: no lock screen view controller to dismiss\n");
+		} else {
+			SEL dismiss_lock = sel_registerName("dismissLockScreen");
 
 			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, answers, dismiss_lock)) {
 				((void (*)(id, SEL))objc_msgSend)(vc, dismiss_lock);
@@ -668,6 +676,8 @@ unlock(void)
 				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(vc, answers, dismiss)) {
 					((void (*)(id, SEL, BOOL, id))objc_msgSend)(vc, dismiss, NO, NULL);
 					say("hakios: unlock: the lock screen controller dismissed\n");
+				} else {
+					say("hakios: unlock: the lock screen controller answers neither dismiss\n");
 				}
 			}
 		}
