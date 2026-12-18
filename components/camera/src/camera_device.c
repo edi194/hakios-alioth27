@@ -561,6 +561,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	CFTypeRef value = NULL;
 
 	(void)allocator;
+	say_once("stream: get", key, NULL);
 	if (key_is(key, "PortType")) {
 		value = CFRetain(s->port);
 	} else if (key_is(key, "ModuleInfo") && s->camera->module_sensor_id != 0) {
@@ -841,7 +842,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				} else if (CFGetTypeID(values[i]) == CFNumberGetTypeID()) {
 					CFNumberGetValue(values[i], kCFNumberSInt64Type, &on);
 				}
-				out->enabled = on != 0;
+				if (out->enabled != (on != 0)) {
+					out->enabled = on != 0;
+					say_value("stream: output", keys[i], values[i]);
+				}
 			} else {
 				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
@@ -907,7 +911,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		}
 		return 0;
 	}
-	say_once("stream: set (not used)", key, value);
+	say_value("stream: set (not used)", key, value);
 	return 0;
 }
 
@@ -1630,6 +1634,7 @@ worker(void *context)
 		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
 		return NULL;
 	}
+	say("stream: %s opened", HAKIOS_CAMERA_DEVICE);
 	isp_init(&isp);
 	/* (where a frame's time goes, said every 60 frames: the read, the statistics and exposure, the focus, each output) */
 	mach_timebase_info_data_t tb;
@@ -1879,6 +1884,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	struct stream *s = stream_of(o);
 	OSStatus status = 0;
 
+	say("stream: %s asked (format %d)", graph ? "start" : "reserve", s->format_index);
 	pthread_mutex_lock(&run_lock);
 	if (graph) {
 		pthread_mutex_lock(&s->lock);
@@ -2143,6 +2149,7 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	CFTypeRef value = NULL;
 
 	(void)allocator;
+	say_once("device: get", key, NULL);
 	if (key_is(key, "StreamArray")) {
 		value = CFRetain(d->streams);
 	} else if (key_is(key, "Clock")) {
