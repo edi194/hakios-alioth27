@@ -751,10 +751,17 @@ static vm_offset_t smmu, smmu_second, smmu_context, smmu_contexts[128], tables;
 static uint32_t smmu_match = ~0u, smmu_context_n, smmu_old_smr, smmu_old_s2cr;
 static bool smmu_on, dma_on, dma_cached, msi_page;
 static uint64_t window_next;
-/* what mdm_allocate() handed out: where the modem sees it and where it is (for smmu_translation_check()) */
-struct mdm_allocation { uint64_t iova, physical, size; };
+/* what mdm_allocate() handed out: where the modem sees it, where it is, and our view of it
+ * (for smmu_translation_check() and mdm_dma_physical()) */
+struct mdm_allocation { uint64_t iova, physical, size; vm_offset_t bytes; };
 static struct mdm_allocation allocations[128];
 static unsigned allocation_count;
+/* The bring-up before this one, in the order it asked: a restart (the X55 held in reset, not running)
+ * gets that memory again instead of another kmem_alloc_contig, which after a few bring-ups has no
+ * 4 MB piece left. Only an allocation that does not match grows the window. */
+static struct mdm_allocation replay_source[128];
+static unsigned replay_count, replay_at;
+static bool replaying;
 static LCK_GRP_DECLARE(mdm_sat_group, "alioth-mdm-sat");
 static LCK_MTX_DECLARE(mdm_dma_lock, &mdm_sat_group);
 static LCK_MTX_DECLARE(mdm_sat_lock, &mdm_sat_group);
@@ -963,10 +970,25 @@ smmu_down(bool leaving)
 	}
 }
 
+/* The window's PTEs for one piece, and the TLB told (mdm_dma_lock held). */
+static void
+mdm_map_ptes(uint64_t offset, uint64_t physical, size_t size)
+{
+	for (uint64_t at = offset; at < offset + size; at += 4096) {
+		uint64_t *third = (uint64_t *)(tables + (2 + (at >> 21)) * 4096);
+
+		third[at >> 12 & 0x1ff] = (physical + (at - offset)) | (dma_cached ? MDM_PTE_CACHED : MDM_PTE);
+		__asm__ volatile ("dc civac, %0" : : "r" (&third[at >> 12 & 0x1ff]));
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	smmu_forget();
+}
+
 /*
  * MHI's memory (alioth_mhi.h): in one physical piece, seen by the modem at the next addresses of the window and by
  * us through an uncached mapping (lx_os_radio_memory()'s way), so that neither side's caches stand between.
- * Handed out upwards, never taken back: the modem may still use what it was given.
+ * Handed out upwards; a bring-up after a reset is given the memory of the one before again (mdm_dma_begin()),
+ * so only an allocation that does not match the last bring-up grows the window.
  */
 static int
 mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
@@ -976,7 +998,41 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 
 	size = round_page(size);
 	lck_mtx_lock(&mdm_dma_lock);
-	if (!smmu_on || window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
+	if (!smmu_on) {
+		lck_mtx_unlock(&mdm_dma_lock);
+		return ENODEV;
+	}
+	/* A restart gets the memory of the bring-up before, at the same modem addresses: the X55 was
+	 * held in reset and nothing of it can still be using them. */
+	if (replaying && replay_at < replay_count) {
+		const struct mdm_allocation *a = &replay_source[replay_at];
+
+		if (a->size == size) {
+			replay_at++;
+			physical = a->physical;
+			uncached = a->bytes;
+			memset((void *)uncached, 0, size);
+			if (dma_cached) {
+				for (vm_offset_t line = uncached; line < uncached + size; line += 64) {
+					__asm__ volatile ("dc civac, %0" : : "r" (line));
+				}
+				__asm__ volatile ("dsb sy" ::: "memory");
+			}
+			mdm_map_ptes(a->iova - MDM_WINDOW, physical, size);
+			dma->bytes = (void *)uncached;
+			dma->address = a->iova;
+			dma->size = size;
+			if (allocation_count < sizeof(allocations) / sizeof(allocations[0])) {
+				allocations[allocation_count++] = (struct mdm_allocation){ a->iova, physical, size, uncached };
+			}
+			lck_mtx_unlock(&mdm_dma_lock);
+			return 0;
+		}
+		say("mdm: dma: this bring-up asks %lu KB where the one before had %lu KB: new memory from here\n",
+		    (unsigned long)(size >> 10), (unsigned long)(a->size >> 10));
+		replaying = false;
+	}
+	if (window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
 		lck_mtx_unlock(&mdm_dma_lock);
 		return ENOMEM;
 	}
@@ -997,24 +1053,29 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 		lck_mtx_unlock(&mdm_dma_lock);
 		return ENOMEM;
 	}
-	for (uint64_t offset = 0; offset < size; offset += 4096) {
-		uint64_t at = window_next + offset;
-		uint64_t *third = (uint64_t *)(tables + (2 + (at >> 21)) * 4096);
-
-		third[at >> 12 & 0x1ff] = (physical + offset) | (dma_cached ? MDM_PTE_CACHED : MDM_PTE);
-		__asm__ volatile ("dc civac, %0" : : "r" (&third[at >> 12 & 0x1ff]));
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	smmu_forget();
+	mdm_map_ptes(window_next, physical, size);
 	dma->bytes = (void *)uncached;
 	dma->address = MDM_WINDOW + window_next;
 	dma->size = size;
 	if (allocation_count < sizeof(allocations) / sizeof(allocations[0])) {
-		allocations[allocation_count++] = (struct mdm_allocation){ dma->address, physical, size };
+		allocations[allocation_count++] = (struct mdm_allocation){ dma->address, physical, size, uncached };
 	}
 	window_next += size;
 	lck_mtx_unlock(&mdm_dma_lock);
 	return 0;
+}
+
+/* A bring-up starts with the X55 held in reset: remember what the one before asked for, to hand it out again. */
+static void
+mdm_dma_begin(void)
+{
+	lck_mtx_lock(&mdm_dma_lock);
+	memcpy(replay_source, allocations, sizeof replay_source);
+	replay_count = allocation_count;
+	replay_at = 0;
+	replaying = replay_count != 0;
+	allocation_count = 0;
+	lck_mtx_unlock(&mdm_dma_lock);
 }
 
 /* Map an existing physical buffer/MMIO range (e.g. ADSP offload rings in 0x80b00000) into the modem's SMMU window. */
@@ -1600,6 +1661,7 @@ step_mhi(void)
 		say("mdm: 4: the modem's memory: %s\n", dma_cached ? "CACHED, write-back cacheable and inner shareable to the SMMU "
 		    "(mdm_dma_cached=1, Android's way for a dma-coherent device)" : "uncached, non-cacheable to the SMMU (the Wi-Fi's way)");
 	}
+	mdm_dma_begin();
 	if (!smmu_up() || !dma_route()) {
 		return false;
 	}
