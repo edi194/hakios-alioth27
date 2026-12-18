@@ -36,7 +36,7 @@ wired up here.
 | ⌨️ Buttons | PMIC power, volume-up and volume-down presses via SPMI; volume and power actions work | ✅ |
 | 🌏 Location | Not ported yet | ❌ |
 | 🪵 USB | Loader/fastboot USB works; kernel USB for Darwin is not ported yet | ⚠️ |
-| 🧭 Sensors | Sensor hub (SSC) on the SLPI over FastRPC + QRTR (`slpi=1 sensors=1`): LSM6DSO accelerometer and gyroscope, AK0991x magnetometer, TCS3701 ambient light, step counter, pick-up/raise-to-wake; device orientation works. Proximity is not exposed by SSC (alioth uses a separate ultrasonic HAL) | ✅ |
+| 🧭 Sensors | Sensor hub (SSC) on the SLPI over FastRPC + QRTR (`slpi=1 sensors=1`): LSM6DSO accelerometer and gyroscope, AK0991x magnetometer, TCS3701 ambient light, step counter, pick-up/raise-to-wake; device orientation works. Proximity is not exposed by SSC (alioth uses a separate ultrasonic HAL: Documentation/alioth-proximity.md) | ✅ |
 | 🔌 Type-C Charge | Qualcomm UEFI charger firmware manages charging and reports presence/current/state; the loader passes read-only status to Darwin | ✅ |
 | 📳 Vibration motor | Awinic AW8697 on QUP11 I2C (`haptic=1..5`): waveforms loaded to RAM, boost-short interrupt handled as Android does (`haptic_bst_ignore=1`), CoreHaptics through D53p audio tuning aliases; taps, CoreHaptics vibrations and system feedbacks work (`sound_test haptic`, `rc.jobs.haptic`) | ✅ |
 | 🔦 LED | PM8150L flash LED module (`torch=3`): AVFlashlight / FigFlashlight through `/dev/hakios-torch`, phone torch and Control Center flashlight work (`torch_test`, `rc.jobs.torch`) | ✅ |
