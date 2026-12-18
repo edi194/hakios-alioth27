@@ -947,6 +947,8 @@ gdsc_on(void)
 	if (!on) {
 		if (gdsc_switched) {
 			give_up("a power domain that does not come on");
+		} else {
+			say("camera: the titan top power domain does not come on (%#x)\n", rd(camcc + TITAN_TOP_GDSCR));
 		}
 		return false;
 	}
@@ -2888,6 +2890,14 @@ show_paths(const char *when)
 static void
 paths_down(void)
 {
+	/*
+	 * Nothing of the blocks was taken: they are mapped by titan_up(), and power_down() runs
+	 * even when power_up() failed before it (the MCLK step's power domain, say). Writing to
+	 * csid + 0x100 with csid 0 was a kernel data abort on the phone (cam=2).
+	 */
+	if (csid == 0 || ife == 0) {
+		return;
+	}
 	if (ife_is_480()) {
 		if (tpg_running) {
 			wr(csid + CSID_TPG_CTRL, 0);
