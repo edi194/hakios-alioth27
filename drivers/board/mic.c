@@ -197,6 +197,8 @@ hakios_mic_quiesce(void)
 
 #define HAKIOS_MMIO_EXACT
 #include "mmio.h"
+#include "cmd_db.h"
+#include "rpmh.h"
 
 static bool broken;                     /* a write that did not read back: nothing more is written, all is undone */
 static char last_write[120] = "nothing written";
@@ -505,6 +507,69 @@ look(void)
 	}
 	(void)get(&tx_hctl, "HCTL", HCTL);
 }
+
+/*
+ * The codec's supplies as Android switches them (its audio overlay: cdc-vdd-rxtx, cdc-vddio and
+ * cdc-vdd-buck on S4A at 1.8 V, cdc-vdd-mic-bias on BOB at 3.296 V): their RPMh resources are looked
+ * up in the command database and asked for -- voltage, enable, an automatic mode. The boot chain may
+ * have left them on; asking for the same changes nothing, and a rail that was off is then on.
+ */
+#define VRM_VOLTAGE             0x0
+#define VRM_ENABLE              0x4
+#define VRM_MODE                0x8
+#define VRM_MODE_AUTO           6               /* PMIC5_SMPS_MODE_AUTO and PMIC5_BOB_MODE_AUTO */
+
+#ifndef FAKEKERNEL_H
+static const struct cmd_db_header *supply_db;
+
+static uint32_t
+supply_resource(const char *name)
+{
+	uint16_t levels[16];
+	unsigned count = 0;
+
+	if (supply_db == NULL) {
+		supply_db = (const struct cmd_db_header *)ml_io_map_wcomb(hakios_board()->rpmh.cmd_db,
+		    hakios_board()->rpmh.cmd_db_size);
+	}
+	return hakios_cmd_db_levels(supply_db, hakios_board()->rpmh.cmd_db_size, name, levels, 16, &count);
+}
+
+static bool
+codec_supplies(void)
+{
+	static const struct { const char *name; uint32_t mv; } wanted[] = {
+		{ "smpa4", 1800 },      /* S4A: vdd-rxtx, vddio, vdd-buck */
+		{ "bobc1", 3296 },      /* BOB: the microphone bias */
+	};
+	uint32_t addresses[6], values[6];
+	unsigned n = 0;
+	const char *problem;
+
+	step("the codec's supplies (S4A and BOB, as Android switches them)");
+	for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+		uint32_t base = supply_resource(wanted[i].name);
+
+		if (base == 0) {
+			say("mic: RPMh has no \"%s\" (the codec's supply)\n", wanted[i].name);
+			continue;
+		}
+		say("mic: RPMh has \"%s\" at %#x: %u mV, on\n", wanted[i].name, base, wanted[i].mv);
+		addresses[n] = base + VRM_VOLTAGE;
+		values[n++] = wanted[i].mv;
+		addresses[n] = base + VRM_ENABLE;
+		values[n++] = 1;
+		addresses[n] = base + VRM_MODE;
+		values[n++] = VRM_MODE_AUTO;
+	}
+	if (n == 0) {
+		return false;
+	}
+	problem = hakios_rpmh_send_shared(hakios_board()->rpmh.rsc, hakios_board()->rpmh.tcs_offset, addresses, values, n, false);
+	say("mic: the supplies asked for (%u writes): %s\n", n, problem ? problem : "RPMh said done");
+	return problem == NULL;
+}
+#endif /* !FAKEKERNEL_H */
 
 /* ---- the codec's reset, the master's pins ------------------------------------------------------------ */
 
@@ -1059,6 +1124,7 @@ static uint32_t adc4;                   /* boot-arg mic_adc4=1 (a test): ADC4 (t
 static uint32_t both;                   /* boot-arg mic_both=1 (a test): both decimators up -- DEC1 from ADC1, DEC0 from ADC4 -- as Android's two-microphone path */
 static uint32_t trace;                  /* boot-arg mic_trace=N (a test): every period's peak and mean said, the first 120 (N 1) or all (N 2) */
 static uint32_t bias_test;              /* boot-arg mic_bias_test=1 (a test): MIC BIAS1 off and on again at 2 s and 3 s, ADC1's volume 20 and 6 at 4 s and 5 s */
+static uint32_t supplies;               /* boot-arg mic_supplies=1 (a test): S4A and BOB asked for, the codec's supplies */
 static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's analog gain, 0 to 20 (Xiaomi's path: 6; 20, the most, a test) */
 /*
  * The ADC's mode, ADC_MODE_VAL (wcd938x.c): 1 HIFI, 2 LO_HIF, 3 NORMAL, 5 LP, 9 ULP1, 0xB ULP2. The mixer
@@ -2338,6 +2404,11 @@ undo(void)
 static bool
 path_up(void)
 {
+#ifndef FAKEKERNEL_H
+	if (supplies && !codec_supplies()) {
+		return false;
+	}
+#endif
 	step("the LPASS's votes and clocks");
 	if (!clocks_on()) {
 		say("mic: the clocks were not all given: the blocks are not touched\n");
@@ -2580,6 +2651,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_both", &both, sizeof(both));
 	PE_parse_boot_argn("mic_trace", &trace, sizeof(trace));
 	PE_parse_boot_argn("mic_bias_test", &bias_test, sizeof(bias_test));
+	PE_parse_boot_argn("mic_supplies", &supplies, sizeof(supplies));
 	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
