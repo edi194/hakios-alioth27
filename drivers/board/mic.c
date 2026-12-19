@@ -1285,6 +1285,8 @@ static uint32_t decimator = 1;          /* boot-arg mic_dec=N */
 #define VA_SWR_MIC_CTL2                 0x0d8
 
 static uint32_t smic_input = 1;         /* boot-arg mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) */
+static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
+#define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static bool dec_taken, va_mic_taken;
 static unsigned bolero_version;         /* 20, 21, or 10 for a 1.x: the digital codec's own core ID (bolero_soc_codec_probe()) */
 static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as it was found */
@@ -1497,6 +1499,8 @@ va_mic_off(void)
 #define MIC_SESSION                             2               /* (the speakers' is 1) */
 #define MIC_STREAM_PORT                         (MIC_SESSION << 8 | 1)
 #define READ_TOKEN                              0x40000000u     /* | the period */
+#define PCM_CHANNEL_FL                          1
+#define PCM_CHANNEL_FR                          2
 #define PCM_CHANNEL_FC                          3
 #define MIC_RATE                                48000
 #define MIC_PERIODS                             8
@@ -1538,7 +1542,7 @@ static bool
 mic_read(unsigned period)
 {
 	uint32_t read[5] = { (uint32_t)(mic_address + 4096 * period), (uint32_t)((mic_address + 4096 * period) >> 32),
-		             mic_map_handle, MIC_PERIOD_BYTES, period };
+		             mic_map_handle, MIC_PERIOD_BYTES * MIC_CHANNELS, period };
 
 	return hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, READ_TOKEN | period, ASM_DATA_CMD_READ_V2, read, sizeof(read), 0, NULL);
 }
@@ -1584,8 +1588,8 @@ dsp_path_on(void)
 		uint16_t channels, bits;
 		uint32_t rate;
 		uint8_t map[8];
-	} __attribute__((packed)) open = { 0, ADM_PATH_LIVE_RECORDING, MIC_PORT, 0xffff, ADM_TOPOLOGY_NONE, 1, 16, MIC_RATE,
-		                           { PCM_CHANNEL_FC } };
+	} __attribute__((packed)) open = { 0, ADM_PATH_LIVE_RECORDING, MIC_PORT, 0xffff, ADM_TOPOLOGY_NONE, 0, 16, MIC_RATE,
+		                           { 0 } };
 	struct {
 		uint32_t mode, endpoint, topology, format;
 		uint16_t bits, reserved;
@@ -1596,7 +1600,7 @@ dsp_path_on(void)
 		uint32_t rate;
 		uint16_t is_signed, reserved;
 		uint8_t map[8];
-	} __attribute__((packed)) encoder = { ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2, 28, 0, 20, 1, 16, MIC_RATE, 1, 0, { PCM_CHANNEL_FC } };
+	} __attribute__((packed)) encoder = { ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2, 28, 0, 20, 0, 16, MIC_RATE, 1, 0, { 0 } };
 	struct {
 		uint32_t matrix, sessions;
 		uint16_t session, copps;
@@ -1606,6 +1610,17 @@ dsp_path_on(void)
 	uint32_t bytes = 0;
 	bool answered;
 
+	/*
+	 * As many channels as the stream: Android's handset-mic path has TX_CDC_DMA_TX_3 with two
+	 * (ADC1's decimator and ADC4's), so mic_channels=2 says both. The map is Linux's for a mono
+	 * (front center) or a stereo (front left, front right) stream (q6dsp_map_channels()).
+	 */
+	open.channels = (uint16_t)MIC_CHANNELS;
+	open.map[0] = MIC_CHANNELS == 2 ? PCM_CHANNEL_FL : PCM_CHANNEL_FC;
+	open.map[1] = MIC_CHANNELS == 2 ? PCM_CHANNEL_FR : 0;
+	encoder.channels = (uint16_t)MIC_CHANNELS;
+	encoder.map[0] = open.map[0];
+	encoder.map[1] = open.map[1];
 	step("the DSP's memory for the periods");
 	if (!hakios_audio_dsp_memory(&mic_memory, &mic_address, &bytes) || bytes < MIC_PERIODS * 4096) {
 		say("mic: no memory the DSP can see\n");
@@ -1680,7 +1695,14 @@ dsp_port_on(void)
 	uint16_t start[2] = { MIC_PORT, 0 };
 	char what[120];
 
-	snprintf(what, sizeof(what), "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator %u", decimator);
+	/*
+	 * The port's channels: one is channel 1 (with 1 << 0 the DSP gave no periods at all), and Android's
+	 * handset-mic path has two -- so mic_channels=2 asks for both.
+	 */
+	config.channels = (uint16_t)MIC_CHANNELS;
+	config.mask = MIC_CHANNELS == 2 ? 0x3 : 1u << 1;
+	snprintf(what, sizeof(what), "the port TX_CDC_DMA_TX_3 (0xb037): %u channel%s of 16 bits at 48 kHz, decimator %u",
+	    MIC_CHANNELS, MIC_CHANNELS == 2 ? "s" : "", decimator);
 	step("the port's format (TX_CDC_DMA_TX_3)");
 	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config), what)) {
 		return false;
@@ -1827,7 +1849,7 @@ static uint32_t mic_secs = 10;
 static bool
 listen(bool for_darwin)
 {
-	uint32_t run[3] = { 0, 0, 0 }, frames = 0, seconds = 0, peak = 0, periods = 0, empty = 0;
+	uint32_t run[3] = { 0, 0, 0 }, frames = 0, samples_got = 0, seconds = 0, peak = 0, periods = 0, empty = 0;
 	int64_t sum = 0;
 	uint64_t squares = 0;
 	unsigned next = 0;
@@ -1913,8 +1935,8 @@ listen(bool for_darwin)
 			uint32_t got = read_sizes[next] / 2;
 			int16_t stereo[2 * 240];
 
-			hakios_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + MIC_PERIOD_BYTES);
-			got = got > MIC_PERIOD_FRAMES ? MIC_PERIOD_FRAMES : got;
+			hakios_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + MIC_PERIOD_BYTES * MIC_CHANNELS);
+			got = got > MIC_PERIOD_FRAMES * MIC_CHANNELS ? MIC_PERIOD_FRAMES * MIC_CHANNELS : got;
 			empty += got == 0;
 			if (got > 0) {
 				heard_ms = elapsed_ms;
@@ -1927,7 +1949,8 @@ listen(bool for_darwin)
 				squares += (uint64_t)((int64_t)v * v);
 				peak = a > peak ? a : peak;
 			}
-			frames += got;
+			frames += got / MIC_CHANNELS;
+			samples_got += got;
 			if (for_darwin) {
 				ring_put(samples, got);
 			}
@@ -1951,7 +1974,7 @@ listen(bool for_darwin)
 		}
 		next = (next + 1) % MIC_PERIODS;
 		if (frames >= MIC_RATE) {
-			uint64_t mean_square = squares / frames;
+			uint64_t mean_square = squares / samples_got;
 			uint32_t rms = 0;
 			int db10 = -999;
 
@@ -1973,7 +1996,7 @@ listen(bool for_darwin)
 			if (!for_darwin || seconds <= 3 || seconds % 30 == 0) {
 				say("mic: second %u: %u frames (%u periods, %u empty), level %d.%d dBFS (rms %u), peak %u, mean %lld; "
 				    "reads %u, errors %u%s%s\n", seconds, frames, periods, empty, db10 / 10, db10 < 0 ? -db10 % 10 : db10 % 10,
-				    rms, peak, sum / (int64_t)frames, reads_done, read_errors, unmuted ? "" : " (muted)",
+				    rms, peak, sum / (int64_t)samples_got, reads_done, read_errors, unmuted ? "" : " (muted)",
 				    settled ? "" : " (settling)");
 			}
 			if (scan == 1) {
@@ -1994,7 +2017,7 @@ listen(bool for_darwin)
 				say("mic: the scan: second %u was the master's DP1 sample interval %u; it is %u now\n", seconds,
 				    (next_si + 15) % 16, next_si);
 			}
-			frames = periods = empty = peak = 0;
+			frames = samples_got = periods = empty = peak = 0;
 			sum = 0;
 			squares = 0;
 		}
@@ -2239,6 +2262,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
 	PE_parse_boot_argn("mic_dec", &decimator, sizeof(decimator));
+	PE_parse_boot_argn("mic_channels", &mic_channels, sizeof(mic_channels));
 	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
