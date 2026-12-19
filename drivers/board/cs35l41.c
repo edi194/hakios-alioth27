@@ -27,6 +27,8 @@ HAKIOS_DEFINE_SAY(true)
 #include "mmio.h"
 #include "time.h"
 #include "spmi.h"
+#include "cmd_db.h"                    /* the RPMh resources of the amplifiers' supplies, by name */
+#include "rpmh.h"                      /* ... and the request that switches them */
 
 #define wait_ms(ms)             hakios_wait_ms((ms), false)
 
@@ -202,13 +204,31 @@ speaker_enables_on(void)
 	}
 }
 
-/* Which strap addresses answer at all (the tree has 0x40 and 0x41), and the interrupt pins as they are: the
- * amplifier pulls its IRQ line down when it has something to say. */
+/* The interrupt lines as the tree wires them: an input with a pull-up. A line still low then is held down
+ * by something (the amplifier saying it has something to say, or not letting go). */
 static void
-addresses_and_interrupts(void)
+interrupts_look(void)
 {
 	const struct hakios_board *board = hakios_board();
 
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t pin = board->cs35l41.interrupt[i];
+		uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
+
+		wr(GPIO_CFG(pin), CFG_PULL_UP);          /* an input, with a pull-up */
+		(void) rd(GPIO_CFG(pin));
+		spin_us(10);
+		say("cs35l41: interrupt gpio%u as found: config %#x level %#x; as an input with a pull-up: level %#x\n", pin, cfg, io,
+		    rd(GPIO_IO(pin)));
+		wr(GPIO_CFG(pin), cfg);
+		wr(GPIO_IO(pin), io & 2);
+	}
+}
+
+/* Which strap addresses answer at all (the tree has 0x40 and 0x41), and the interrupt pins. */
+static void
+addresses_and_interrupts(void)
+{
 	for (uint8_t address = 0x40; address <= 0x43; address++) {
 		uint32_t id = 0;
 
@@ -216,11 +236,38 @@ addresses_and_interrupts(void)
 			say("cs35l41: address %#x answers: chip ID %#x\n", address, id);
 		}
 	}
-	for (unsigned i = 0; i < 2; i++) {
-		uint8_t pin = board->cs35l41.interrupt[i];
+	interrupts_look();
+}
 
-		say("cs35l41: interrupt gpio%u: config %#x, level %#x\n", pin, rd(GPIO_CFG(pin)), rd(GPIO_IO(pin)));
+/* The amplifiers' supplies: VA is the PM8150's SMPS4 (1.8 V: "smpa4" in RPMh's command database), VP the
+ * battery's VPH_PWR (always on). Android's audio overlay switches S4A; the boot chain may have left it on,
+ * and asking for the same changes nothing -- a rail that was off is on then. */
+static void
+s4a_on(void)
+{
+	static const struct cmd_db_header *db;
+	uint16_t levels[16];
+	unsigned count = 0;
+	uint32_t base, addresses[3], values[3];
+	const char *problem;
+
+	if (hakios_board()->rpmh.cmd_db == 0 || hakios_board()->rpmh.cmd_db_size == 0) {
+		say("cs35l41: the SoC file has no RPMh command database: SMPS4 is not asked for\n");
+		return;
 	}
+	if (db == NULL) {
+		db = (const struct cmd_db_header *)ml_io_map_wcomb(hakios_board()->rpmh.cmd_db, hakios_board()->rpmh.cmd_db_size);
+	}
+	base = hakios_cmd_db_levels(db, hakios_board()->rpmh.cmd_db_size, "smpa4", levels, 16, &count);
+	if (base == 0) {
+		say("cs35l41: RPMh has no \"smpa4\" (the amplifiers' 1.8 V)\n");
+		return;
+	}
+	addresses[0] = base + 0x0; values[0] = 1800;      /* VRM_VOLTAGE */
+	addresses[1] = base + 0x4; values[1] = 1;         /* VRM_ENABLE */
+	addresses[2] = base + 0x8; values[2] = 6;         /* VRM_MODE: PMIC5_SMPS_MODE_AUTO */
+	problem = hakios_rpmh_send_shared(hakios_board()->rpmh.rsc, hakios_board()->rpmh.tcs_offset, addresses, values, 3, false);
+	say("cs35l41: PM8150 SMPS4 (smpa4 at %#x) asked for 1800 mV, on, auto: %s\n", base, problem ? problem : "RPMh said done");
 }
 
 void
@@ -388,6 +435,8 @@ hakios_cs35l41_probe(void)
 	say("cs35l41: the MI2S port runs: probing the amplifiers again, with their bit clock\n");
 	bus_lines();
 	speaker_enables_on();
+	s4a_on();
+	wait_ms(10);
 	boost_on();
 	reset_release();
 	if (!probe_amps("with the bit clock, ")) {
