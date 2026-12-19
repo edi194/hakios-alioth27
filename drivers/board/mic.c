@@ -1056,6 +1056,13 @@ static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic
 static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
 static uint32_t adc4;                   /* boot-arg mic_adc4=1 (a test): ADC4 (the top microphone, MIC BIAS4, DP2) up, for decimator 0 */
 static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's analog gain, 0 to 20 (Xiaomi's path: 6; 20, the most, a test) */
+/*
+ * The ADC's mode, ADC_MODE_VAL (wcd938x.c): 1 HIFI, 2 LO_HIF, 3 NORMAL, 5 LP, 9 ULP1, 0xB ULP2. The mixer
+ * paths set no "ADC1 Mode", so Android runs the driver's default: INVALID, which wcd938x_get_adc_mode()
+ * turns into NORMAL (3), with the SWR TX clock at 9.6 MHz. 5 (LP, 4.8 MHz) is what this driver had.
+ */
+static uint32_t adc_mode = 5;
+static uint32_t adc_rate = 1;           /* the SWR TX clock rate for that mode: 0 9.6 MHz, 1 4.8, 3 2.4, 5 1.2, 6 0.6 */
 
 /*
  * The codec's DP1 prepare status, read only: the WCD938x prepares its ports itself (simple_ch_prep_sm
@@ -1170,11 +1177,10 @@ static bool
 datapath_on(void)
 {
 	/*
-	 * The codec's TX clock rate: 4.8 MHz (1) for ADC1 in "low power" mode, as wcd938x_tx_swr_ctrl() asks
-	 * for it (wcd938x_get_clk_rate(): ADC_MODE_LP -> SWR_CLK_RATE_4P8MHZ); 9.6 MHz (0) is for the modes
-	 * above it. In both banks, the low nibble of the one and the high of the other.
+	 * The codec's TX clock rate for the ADC's mode (wcd938x_get_clk_rate(): LP 4.8 MHz, NORMAL 9.6,
+	 * ULP1 1.2, ULP2 0.6), in both banks, the low nibble of one and the high of the other.
 	 */
-	uint8_t current = 0, bank, rate = 1;
+	uint8_t current = 0, bank, rate = (uint8_t)adc_rate;
 	uint32_t frame;
 
 	step("the SoundWire banks and port 1");
@@ -1315,7 +1321,7 @@ adc1_on(void)
 	       codec_bits(WCD_ANA_TX_CH1, 0x1f, adc_volume & 0x1f) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
-	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, 0x05) &&
+	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, adc_mode & 0xf) &&
 	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x10, 0x10) && codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00) &&
 	       (!adc2 || adc2_on()) && (!adc4 || adc4_on());
 }
@@ -1333,7 +1339,7 @@ adc2_on(void)
 	       codec_bits(WCD_ANA_MICB2, 0xc0, 0x40) && codec_bits(WCD_ANA_TX_CH2, 0x1f, adc_volume & 0x1f) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
-	       codec_bits(WCD_ANA_TX_CH2, 0x20, 0x20) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0xf0, 0x50) &&
+	       codec_bits(WCD_ANA_TX_CH2, 0x20, 0x20) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0xf0, (adc_mode & 0xf) << 4) &&
 	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x20, 0x20) && codec_bits(WCD_ANA_TX_CH2, 0x20, 0x00);
 }
 
@@ -1355,7 +1361,7 @@ adc4_on(void)
 	       codec_bits(WCD_ANA_MICB4, 0xc0, 0x40) && codec_bits(WCD_ANA_TX_CH4, 0x1f, adc_volume & 0x1f) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) && codec_bits(WCD_ANA_TX_CH4, 0x20, 0x20) &&
-	       codec_bits(WCD_CDC_TX_ANA_MODE_2_3, 0x0f, 0x05) && codec_bits(WCD_CDC_DIG_CLK_CTL, 0x80, 0x80) &&
+	       codec_bits(WCD_CDC_TX_ANA_MODE_2_3, 0x0f, adc_mode & 0xf) && codec_bits(WCD_CDC_DIG_CLK_CTL, 0x80, 0x80) &&
 	       codec_bits(WCD_ANA_TX_CH4, 0x20, 0x00);
 }
 
@@ -2441,6 +2447,14 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_adc4", &adc4, sizeof(adc4));
 	PE_parse_boot_argn("mic_adc_vol", &adc_volume, sizeof(adc_volume));
 	adc_volume = adc_volume > 20 ? 20 : adc_volume;
+	PE_parse_boot_argn("mic_adc_mode", &adc_mode, sizeof(adc_mode));
+	adc_mode &= 0xf;
+	switch (adc_mode) {
+	case 5:  adc_rate = 1; break;    /* LP: 4.8 MHz */
+	case 9:  adc_rate = 5; break;    /* ULP1: 1.2 MHz */
+	case 0xb: adc_rate = 6; break;   /* ULP2: 0.6 MHz */
+	default: adc_rate = 0; break;    /* HIFI, LO_HIF, NORMAL: 9.6 MHz */
+	}
 	mic_secs = mic_secs < 1 ? 1 : mic_secs > 600 ? 600 : mic_secs;
 	running = true;
 	if (watch_call == NULL) {
