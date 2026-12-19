@@ -201,6 +201,7 @@ static enum wds_binding bb_wds_bindings[CBQ_MAX_CLIENTS];
 // The subscription each NAS client bound to (NAS Bind Subscription 0x45): NAS indications are copied per
 // wire port, so clients of the two SIMs must not share one or each line hears the other's registration.
 static uint8_t bb_nas_sub[CBQ_MAX_CLIENTS];
+static bool bb_nas_sub_known[CBQ_MAX_CLIENTS];   // (0 is a valid subscription: the primary)
 static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Network was sent (bb_lock)
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
 // client of the second line must not be forced to the first.
@@ -741,12 +742,16 @@ static void bb_answer_error(uint32_t qmux, uint32_t service, uint32_t cid, uint3
 
 #include "../../bsd/dev/board/umi_cellinfo.inc"
 
+// The subscription of a NAS client (1, the primary, until iOS binds one; 0 is valid).
+static uint32_t bb_nas_subscription(uint32_t slot)
+{
+  return slot < CBQ_MAX_CLIENTS && bb_nas_sub_known[slot] ? bb_nas_sub[slot] : 1u;
+}
+
 // The wire port of a NAS client: four ports per subscription (the X55 NAS source ports are few).
 static uint32_t bb_nas_wire_index(uint32_t slot)
 {
-  const uint32_t sub = slot < CBQ_MAX_CLIENTS && bb_nas_sub[slot] ? bb_nas_sub[slot] : 1u;
-
-  return ((sub - 1u) % 2u) * 4u + slot % 4u;
+  return ((bb_nas_subscription(slot) - 1u) % 2u) * 4u + slot % 4u;
 }
 
 // A request for the X55: remembered until it answers, or answered here when it cannot be sent.
@@ -778,7 +783,7 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
     wire_sdu = bb_out;
     if (nas_mux_logged++ == 0)
       BB_LOG("NAS QMI clients multiplexed onto QRTR ports 0x%x..0x%x (logical 0x%x -> 0x%x, subscription %u, txn %u -> %u)\n", BB_NAS_MUX_BASE,
-             BB_NAS_MUX_BASE + BB_NAS_MUX_PORTS - 1u, r.local_port, wire_port, bb_nas_sub[r.local_port - CBQ_PORT_BASE] ? bb_nas_sub[r.local_port - CBQ_PORT_BASE] : 1u, txn, wire_txn);
+             BB_NAS_MUX_BASE + BB_NAS_MUX_PORTS - 1u, r.local_port, wire_port, bb_nas_subscription(r.local_port - CBQ_PORT_BASE), txn, wire_txn);
   }
   if (!ubp_add(&bb_pending, wire_port, r.local_port, r.channel, r.cid, r.service, txn, wire_txn, message, bb_now_ms())) {
     bb_answer_error(r.channel, r.service, r.cid, txn, message, UBP_ERR_INTERNAL, "too many requests in flight");
@@ -1382,7 +1387,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (bv && blen >= 1) {
         const uint32_t sub = blen >= 4 ? (uint32_t)(bv[0] | bv[1] << 8 | bv[2] << 16 | bv[3] << 24) : bv[0];
         const uint32_t nslot = r.local_port - CBQ_PORT_BASE;
-        if (nslot < CBQ_MAX_CLIENTS) bb_nas_sub[nslot] = sub <= 0xff ? (uint8_t)sub : 1u;
+        if (nslot < CBQ_MAX_CLIENTS) {
+          bb_nas_sub[nslot] = sub <= 0xfe ? (uint8_t)sub : 1u;
+          bb_nas_sub_known[nslot] = true;
+        }
         BB_LOG("NAS host bind subscription %u for port 0x%x (wire 0x%x)\n", sub, r.local_port,
                BB_NAS_MUX_BASE + bb_nas_wire_index(nslot));
       }
