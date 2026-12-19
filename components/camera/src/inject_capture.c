@@ -1102,7 +1102,12 @@ container_dealloc(id self, SEL selector)
  * from, before it becomes live: the four the preview pipeline takes (preview,
  * raw preview, hue map, still image by port type) are looked up from these.
  */
-static id (*original_preview_output)(id, SEL);
+struct output_hook {
+    SEL selector;
+    IMP original;
+};
+static struct output_hook output_hooks[32];
+static unsigned output_hook_count;
 static bool node_outputs_dumped;
 
 static void
@@ -1132,16 +1137,50 @@ dump_node_outputs(id self)
 }
 
 static id
-preview_output(id self, SEL selector)
+output_asked(id self, SEL selector)
 {
-    id output = original_preview_output(self, selector);
+    IMP original = NULL;
+    id output;
 
+    for (unsigned i = 0; i < output_hook_count; i++) {
+        if (output_hooks[i].selector == selector) {
+            original = output_hooks[i].original;
+        }
+    }
+    output = original != NULL ? ((id (*)(id, SEL))original)(self, selector) : NULL;
     if (!node_outputs_dumped) {
         node_outputs_dumped = true;
-        say("hakios: cameracaptured: the source node preview output is asked\n");
+        say("hakios: cameracaptured: the source node output %s is asked\n", sel_getName(selector));
         dump_node_outputs(self);
+    } else {
+        say("hakios: cameracaptured: the source node output %s is asked: %s\n", sel_getName(selector),
+            output != NULL ? "set" : "nil");
     }
     return output;
+}
+
+/* every getter of the source node that takes nothing and returns an object */
+static unsigned
+hook_output_getters(void)
+{
+    Class cls = objc_getClass("BWMultiStreamCameraSourceNode");
+    unsigned count = 0, hooked = 0;
+    Method *methods = cls != NULL ? class_copyMethodList(cls, &count) : NULL;
+
+    for (unsigned i = 0; i < count; i++) {
+        const char *name = sel_getName(method_getName(methods[i]));
+
+        if (strstr(name, "utput") == NULL || !types_are(methods[i], "@@:") ||
+            output_hook_count >= sizeof(output_hooks) / sizeof(output_hooks[0])) {
+            continue;
+        }
+        output_hooks[output_hook_count].selector = method_getName(methods[i]);
+        output_hooks[output_hook_count].original = method_setImplementation(methods[i], (IMP)output_asked);
+        output_hook_count++;
+        hooked++;
+    }
+    free(methods);
+    return hooked;
 }
 
 static void
@@ -1242,12 +1281,7 @@ camera_init(void)
         if (replace("FigCaptureSourceStreamsContainer", "dealloc", "v@:", (IMP)container_dealloc, &was)) {
             original_container_dealloc = (void (*)(id, SEL))was;
         }
-        bool node = replace("BWMultiStreamCameraSourceNode", "previewOutput", "@@:", (IMP)preview_output, &was);
-
-        if (node) {
-            original_preview_output = (id (*)(id, SEL))was;
-        }
-        say("hakios: cameracaptured: the source node hook %d\n", node);
+        say("hakios: cameracaptured: the source node hooks %u\n", hook_output_getters());
         bool bid = replace_class_now("NSBundle", "bundleWithIdentifier:", "@@:@", (IMP)bundle_with_identifier,
             (IMP *)&original_bundle_with_identifier);
         char model[64] = "";
