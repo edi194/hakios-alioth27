@@ -448,10 +448,26 @@ hakios_cs35l41_probe(void)
 	wait_ms(10);
 	boost_on();
 	reset_release();
-	if (!probe_amps("with the bit clock, ")) {
-		bus.half_bit_us = 20;
-		say("cs35l41: nothing answered at 100 kHz: the same reads at 25 kHz, for the bus's rise time\n");
-		(void)probe_amps("with the bit clock, at 25 kHz, ");
+	{
+		/* The pins' roles are the board's word (sda 119, scl 120): the SE3 group names them in no order, so
+		 * the other way round is tried too, as is a slower clock for the bus's rise time. */
+		static const struct { bool swapped; unsigned half_bit_us; const char *what; } tries[] = {
+			{ false, 0,  "with the bit clock, " },
+			{ true,  0,  "with the bit clock, the two lines swapped, " },
+			{ false, 20, "with the bit clock at 25 kHz, " },
+			{ true,  20, "with the bit clock at 25 kHz, the two lines swapped, " },
+		};
+		unsigned sda = bus.sda, scl = bus.scl;
+		bool answered = false;
+
+		for (unsigned i = 0; i < sizeof(tries) / sizeof(tries[0]) && !answered; i++) {
+			bus.sda = tries[i].swapped ? scl : sda;
+			bus.scl = tries[i].swapped ? sda : scl;
+			bus.half_bit_us = tries[i].half_bit_us;
+			answered = probe_amps(tries[i].what);
+		}
+		bus.sda = sda;
+		bus.scl = scl;
 		bus.half_bit_us = 0;
 	}
 	addresses_and_interrupts();
