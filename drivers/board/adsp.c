@@ -2676,7 +2676,8 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
  * answer, or 2, a notice; an opcode) and its words; a property is asked for with opcode 0x30 (the
  * battery's) or 0x32 (the USB port's), the battery's number (0), the property's number and a word
  * that a get does not use, and is answered with the property's number, its value and a result (0:
- * good). Only gets are sent from here: nothing is set, no limit, no current, no notice asked for.
+ * good). Only gets are sent from here, but for the one input current limit charger_icl asks for: nothing
+ * else is set, no charge current, no voltage, no notice asked for.
  * With adsp=1 (battmgr=0: not) it is asked every BATTMGR_SECONDS while the DSP runs, and what it says
  * goes to bsd/dev/board/battery.c (hakios_battery_report()), and from there to the power source
  * that Darwin reads (iokit/Kernel/BoardBattery.cpp). battmgr=2: every property once, for the log.
@@ -2696,22 +2697,35 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATTMGR_REQUEST         1
 #define BATTMGR_NOTICE          2
 #define BATTMGR_BATTERY_GET     0x30
+#define BATTMGR_BATTERY_SET     0x31            /* as Android's qti_battery_charger: the same words, the third the value */
 #define BATTMGR_USB_GET         0x32
+#define BATTMGR_USB_SET         0x33
 #define BATT_STATUS             0               /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
 #define BATT_HEALTH             1
 #define BATT_PRESENT            2
+#define BATT_CHG_TYPE           3               /* Linux's POWER_SUPPLY_CHARGE_TYPE_*: 1 trickle, 2 fast, 3 standard ... */
 #define BATT_CAPACITY           4
 #define BATT_VOLT_NOW           7
+#define BATT_VOLT_MAX           8               /* uV: the voltage the charger aims for */
 #define BATT_CURR_NOW           9
+#define BATT_CHG_CTRL_LIM       10              /* Linux's CHARGE_CONTROL_LIMIT: a level for thermal mitigation */
+#define BATT_CHG_CTRL_LIM_MAX   11
 #define BATT_TEMP               13              /* hundredths of a degree: 3900 when Android says 39.0 */
 #define BATT_CHG_COUNTER        15              /* the charge in the battery now, uAh */
 #define BATT_CYCLE_COUNT        16
 #define BATT_CHG_FULL_DESIGN    17              /* 5000000 uAh */
 #define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
-#define USB_VOLT_NOW            1               /* uV */
-#define USB_CURR_NOW            3               /* uA, what the port gives */
-#define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
 #define USB_ONLINE              0
+#define USB_VOLT_NOW            1               /* uV */
+#define USB_VOLT_MAX            2               /* uV: what the port may give up to */
+#define USB_CURR_NOW            3               /* uA, what the port gives */
+#define USB_CURR_MAX            4               /* uA: what it may give up to */
+#define USB_INPUT_CURR_LIMIT    5               /* uA: the limit the charger draws (the one property that is set) */
+#define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
+#define USB_ADAP_TYPE           7               /* the same, as Android reads it */
+#define USB_TEMP                10              /* tenths of a degree */
+#define USB_REAL_TYPE           11
+#define USB_TYPEC_COMPLIANT     12
 #define BATTMGR_SECONDS         10
 #include "plug_watch_core.h"         /* when a plug between two rounds calls for one at once */
 
@@ -2781,6 +2795,58 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 	return false;
 }
 
+/*
+ * One property set and its answer waited for (a second at most).  The request's third word is the value, and the
+ * answer is the set's own opcode with a result (0: taken) -- its property word is not to be trusted, so it is not
+ * looked at (Android's qti_battery_charger checks only the length and the result).  Only INPUT_CURRENT_LIMIT is
+ * ever set (charger_icl_round): the charger's own limits and JEITA stay the firmware's.
+ */
+static bool
+battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
+{
+	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+
+	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
+		return false;
+	}
+	for (unsigned ms = 0; ms < 1000; ms++) {
+		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+			if (battmgr.opcode != opcode || battmgr.length < sizeof(struct battmgr_message)) {
+				before = battmgr.answers;       /* (somebody else's answer: wait on) */
+				continue;
+			}
+			return battmgr.result == 0;
+		}
+		sleep_ms(1);
+	}
+	return false;
+}
+
+/* The port's type as it is said: Linux's POWER_SUPPLY_USB_TYPE_*, and Qualcomm's above 0x80. */
+static const char *
+battmgr_usb_type_name(uint32_t type)
+{
+	switch (type) {
+	case 0: return "unknown";
+	case 1: return "SDP";
+	case 2: return "DCP";
+	case 3: return "CDP";
+	case 4: return "ACA";
+	case 5: return "USB-C";
+	case 6: return "PD";
+	case 7: return "PD DRP";
+	case 8: return "PD PPS";
+	case 9: return "Apple brick";
+	case 0x80: return "HVDCP";
+	case 0x81: return "HVDCP 3";
+	case 0x82: return "HVDCP 3.5";
+	case 0x83: return "USB float";
+	case 0x84: return "HVDCP 3 class B";
+	default: return "?";
+	}
+}
+
 /* Some gauges report the charge counter in 1/100 uAh, unlike their full and design capacity fields
  * (Linux's qti_battery_charger.c divides the property by 100 for POWER_SUPPLY_PROP_CHARGE_COUNTER):
  * the board's adsp { } charge_counter_divisor says which. */
@@ -2788,6 +2854,84 @@ static uint32_t
 battmgr_charge_uah(uint32_t raw)
 {
 	return (uint32_t)((raw + charge_counter_divisor / 2ull) / charge_counter_divisor);
+}
+
+/*
+ * charger_icl=UA: the input current limit to ask the battery manager for (USB_INPUT_CURR_LIMIT, the one
+ * property Android's qti_battery_charger lets be set), once, while a charger is on the port and the battery
+ * is neither cold nor warm; 0 (the default): nothing is set, as before.  It is clamped to what the port
+ * declares and to CHARGER_ICL_MAX_UA, and asked for only of the adapter types the vendor driver allows it
+ * on (SDP, CDP or PD): a DCP or HVDCP charger gives what it gives.  Should the battery turn warm
+ * (CHARGER_WARM_C) after it was set, the limit is put back to CHARGER_ICL_FLOOR_UA.  The battery's own
+ * protection -- the firmware's JEITA and charge current -- is not touched.
+ */
+#define CHARGER_ICL_MAX_UA      3000000u
+#define CHARGER_ICL_FLOOR_UA    500000u
+#define CHARGER_COOL_C          50              /* hundredths of a degree: 0.5 C ... */
+#define CHARGER_WARM_C          4500            /* ... and 45.0 C, where the limit is put back */
+
+static uint32_t charger_icl_wanted;      /* what charger_icl asked, uA; 0: nothing */
+static int charger_icl_set = -1;         /* the limit asked for and taken, uA; -1 nothing yet, -2 not taken */
+static bool charger_icl_guarded;         /* the warmth guard has brought the limit down already */
+
+static void
+charger_icl_round(bool online, uint32_t usb_type, uint32_t usb_curr_max, uint32_t temp)
+{
+	uint32_t limit;
+
+	if (charger_icl_wanted == 0) {
+		return;
+	}
+	if (!online) {
+		charger_icl_set = -1;           /* (the next charger is looked at afresh) */
+		charger_icl_guarded = false;
+		return;
+	}
+	if (charger_icl_set > 0 && !charger_icl_guarded &&
+	    (temp < CHARGER_COOL_C || temp > CHARGER_WARM_C)) {
+		charger_icl_guarded = true;
+		charger_icl_set = -2;
+		if (battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, CHARGER_ICL_FLOOR_UA)) {
+			charger_icl_set = (int)CHARGER_ICL_FLOOR_UA;
+		}
+		tell("adsp: battmgr: charger_icl: the battery is at %d C, not %d..%d: the input current limit is put "
+		    "back to %u uA (%s)\n", (int)temp, CHARGER_COOL_C, CHARGER_WARM_C, CHARGER_ICL_FLOOR_UA,
+		    charger_icl_set > 0 ? "taken" : "NOT taken");
+		return;
+	}
+	if (charger_icl_set != -1 || temp < CHARGER_COOL_C || temp > CHARGER_WARM_C) {
+		return;
+	}
+	if (usb_type != 1 && usb_type != 3 && usb_type != 6 && usb_type != 7 && usb_type != 8) {
+		charger_icl_set = -2;
+		tell("adsp: battmgr: charger_icl: the port is type %u (%s), not one the limit is set on: nothing set\n",
+		    usb_type, battmgr_usb_type_name(usb_type));
+		return;
+	}
+	limit = charger_icl_wanted;
+	if (usb_type == 1 && limit > 900000) {
+		limit = 900000;                 /* a computer's port: 900 mA at most (USB 3) */
+	}
+	if (usb_type == 3 && limit > 1500000) {
+		limit = 1500000;                /* a charging port: 1.5 A at most */
+	}
+	if (usb_curr_max >= CHARGER_ICL_FLOOR_UA && limit > usb_curr_max) {
+		limit = usb_curr_max;           /* what the port says it may give */
+	}
+	if (limit > CHARGER_ICL_MAX_UA) {
+		limit = CHARGER_ICL_MAX_UA;
+	}
+	if (limit < CHARGER_ICL_FLOOR_UA) {
+		limit = CHARGER_ICL_FLOOR_UA;
+	}
+	if (battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, limit)) {
+		charger_icl_set = (int)limit;
+		tell("adsp: battmgr: charger_icl: the input current limit is %u uA (asked %u, port type %u, port max %u)\n",
+		    limit, charger_icl_wanted, usb_type, usb_curr_max);
+	} else {
+		charger_icl_set = -2;
+		tell("adsp: battmgr: charger_icl: the DSP did not take the input current limit (%u uA)\n", limit);
+	}
 }
 
 static void
@@ -2800,6 +2944,11 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 	/* boot-arg battmgr_plug=MS: the port looked at that often between rounds; 0: not at all (this part's head) */
 	PE_parse_boot_argn("battmgr_plug", &look_ms, sizeof(look_ms));
 	look_ms = plug_watch_look_ms(look_ms);
+	/* charger_icl=UA: the input current limit asked for once (charger_icl_round above), 0: nothing asked */
+	PE_parse_boot_argn("charger_icl", &charger_icl_wanted, sizeof(charger_icl_wanted));
+	if (charger_icl_wanted != 0) {
+		tell("adsp: battmgr: charger_icl: %u uA asked for\n", charger_icl_wanted);
+	}
 	plug_watch_reset(&watch);
 	for (unsigned ms = 0; ms < 15000 && battmgr.wanted && !glink.channel[CHANNEL_PMIC].open; ms += 10) {
 		sleep_ms(10);
@@ -2820,7 +2969,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 
 			tell("adsp: battmgr: battery property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
 		}
-		for (uint32_t p = 0; mode == 2 && p < 12; p++) {
+		for (uint32_t p = 0; mode == 2 && p < 16; p++) {
 			uint32_t v = 0;
 			bool ok = battmgr_get(BATTMGR_USB_GET, p, &v);
 
@@ -2831,6 +2980,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		struct hakios_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
 		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
+		uint32_t usb_volt_max = 0, usb_curr_max = 0, usb_icl = 0, usb_adap = 0, usb_temp = 0;
+		uint32_t usb_real = 0, usb_typec = 0, chg_type = 0, volt_max = 0, chg_ctrl = 0, chg_ctrl_max = 0;
+		static uint32_t said_usb_type = ~0u, said_usb_adap = ~0u, said_usb_icl = ~0u, said_usb_volt_max = ~0u;
 		static uint32_t full, design, cycles;
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
@@ -2846,9 +2998,20 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			charge = battmgr_charge_uah(charge);
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &usb_adap);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_volt_max);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_curr_max);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_TEMP, &usb_temp);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPEC_COMPLIANT, &usb_typec);
 			}
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_TYPE, &chg_type);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_MAX, &volt_max);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM, &chg_ctrl);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM_MAX, &chg_ctrl_max);
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
@@ -2869,6 +3032,20 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			b.usb_voltage_uv = (int32_t)usb_volt;
 			b.usb_current_ua = (int32_t)usb_curr;
 			hakios_battery_report(&b);
+			/* what the port and the charger say of themselves, said when it changes (and now and then) */
+			if (usb && (round < 3 || round % 6 == 0 || usb_type != said_usb_type || usb_adap != said_usb_adap ||
+			    usb_icl != said_usb_icl || usb_volt_max != said_usb_volt_max)) {
+				said_usb_type = usb_type;
+				said_usb_adap = usb_adap;
+				said_usb_icl = usb_icl;
+				said_usb_volt_max = usb_volt_max;
+				tell("adsp: battmgr: the port: type %u (%s), adapter %u (%s), real %u, typec compliant %u: %u uV "
+				    "(max %u) %u uA (max %u, input limit %u), %d C; the battery: charge type %u, voltage max %u uV, "
+				    "charge control limit %u of %u\n", usb_type, battmgr_usb_type_name(usb_type), usb_adap,
+				    battmgr_usb_type_name(usb_adap), usb_real, usb_typec, usb_volt, usb_volt_max, usb_curr,
+				    usb_curr_max, usb_icl, (int)usb_temp / 10, chg_type, volt_max, chg_ctrl, chg_ctrl_max);
+			}
+			charger_icl_round(usb != 0, usb_adap != 0 ? usb_adap : usb_type, usb_curr_max, temp);
 		}
 		if (round < 3 || round % 6 == 0 || !good) {
 			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
