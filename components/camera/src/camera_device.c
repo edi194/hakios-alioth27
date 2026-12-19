@@ -633,9 +633,19 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 			if (configs) {
 				if (s->out[i].config != NULL) {
 					CFDictionarySetValue(d, name, s->out[i].config);
+					say_once("stream: configuration", name, s->out[i].config);
+				} else {
+					/* no configuration was given: an empty one, never no entry at all */
+					CFMutableDictionaryRef empty = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+					    &kCFTypeDictionaryValueCallBacks);
+
+					CFDictionarySetValue(d, name, empty);
+					say_once("stream: configuration (none given)", name, empty);
+					CFRelease(empty);
 				}
 			} else {
 				CFDictionarySetValue(d, name, s->out[i].enabled ? kCFBooleanTrue : kCFBooleanFalse);
+				say_once("stream: enabled", name, s->out[i].enabled ? kCFBooleanTrue : kCFBooleanFalse);
 			}
 			CFRelease(name);
 		}
@@ -903,6 +913,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 					CFRelease(out->handler);
 				}
 				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
+				say("stream: output %s handler %s", output_names[k], out->handler != NULL ? "set" : "none");
 			}
 		}
 		free(keys);
