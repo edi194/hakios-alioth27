@@ -330,6 +330,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `mic` | here happens unless boot-arg mic=N asks for it, with adsp=1 (board/adsp.c), which calls hakios_mic_dsp_up() once the DSP's audio services are up. |
 | `mic_adc` | mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held), |
 | `mic_adc2` | mic_adc2=1 (a test): ADC2 and MIC BIAS2 set up as ADC1's are, its data on SWR_MIC1 (with `mic_input=2`) |
+| `mic_adc4` | mic_adc4=1 (a test): ADC4 (the top microphone), MIC BIAS4 and SoundWire DP2 up, for decimator 0 (`mic_dec=0 mic_input=4`) |
 | `mic_adc_vol` | The ADC's analog gain, 0 to 20 (Xiaomi's handset-mic path: 6; 20, the most, a test): ADC1's, or ADC2's too with `mic_adc2=1` |
 | `mic_afe_ch` | The AFE port's channel: 1 (the default, which gave periods); 0 is a test with `mic_dec=0` |
 | `mic_channels` | The AFE port's channels: 1 (the default) or 2, as Android's handset-mic path has `TX_CDC_DMA_TX_3` (the AFE mask is `1 << 1` for one, `3` for two; the SoundWire port's channels follow: `1` or `3`) |
