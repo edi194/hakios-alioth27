@@ -1795,7 +1795,7 @@ static bool
 mic_read(unsigned period)
 {
 	uint32_t read[5] = { (uint32_t)(mic_address + 4096 * period), (uint32_t)((mic_address + 4096 * period) >> 32),
-		             mic_map_handle, MIC_PERIOD_FRAMES * MIC_CHANNELS * (bit_width / 8), period };
+		             mic_map_handle, MIC_PERIOD_FRAMES * MIC_CHANNELS * (bit_width == 16 ? 2 : 4), period };
 
 	return hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, READ_TOKEN | period, ASM_DATA_CMD_READ_V2, read, sizeof(read), 0, NULL);
 }
@@ -2230,10 +2230,15 @@ listen(bool for_darwin)
 		OSBitAndAtomic(~(1u << next), &read_ready);
 		{
 			int16_t *samples = (int16_t *)(mic_memory + 4096 * next);
-			uint32_t got = read_sizes[next] / (bit_width / 8);
-			uint32_t bytes = MIC_PERIOD_FRAMES * MIC_CHANNELS * (bit_width / 8);
+			/* 24 bits come packed in 3 bytes or in 32-bit words: the size read says which */
+			uint32_t layout = bit_width;
+			uint32_t got, bytes = MIC_PERIOD_FRAMES * MIC_CHANNELS * (bit_width == 16 ? 2 : 4);
 			int16_t stereo[2 * 240];
 
+			if (bit_width == 24) {
+				layout = read_sizes[next] == MIC_PERIOD_FRAMES * MIC_CHANNELS * 4 ? 32 : 24;
+			}
+			got = layout == 16 ? read_sizes[next] / 2 : layout == 32 ? read_sizes[next] / 4 : read_sizes[next] / 3;
 			hakios_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + bytes);
 			got = got > MIC_PERIOD_FRAMES * MIC_CHANNELS ? MIC_PERIOD_FRAMES * MIC_CHANNELS : got;
 			empty += got == 0;
@@ -2253,8 +2258,19 @@ listen(bool for_darwin)
 				int64_t period_sum = 0;
 
 			for (uint32_t i = 0; i < got; i++) {
-				/* 32-bit words are taken at 16-bit scale, so the level means what it did: the ADC's low bits are kept */
-				int32_t v = bit_width == 32 ? ((int32_t *)samples)[i] >> 16 : samples[i];
+				/* wider words are taken at 16-bit scale, so the level means what it did: the ADC's low bits are kept */
+				int32_t v;
+
+				if (layout == 32) {
+					v = ((int32_t *)samples)[i] >> 16;
+				} else if (layout == 24) {
+					const uint8_t *b = (const uint8_t *)samples + 3 * i;
+					int32_t raw = b[0] | b[1] << 8 | b[2] << 16;
+
+					v = (raw & 0x800000 ? raw | ~0xffffff : raw) >> 8;
+				} else {
+					v = samples[i];
+				}
 				uint32_t a = (uint32_t)(v < 0 ? -v : v);
 
 				sum += v;
@@ -2268,16 +2284,11 @@ listen(bool for_darwin)
 				period_peak = a > period_peak ? a : period_peak;
 			}
 			if (trace && (trace > 1 || periods < 120)) {
-				if (bit_width == 32) {
-					say("mic: period %u: %u samples of 32 bits, peak %u, mean %lld, first %d %d %d %d\n", periods, got,
-					    period_peak, got ? period_sum / (int64_t)got : 0, got > 0 ? ((int32_t *)samples)[0] : 0,
-					    got > 1 ? ((int32_t *)samples)[1] : 0, got > 2 ? ((int32_t *)samples)[2] : 0,
-					    got > 3 ? ((int32_t *)samples)[3] : 0);
-				} else {
-					say("mic: period %u: %u samples, peak %u, mean %lld, first %d %d %d %d\n", periods, got, period_peak,
-					    got ? period_sum / (int64_t)got : 0, got > 0 ? samples[0] : 0, got > 1 ? samples[1] : 0,
-					    got > 2 ? samples[2] : 0, got > 3 ? samples[3] : 0);
-				}
+				const uint8_t *b = (const uint8_t *)samples;
+
+				say("mic: period %u: %u samples of %u bits (%u bytes read), peak %u, mean %lld; first bytes "
+				    "%02x %02x %02x %02x %02x %02x %02x %02x\n", periods, got, layout, read_sizes[next], period_peak,
+				    got ? period_sum / (int64_t)got : 0, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
 			}
 			}
 			frames += got / MIC_CHANNELS;
