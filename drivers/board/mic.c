@@ -1123,6 +1123,7 @@ static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus
 static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
 static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC MUX1's input changes every second (SWR_MIC0..7), 2 the master's DP1 sample interval (0..15) */
 static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
+static uint32_t bit_width = 16;         /* boot-arg mic_bits=N: 16 (the default) or 32 -- the ADC's low bits are below a 16-bit stream's */
 static uint32_t afe_channel = 1;        /* boot-arg mic_afe_ch=N: the AFE port's channel (1, which gave periods; 0 a test with decimator 0) */
 static uint32_t smic_input = 1;         /* boot-arg mic_input=N: the TX SMIC MUX's input (1 SWR_MIC0, Android's; 2 SWR_MIC1, ADC2's; 0 ZERO, a test) */
 #define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
@@ -1794,7 +1795,7 @@ static bool
 mic_read(unsigned period)
 {
 	uint32_t read[5] = { (uint32_t)(mic_address + 4096 * period), (uint32_t)((mic_address + 4096 * period) >> 32),
-		             mic_map_handle, MIC_PERIOD_BYTES * MIC_CHANNELS, period };
+		             mic_map_handle, MIC_PERIOD_FRAMES * MIC_CHANNELS * (bit_width / 8), period };
 
 	return hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, READ_TOKEN | period, ASM_DATA_CMD_READ_V2, read, sizeof(read), 0, NULL);
 }
@@ -1845,7 +1846,7 @@ dsp_path_on(void)
 	struct {
 		uint32_t mode, endpoint, topology, format;
 		uint16_t bits, reserved;
-	} __attribute__((packed)) reading = { 0, 0, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, 16, 0 };
+	} __attribute__((packed)) reading = { 0, 0, ASM_TOPOLOGY_NONE, ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2, 0, 0 };
 	struct {
 		uint32_t param, size, frames_per_buffer, block_size;
 		uint16_t channels, bits;
@@ -1867,6 +1868,8 @@ dsp_path_on(void)
 	 * (ADC1's decimator and ADC4's), so mic_channels=2 says both. The map is Linux's for a mono
 	 * (front center) or a stereo (front left, front right) stream (q6dsp_map_channels()).
 	 */
+	reading.bits = (uint16_t)bit_width;
+	encoder.bits = (uint16_t)bit_width;
 	open.channels = (uint16_t)MIC_CHANNELS;
 	open.map[0] = MIC_CHANNELS == 2 ? PCM_CHANNEL_FL : PCM_CHANNEL_FC;
 	open.map[1] = MIC_CHANNELS == 2 ? PCM_CHANNEL_FR : 0;
@@ -1951,6 +1954,7 @@ dsp_port_on(void)
 	 * The port's channels: one is channel 1 (with 1 << 0 the DSP gave no periods at all), and Android's
 	 * handset-mic path has two -- so mic_channels=2 asks for both.
 	 */
+	config.bits = (uint16_t)bit_width;
 	config.channels = (uint16_t)MIC_CHANNELS;
 	config.mask = MIC_CHANNELS == 2 ? 0x3 : 1u << (afe_channel & 7);
 	snprintf(what, sizeof(what), "the port TX_CDC_DMA_TX_3 (0xb037): %u channel%s of 16 bits at 48 kHz, decimator %u",
@@ -2121,8 +2125,14 @@ listen(bool for_darwin)
 	for (unsigned p = 0; p < MIC_PERIODS; p++) {
 		int16_t *samples = (int16_t *)(mic_memory + 4096 * p);
 
-		for (unsigned i = 0; i < MIC_PERIOD_FRAMES * MIC_CHANNELS; i++) {
-			samples[i] = (int16_t)(0x5a5a + p);
+		if (bit_width == 32) {
+			for (unsigned i = 0; i < 4096 / 4; i++) {
+				((int32_t *)samples)[i] = (int32_t)(0x5a5a0000 + p);
+			}
+		} else {
+			for (unsigned i = 0; i < MIC_PERIOD_FRAMES * MIC_CHANNELS; i++) {
+				samples[i] = (int16_t)(0x5a5a + p);
+			}
 		}
 	}
 	hakios_cache_clean((uintptr_t)mic_memory, (uintptr_t)mic_memory + MIC_PERIODS * 4096);
@@ -2220,15 +2230,20 @@ listen(bool for_darwin)
 		OSBitAndAtomic(~(1u << next), &read_ready);
 		{
 			int16_t *samples = (int16_t *)(mic_memory + 4096 * next);
-			uint32_t got = read_sizes[next] / 2;
+			uint32_t got = read_sizes[next] / (bit_width / 8);
+			uint32_t bytes = MIC_PERIOD_FRAMES * MIC_CHANNELS * (bit_width / 8);
 			int16_t stereo[2 * 240];
 
-			hakios_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + MIC_PERIOD_BYTES * MIC_CHANNELS);
+			hakios_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + bytes);
 			got = got > MIC_PERIOD_FRAMES * MIC_CHANNELS ? MIC_PERIOD_FRAMES * MIC_CHANNELS : got;
 			empty += got == 0;
-			if (got > 0 && (uint16_t)samples[0] == (uint16_t)(0x5a5a + next) &&
+			if (bit_width == 16 && got > 0 && (uint16_t)samples[0] == (uint16_t)(0x5a5a + next) &&
 			    (uint16_t)samples[got / 2 - 1] == (uint16_t)(0x5a5a + next)) {
 				untouched++;           /* the DSP did not write this period: the pattern is still there */
+			}
+			if (bit_width == 32 && got > 0 && ((int32_t *)samples)[0] == (int32_t)(0x5a5a0000 + next) &&
+			    ((int32_t *)samples)[got - 1] == (int32_t)(0x5a5a0000 + next)) {
+				untouched++;
 			}
 			if (got > 0) {
 				heard_ms = elapsed_ms;
@@ -2238,7 +2253,8 @@ listen(bool for_darwin)
 				int64_t period_sum = 0;
 
 			for (uint32_t i = 0; i < got; i++) {
-				int32_t v = samples[i];
+				/* 32-bit words are taken at 16-bit scale, so the level means what it did: the ADC's low bits are kept */
+				int32_t v = bit_width == 32 ? ((int32_t *)samples)[i] >> 16 : samples[i];
 				uint32_t a = (uint32_t)(v < 0 ? -v : v);
 
 				sum += v;
@@ -2252,17 +2268,24 @@ listen(bool for_darwin)
 				period_peak = a > period_peak ? a : period_peak;
 			}
 			if (trace && (trace > 1 || periods < 120)) {
-				say("mic: period %u: %u samples, peak %u, mean %lld, first %d %d %d %d\n", periods, got, period_peak,
-				    got ? period_sum / (int64_t)got : 0, got > 0 ? samples[0] : 0, got > 1 ? samples[1] : 0,
-				    got > 2 ? samples[2] : 0, got > 3 ? samples[3] : 0);
+				if (bit_width == 32) {
+					say("mic: period %u: %u samples of 32 bits, peak %u, mean %lld, first %d %d %d %d\n", periods, got,
+					    period_peak, got ? period_sum / (int64_t)got : 0, got > 0 ? ((int32_t *)samples)[0] : 0,
+					    got > 1 ? ((int32_t *)samples)[1] : 0, got > 2 ? ((int32_t *)samples)[2] : 0,
+					    got > 3 ? ((int32_t *)samples)[3] : 0);
+				} else {
+					say("mic: period %u: %u samples, peak %u, mean %lld, first %d %d %d %d\n", periods, got, period_peak,
+					    got ? period_sum / (int64_t)got : 0, got > 0 ? samples[0] : 0, got > 1 ? samples[1] : 0,
+					    got > 2 ? samples[2] : 0, got > 3 ? samples[3] : 0);
+				}
 			}
 			}
 			frames += got / MIC_CHANNELS;
 			samples_got += got;
-			if (for_darwin) {
+			if (for_darwin && bit_width == 16) {
 				ring_put(samples, got);
 			}
-			if (hakios_audio_recording_mic()) {
+			if (bit_width == 16 && hakios_audio_recording_mic()) {
 				for (uint32_t i = 0; i < got; i += 240) {
 					uint32_t n = got - i < 240 ? got - i : 240;
 
@@ -2655,6 +2678,8 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
 	PE_parse_boot_argn("mic_dec", &decimator, sizeof(decimator));
 	PE_parse_boot_argn("mic_channels", &mic_channels, sizeof(mic_channels));
+	PE_parse_boot_argn("mic_bits", &bit_width, sizeof(bit_width));
+	bit_width = bit_width == 32 ? 32 : 16;
 	PE_parse_boot_argn("mic_afe_ch", &afe_channel, sizeof(afe_channel));
 	PE_parse_boot_argn("mic_both", &both, sizeof(both));
 	PE_parse_boot_argn("mic_trace", &trace, sizeof(trace));
