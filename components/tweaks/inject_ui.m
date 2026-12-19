@@ -167,6 +167,8 @@ main_stack(unsigned stuck)
 			thread_resume(threads[t]);
 		}
 		mach_port_deallocate(mach_task_self(), threads[t]);
+		bool runloop = false;
+
 		at = (size_t)snprintf(line, sizeof(line), "ui-prof: main thread stuck %u x:", stuck);
 		for (unsigned d = 0; d < PROF_DEPTH && stack[d] != 0 && at < sizeof(line) - 90; d++) {
 			Dl_info where = { 0 };
@@ -179,9 +181,14 @@ main_stack(unsigned stuck)
 				image = slash != NULL ? slash + 1 : where.dli_fname;
 				offset -= (uint64_t)(uintptr_t)where.dli_fbase;
 			}
+			/* a wait in the run loop itself is no hang: the top frames are mach_msg, CoreFoundation,
+			 * GraphicsServices. A page blocked in a call has its XPC/CT/UIKit frames above that. */
+			if (d < 6 && strstr(image, "GraphicsServices") != NULL) runloop = true;
 			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s+0x%llx", image, (unsigned long long)offset);
 		}
-		say("%s\n", line);
+		if (!runloop) {
+			say("%s\n", line);
+		}
 		vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
 		return;
 	}
@@ -207,8 +214,9 @@ prof_main(void *argument)
 			continue;
 		}
 		stuck++;
-		if (stuck >= 5 && said < 80) {   /* the main queue has not turned for 2.5 s */
+		if (stuck >= 5 && said < 40) {   /* the main queue has not turned for 2.5 s */
 			main_stack(stuck);
+			stuck = 0;
 			said++;
 		}
 	}

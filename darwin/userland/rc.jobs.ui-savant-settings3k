@@ -1,0 +1,17 @@
+# Settings test 3k: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings3k, ui_plan=ui-plan-cellular2
+# Wallet's alert comes late and at a varying time (20 s after Settings in 3g, past the first
+# tap in 3i), so it is dismissed on the HOME SCREEN before Settings opens: two taps five
+# seconds apart where Don't Allow is; a stray tap there only opens an app, and open Settings
+# takes the screen after it. Then Cellular (0.5/0.669) and nothing more.
+# Screenshots ~130/170/220 s; 235 s of sleep.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch wait 40 tap 0.31 0.587 wait 5 tap 0.31 0.587 wait 5
+/hakios/bin/rwtouch open com.apple.Preferences wait 20
+/hakios/bin/rwtouch tap 0.5 0.669 wait 60
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A
