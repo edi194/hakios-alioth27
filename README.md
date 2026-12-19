@@ -14,18 +14,19 @@ Home screen on the phone (1080x2400 panel), drawn by the Adreno 650 through Arct
 
 <img src="docs/alioth27-home-battery.png" width="360" alt="iOS 27.2 home screen on alioth (Adreno 650, Metal)">
 
-## Hardware support (2026-12-18)
+## Hardware support (2026-12-19)
 
 What this alioth port actually enables today. A driver existing for another HakiOS phone does not mean it is
 wired up here.
 
 | Feature | Notes | Status |
 | --- | --- | --- |
-| 🔊 Audio | Not ported yet (ADSP/audio not enabled on alioth) | ❌ |
-| ♋ Cellular Data | Modem not brought up on this port yet | ❌ |
+| 🔊 Audio | Microphone capture works (WCD938x, K40 recipe: decimator 0 from SMIC MUX0 input 1/ADC1, master port 2, ADC1 volume 20, NORMAL, `TX0_TX_PATH_SEC7=0xa`; 10 s, 0 errors). Speaker/headset playback is not working yet: the CS35L41 amplifiers still do not answer on I2C (S4A 1.8 V vote and GENI I2C SE3 bring-up done, engine command times out) | ⚠️ |
+| ♋ Cellular | SDX55 bring-up reaches mission mode, UIM sees both SIMs (2/2 ready), Apple BSP activation in two phases (phase 2 4 s after phase 1) is accepted, carrier bundles (`Orange_pl`/`Play_pl`) match, network registration and AttachAPN/data-context attach work. Still open: WDS Start/Stop wedge auto-restarts the modem, cellular data is not stable, and the second SIM is not yet shown as a second line in Settings (CoreTelephony exposes both slots with `dualsim=1`) | ⚠️ |
 | 🛜 Wi-Fi | QCA6390 on PCIe0 + MHI through Linux ath11k: firmware loads, scans 2.4/5 GHz, joins WPA2 networks with the phone's real MAC, and iOS 27 Settings connects (`wifi=1`; firmware local in `firmware/alioth/fw/qca6390/`) | ✅ |
 | 🔵 Bluetooth | QCA6390 Bluetooth on QUPv3 SE6 UART: controller identified, phone firmware (`htbtfw20.tlv`/`htnv20.bin`) loaded at 921600 baud, handed to Darwin `bluetoothd` with HCI traffic flowing (`bt=2`; firmware local in `firmware/alioth/fw/bt_image/`) | ✅ |
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
+| 💾 Data volume | Persistent `/private/var` via `var_store` in the DSU tail (two 1023 MB slots; survives boots, verified across a second boot). Install with 2-4 GiB extra room; the current slot is at 86% | ✅ |
 | 🎆 GPU | Adreno 650 through Arcturus Engine with demand clock scaling (305 MHz idle, `490 MHz active floor, 587 MHz boost; `adreno_dcvs=0` / `adreno_speed=N` fix it), `gpu_fair_ms=8`; Metal home screen, icons and wallpaper clean, no GPU recoveries or SMMU faults | ✅ |
 | 🖥️ Display | 1080x2400 K11A command-mode panel: DSI0 switches the UEFI's 60 Hz timing to 120 Hz (DCS + tear-check + MDP 400 MHz); `display-scan` + `fb_flip`/`fb_scanout` show window-server surfaces by address through VIG0 (0 underruns, sustained `120 fps) | ✅ |
 | 🔆 Brightness | K11A DCS backlight (1..2047, 2 bytes MSB-first) through `hw.backlight.*`; Control Center and Settings sliders work through BackBoardServices `BKSDisplayBrightness*` and `BrightnessSystemClientInternal` hooks (`backlight=2`, optional `bl_trace=1`) | ✅ |
@@ -34,20 +35,23 @@ wired up here.
 | 👆 Touch | FocalTech FT3658U on QUP SPI; touch input works | ✅ |
 | 🔋 Battery | Real Qualcomm UEFI charger/fuel-gauge status (SOC, voltage, current, temperature, charging) in the status bar and lock screen | ✅ |
 | ⌨️ Buttons | PMIC power, volume-up and volume-down presses via SPMI; volume and power actions work | ✅ |
-| 🌏 Location | Not ported yet | ❌ |
+| 🌏 Location | GNSS software path works (XTRA download, network time, online opmode 0, 21-48 satellites in view); no fix indoors — needs an outdoor test | ⚠️ |
 | 🪵 USB | Loader/fastboot USB works; kernel USB for Darwin is not ported yet | ⚠️ |
 | 🧭 Sensors | Sensor hub (SSC) on the SLPI over FastRPC + QRTR (`slpi=1 sensors=1`): LSM6DSO accelerometer and gyroscope, AK0991x magnetometer, TCS3701 ambient light, step counter, pick-up/raise-to-wake; device orientation works. Proximity is not exposed by SSC (alioth uses a separate ultrasonic HAL: Documentation/alioth-proximity.md) | ✅ |
-| 🔌 Type-C Charge | Qualcomm UEFI charger firmware manages charging and reports presence/current/state; the loader passes read-only status to Darwin | ✅ |
+| 🔌 Type-C Charge | Qualcomm UEFI charger firmware manages charging and reports presence/current/state; the loader passes read-only status to Darwin. Read-only `chgprobe=2` telemetry works (CDP/QC 5 V, ICL/FCC up to 1.5 A, BQ2597x answers); fast PD/PPS charging still needs AP-side negotiation | ✅ |
 | 📳 Vibration motor | Awinic AW8697 on QUP11 I2C (`haptic=1..5`): waveforms loaded to RAM, boost-short interrupt handled as Android does (`haptic_bst_ignore=1`), CoreHaptics through D53p audio tuning aliases; taps, CoreHaptics vibrations and system feedbacks work (`sound_test haptic`, `rc.jobs.haptic`) | ✅ |
 | 🔦 LED | PM8150L flash LED module (`torch=3`): AVFlashlight / FigFlashlight through `/dev/hakios-torch`, phone torch and Control Center flashlight work (`torch_test`, `rc.jobs.torch`) | ✅ |
-| 📸 Camera | Not ported yet | ❌ |
-| 📸 Camera Flash | Not ported yet | ❌ |
+| 📸 Camera | Kernel capture on IMX582 works (4000x3000 frames, CSID packets and IFE OK) and `cameracaptured`'s graph builds with `safelyConnect`; preview is still black (latest build is stable but does not open `/dev/hakios-camera` yet) | ⚠️ |
+| 📸 Camera Flash | Torch LED works through `/dev/hakios-torch` (see LED); camera-flash integration not done yet | ⚠️ |
 | 🏷️ NFC | NXP SN100U on QUP1 I2C (`nfc=2`): kernel reader `/dev/hakios-nfc`, CoreNFC via `com.hakios.corenfc` job and `corenfc_probe` (reader session, tag activation and connect callback work; ISO-DEP bank-card APDU still to verify); Wallet/Apple Pay need AppleNFC kext + SE/SEP | ✅ |
 | 🧬 Fingerprint | Side-mounted fingerprint sensor not ported yet | ❌ |
 
 Also currently open: widget cards (`Weather`, `Calendar`) render as blank white placeholders; a few glass
 corners briefly show artifacts during the first frames, and icon generation at first boot can still drop
 frames. The stale `iconservicesagent` Metal workaround (`metal_not=iconservicesagent`) is no longer needed.
+On the baseband side, the second SIM line in Settings, the WDS wedge auto-restart, fast charging (PD/PPS),
+camera preview, the CS35L41 speaker amplifiers, fingerprint and USB are the main open items (see
+`Documentation/alioth-*.md`).
 
 ## What makes it work
 
@@ -71,6 +75,21 @@ frames. The stale `iconservicesagent` Metal workaround (`metal_not=iconservicesa
   read-only cache into XNU. PMIC buttons come through the SPMI arbiter (`buttons=1`). The alioth
   EPSS block uses the EPSS register layout (table `+0x100`, `perf_state `+0x320`); `cpufreq=1
   cpu_gov=0` raises all groups to their top rows (measured loop 152 -> 513).
+- **Audio (microphone)**: WCD938x capture runs through the ADSP and SoundWire master port 2 with the
+  K40 recipe (`mic_dec=0 mic_afe_ch=0 mic_input=1 mic_master_port=2 mic_adc_vol=20 mic_adc_mode=3 adsp=1 mic=3`);
+  RPMh votes for the codec supplies (`smpa4`, `bobc1`) and the TX path are in `drivers/board/mic.c`
+  (`Documentation/alioth-audio.md`). Speaker CS35L41 bring-up is still in progress.
+- **Modem / dual SIM**: SDX55 mission-mode bring-up over BHI/QRTR/QMI, Apple BSP activation in two phases
+  (`0xb00c` with `0x50/0x51=3`, phase 2 4 s after phase 1), UIM sessions mapped to both slots, carrier
+  bundle matching and AttachAPN/data context setup (`drivers/board/coachz_bb_data.h`,
+  `drivers/iokit/hakios.alioth_baseband.cpp`; `Documentation/alioth-external-modem.md`). The remaining WDS
+  wedge, the Settings second SIM line and the CommCenter crash seen with `dualsim=1` are documented there
+  and in `Documentation/alioth-ui.md`.
+- **UI / Settings**: About opens through `AboutSettings.bundle` (`PSGAboutController`; with the modem up it
+  shows Modem Firmware, IMEI and IMEI2), Cellular reads `SettingsCellularUI` and shows the carrier (Orange),
+  and the activation daemon reports `Activated` (dictionary state, no lock-screen "not Activated" alert);
+  `libhakios-ui`, `libhakios-commcenter`, MAD fix and `needToLaunchSetUpeSIM` patch are in
+  `userland/userland/src/` and `components/tweaks/inject_ui.m` (`Documentation/alioth-ui.md`).
 - **Image / payload plumbing**: `mkimage26.py --metal --dsu`, `arcturus.sh`,
   `root26-darwin.sh`, `mkpayload.py` and the alioth loader/board files.
 - **120 Hz display and GPU smoothness**: `drivers/board/panel_alioth.c` switches the K11A panel to 120 Hz via
