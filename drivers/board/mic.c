@@ -913,12 +913,14 @@ codec_look(void)
 #define SWRS_DP_OFFSET_CONTROL_1_BANK(n, m) (0x124 + 0x100 * (n) + 0x10 * (m))
 #define SWRS_DP_OFFSET_CONTROL_2_BANK(n, m) (0x125 + 0x100 * (n) + 0x10 * (m))
 #define SWRS_DP_LANE_CONTROL_BANK(n, m) (0x128 + 0x100 * (n) + 0x10 * (m))
+#define SWRS_DP_BLOCK_CTRL1(n)          (0x103 + 0x100 * (n))     /* the port's word length, bits - 1 (not banked) */
 #define SWRM_MCP_STATUS                 0x104c
 #define SWRM_MCP_FRAME_CTRL_BANK(m)     (0x101c + 0x40 * (m))
 #define SWRM_DP_PORT_CTRL_BANK(n, m)    (0x1024 + 0x100 * (n) + 0x40 * (m))
 #define SWRM_DP_PORT_CTRL_2_BANK(n, m)  (0x1028 + 0x100 * (n) + 0x40 * (m))
 #define SWRM_DP_PORT_HCTRL_BANK(n, m)   (0x1034 + 0x100 * (n) + 0x40 * (m))
 #define SWRM_DP_SAMPLECTRL2_BANK(n, m)  (0x103c + 0x100 * (n) + 0x40 * (m))
+#define SWRM_DP_BLOCK_CTRL_1(n)         (0x112c + 0x100 * ((n) - 1))   /* the master's word length, bits - 1 (not banked) */
 
 static uint8_t write_id;
 
@@ -1049,7 +1051,20 @@ port_config(uint8_t bank, bool first)
 
 	/* the codec's side (swrm_apply_port_config() first: the devices' clock halved in that bank) */
 	if (first) {
+		uint8_t found = 0;
+
 		to_all(SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(bank), 0x01);
+		/*
+		 * The port's word length: 16 bits -- the field is bits - 1, as Linux's SoundWire core writes it
+		 * (SDW_DPN_BLOCKCTRL1_WDLEN). It is not a banked register, so once. Left at reset it is 0: one bit
+		 * a sample, and the rest of every sample lost.
+		 */
+		write_id = write_id < 14 ? write_id + 1 : 0;
+		if (!swr_read(codec_device, SWRS_DP_BLOCK_CTRL1(0), &found)) {
+			return false;
+		}
+		swr_write(codec_device, SWRS_DP_BLOCK_CTRL1(0), (uint8_t)((found & ~0x3fu) | (16 - 1)), write_id);
+		note("mic: the codec's DP1 word length: 16 bits (it was %#x)\n", found);
 	}
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(0, bank), 0x01, write_id);
@@ -1070,14 +1085,20 @@ port_config(uint8_t bank, bool first)
 	       put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(1, bank), 0, 0xff) &&
 	       put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane 1", SWRM_DP_PORT_CTRL_2_BANK(1, bank), 1, 0xff) &&
 	       /* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
-	       put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(1, bank), 0xf0, 0);
+	       put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(1, bank), 0xf0, 0) &&
+	       /* the master's word length too: 16 bits (the field is bits - 1; not banked, so once) */
+	       (!first || put_bits(&tx_swr, "DP_BLOCK_CTRL_1 (port 1): 16-bit words", SWRM_DP_BLOCK_CTRL_1(1), 0x3f, 16 - 1));
 }
 
 static bool
 datapath_on(void)
 {
-	/* the codec's TX clock rate: "9.6 MHz" (0) in both banks; "4.8 MHz" (1) for mic_main=1 */
-	uint8_t current = 0, bank, rate = main_timing ? 1 : 0;
+	/*
+	 * The codec's TX clock rate: 4.8 MHz (1) for ADC1 in "low power" mode, as wcd938x_tx_swr_ctrl() asks
+	 * for it (wcd938x_get_clk_rate(): ADC_MODE_LP -> SWR_CLK_RATE_4P8MHZ); 9.6 MHz (0) is for the modes
+	 * above it. In both banks, the low nibble of the one and the high of the other.
+	 */
+	uint8_t current = 0, bank, rate = 1;
 	uint32_t frame;
 
 	step("the SoundWire banks and port 1");
@@ -1115,6 +1136,14 @@ datapath_on(void)
 	if (!codec_bits(WCD_SWR_TX_CLK_RATE, bank ? 0x0f : 0xf0, (uint8_t)(bank ? rate : rate << 4))) {
 		return false;
 	}
+	{
+		uint8_t rate_now = 0;
+
+		if (swr_read(codec_device, WCD_SWR_TX_CLK_RATE, &rate_now)) {
+			say("mic: the codec's TX clock rate (0x%04x) is left %#x (4.8 MHz: the low bank's 1, the other's 0x10)\n",
+			    WCD_SWR_TX_CLK_RATE, rate_now);
+		}
+	}
 	/* (what the codec's port says it is set to, both banks; its interrupts) */
 	for (uint8_t b = 0; b < 2; b++) {
 		uint8_t v[6] = { 0 };
@@ -1137,6 +1166,10 @@ datapath_on(void)
 		(void)swr_read(codec_device, 0x0102, &dp_ctl);
 		note("mic: the codec's SCP int status %#x, control/status %#x; DP1 int status %#x, port control %#x; the master's DP1 "
 		    "interrupt status %#x\n", status, control, dp_int, dp_ctl, swr_rd(0x1100));
+		dp_ctl = 0;
+		if (swr_read(codec_device, SWRS_DP_BLOCK_CTRL1(0), &dp_ctl)) {
+			note("mic: the codec's DP1 word length reads back as %u bits\n", (dp_ctl & 0x3f) + 1);
+		}
 	}
 	return true;
 }
