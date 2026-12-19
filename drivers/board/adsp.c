@@ -2779,6 +2779,99 @@ servreg_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
 	return NULL;
 }
 
+/*
+ * The PDR client: a listener for the charger's protection domain.  The DSP's servreg notifier (service 66,
+ * QMI_SERVICE_ID_SERVREG_NOTIF, the domain's instance 74) starts a PD when somebody registers interest in it;
+ * Linux's pdr_interface.c does exactly this for pmic_glink (pdr_add_lookup("tms/servreg",
+ * "msm/adsp/charger_pd")), and the charger PD is what makes its PMIC GLINK channel, PMIC_RTR_ADSP_APPS.
+ */
+#define SERVREG_NOTIF_SERVICE    66
+#define SERVREG_REGISTER_LISTENER 0x20
+#define SERVREG_STATE_UPDATED   0x22
+#define SERVREG_SET_ACK         0x23
+static bool servreg_pdr_sent;
+static int servreg_pdr_state = -1;
+
+static unsigned
+servreg_put_tlv(uint8_t *at, uint8_t type, const void *value, uint16_t length)
+{
+	at[0] = type;
+	at[1] = (uint8_t)length;
+	at[2] = (uint8_t)(length >> 8);
+	if (length != 0 && value != NULL) {
+		memcpy(at + 3, value, length);
+	}
+	return 3u + length;
+}
+
+/* A QMI message to NODE:PORT: the 7-byte header, then TLVS. */
+static bool
+servreg_send(uint32_t node, uint32_t port, uint8_t message, const void *tlvs, unsigned length)
+{
+	uint8_t packet[160];
+	static uint16_t transaction = 1;
+
+	if (7 + length > sizeof(packet)) {
+		return false;
+	}
+	bzero(packet, 7);
+	packet[0] = 0;                          /* a request */
+	packet[1] = (uint8_t)transaction;
+	packet[2] = (uint8_t)(transaction >> 8);
+	transaction++;
+	packet[3] = message;
+	packet[5] = (uint8_t)length;
+	packet[6] = (uint8_t)(length >> 8);
+	memcpy(packet + 7, tlvs, length);
+	return qrtr_send(servreg_port, node, port, packet, 7 + length) == 0;
+}
+
+/*
+ * An answer or an indication from the notifier: the listener's answer (result 0x02, the state 0x10), or a state
+ * change (0x22: the state 0x01, the service's path 0x02, its transaction 0x03) which is answered with SET_ACK
+ * (0x23: the path 0x01, the transaction 0x02), as Linux's pdr_interface.c does.
+ */
+static void
+servreg_notifier_input(uint32_t node, uint32_t port, const uint8_t *m, size_t length)
+{
+	uint16_t message = (uint16_t)(m[3] | m[4] << 8), size = 0;
+	const uint8_t *value;
+
+	if (message == SERVREG_REGISTER_LISTENER) {
+		value = servreg_tlv(m, length, 0x02, &size);
+		if (value != NULL && size >= 4) {
+			tell("adsp: servreg: the notifier's answer to the listener: result %u, error %u\n",
+			    value[0] | value[1] << 8, value[2] | value[3] << 8);
+		}
+		value = servreg_tlv(m, length, 0x10, &size);
+		if (value != NULL && size >= 4) {
+			servreg_pdr_state = (int)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+			tell("adsp: servreg: the charger PD's state is %#x (up: %s)\n", (unsigned)servreg_pdr_state,
+			    servreg_pdr_state == 0x1fffffff ? "yes" : "not yet");
+		}
+	} else if (message == SERVREG_STATE_UPDATED) {
+		uint8_t ack[96];
+		unsigned at = 0;
+		uint16_t transaction = 0;
+
+		value = servreg_tlv(m, length, 0x01, &size);
+		if (value != NULL && size >= 4) {
+			servreg_pdr_state = (int)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+		}
+		value = servreg_tlv(m, length, 0x02, &size);
+		at += servreg_put_tlv(ack + at, 0x01, value, size);
+		value = servreg_tlv(m, length, 0x03, &size);
+		if (value != NULL && size >= 2) {
+			transaction = (uint16_t)(value[0] | value[1] << 8);
+		}
+		at += servreg_put_tlv(ack + at, 0x02, &transaction, sizeof(transaction));
+		tell("adsp: servreg: the charger PD is now %#x; the indication acknowledged\n", (unsigned)servreg_pdr_state);
+		(void)servreg_send(node, port, SERVREG_SET_ACK, ack, at);
+	} else {
+		tell("adsp: servreg: an answer from the notifier this does not know (%#x)\n", message);
+	}
+}
+
 /* A question to the locator, answered. From the link's thread. */
 static void
 servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
@@ -2789,7 +2882,11 @@ servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void
 	unsigned at = 7 + 7, found = 0;
 	char wanted[64] = "";
 
-	if (length < 7 || m[0] != SERVREG_QMI_REQUEST) {
+	if (length < 7) {
+		return;
+	}
+	if (m[0] != SERVREG_QMI_REQUEST) {      /* an answer (2) or an indication (4) from the notifier */
+		servreg_notifier_input(node, port, m, length);
 		return;
 	}
 	message = (uint16_t)(m[3] | m[4] << 8);
@@ -2860,6 +2957,41 @@ servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void
 	(void)qrtr_send(servreg_port, node, port, answer, at);
 }
 
+/* Register the listener once the notifier is among the DSP's services (the comment above says why); once. */
+static void
+servreg_pdr_try(void)
+{
+	uint8_t tlvs[96];
+	unsigned at = 0;
+	uint32_t node = 0, port = 0;
+	uint8_t enable = 1;
+	static const char path[] = "msm/adsp/charger_pd";
+
+	if (servreg_port == NULL || servreg_pdr_sent) {
+		return;
+	}
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (qrtr_servers[i].there && qrtr_servers[i].service == SERVREG_NOTIF_SERVICE &&
+		    (qrtr_servers[i].instance >> 8) == SERVREG_DOMAIN_INSTANCE) {
+			node = qrtr_servers[i].node;
+			port = qrtr_servers[i].port;
+			break;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	if (port == 0) {
+		return;
+	}
+	at += servreg_put_tlv(tlvs + at, 0x01, &enable, sizeof(enable));
+	at += servreg_put_tlv(tlvs + at, 0x02, path, sizeof(path));
+	if (servreg_send(node, port, SERVREG_REGISTER_LISTENER, tlvs, at)) {
+		servreg_pdr_sent = true;
+		tell("adsp: servreg: a listener for \"%s\" is registered with the notifier at node %u port %u\n", path, node,
+		    port);
+	}
+}
+
 /* adsp_servreg=1: the locator offered (the comment above says why); from the DSP's own thread, once it is up. */
 static void
 servreg_start(void)
@@ -2883,6 +3015,23 @@ servreg_start(void)
 	    sizeof(servreg_domains) / sizeof(servreg_domains[0]) == 1 ? "" : "s");
 	if (qrtr_peer != 0) {
 		qrtr_announce_all(qrtr_peer);
+	}
+	/* what the DSP offers, so the log says whether the servreg notifier (66) is among it */
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		uint32_t service = 0, instance = 0, node = 0, port = 0;
+
+		lck_mtx_lock(&qrtr_lock);
+		if (qrtr_servers[i].there) {
+			service = qrtr_servers[i].service;
+			instance = qrtr_servers[i].instance;
+			node = qrtr_servers[i].node;
+			port = qrtr_servers[i].port;
+		}
+		lck_mtx_unlock(&qrtr_lock);
+		if (service != 0) {
+			tell("adsp: servreg: the DSP offers service %u (%#x), instance %u, at node %u port %u\n", service,
+			    service, instance, node, port);
+		}
 	}
 }
 
@@ -3397,8 +3546,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		tell("adsp: battmgr: charger_icl: %u uA asked for\n", charger_icl_wanted);
 	}
 	plug_watch_reset(&watch);
-	for (unsigned ms = 0; ms < 15000 && battmgr.wanted && !glink.channel[CHANNEL_PMIC].open; ms += 10) {
-		sleep_ms(10);
+	for (unsigned ms = 0; ms < 15000 && battmgr.wanted && !glink.channel[CHANNEL_PMIC].open; ms += 500) {
+		servreg_pdr_try();             /* (adsp_servreg=1: the charger's PD asked for while we wait) */
+		sleep_ms(500);
 	}
 	if (!glink.channel[CHANNEL_PMIC].open) {
 		tell("adsp: battmgr: the DSP has not opened PMIC_RTR_ADSP_APPS: nothing is asked\n");
