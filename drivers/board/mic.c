@@ -1067,8 +1067,15 @@ codec_port_prepare_state(void)
 static bool
 port_config(uint8_t bank, bool first)
 {
-	uint8_t codec_interval = main_timing ? 7 : 3;
-	uint32_t master_interval = 7;
+	/*
+	 * TX1 as kona-port-config.h has it (tx_frame_params_default, TX_MACRO use case 0, the fields
+	 * { si, off1, off2, hstart, hstop, wd_len, bp_mode, bgp_ctrl, lane }): si 1, offset1 1, offset2 0,
+	 * lane 0 -- the same numbers the vendor writes into the codec's DP registers and the master's.
+	 * mic_main=1 keeps the pair it was made with (si 7, offsets 0 0, lane 1).
+	 */
+	uint8_t codec_interval = main_timing ? 7 : 1;
+	uint32_t master_interval = main_timing ? 7 : 1;
+	uint32_t offset1 = main_timing ? 0 : 1, offset2 = 0, lane = main_timing ? 1 : 0;
 	/* as many SoundWire channels as the AFE port has (Android's handset-mic has two: ADC1 and ADC4's) */
 	uint8_t codec_channels = MIC_CHANNELS == 2 ? 0x03 : 0x01;
 	uint32_t master_channels = MIC_CHANNELS == 2 ? 0x03 : 0x01;
@@ -1098,18 +1105,18 @@ port_config(uint8_t bank, bool first)
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_2_BANK(0, bank), 0, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, bank), 0, write_id);
+	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, bank), offset1, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_2_BANK(0, bank), 0, write_id);
+	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_2_BANK(0, bank), offset2, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), 1, write_id);
-	note("mic: the codec's data port 1, bank %u: channels %#x on, sample interval %u, offsets 0 0, lane 1\n", bank,
-	    codec_channels, codec_interval);
+	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), lane, write_id);
+	note("mic: the codec's data port 1, bank %u: channels %#x on, sample interval %u, offsets %u %u, lane %u\n", bank,
+	    codec_channels, codec_interval, offset1, offset2, lane);
 	/* the master's port 1 */
-	return put(&tx_swr, "DP_PORT_CTRL (port 1): channels, offsets 0 0, interval 7", SWRM_DP_PORT_CTRL_BANK(1, bank),
-	           master_channels << 24 | 0u << 16 | 0u << 8 | master_interval, 0xffffffff) &&
-	       put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(1, bank), 0, 0xff) &&
-	       put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane 1", SWRM_DP_PORT_CTRL_2_BANK(1, bank), 1, 0xff) &&
+	return put(&tx_swr, "DP_PORT_CTRL (port 1): channels, offsets, interval", SWRM_DP_PORT_CTRL_BANK(1, bank),
+	           master_channels << 24 | offset2 << 16 | offset1 << 8 | master_interval, 0xffffffff) &&
+	       put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(1, bank), master_interval >> 8, 0xff) &&
+	       put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane", SWRM_DP_PORT_CTRL_2_BANK(1, bank), lane, 0xff) &&
 	       /* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
 	       put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(1, bank), 0xf0, 0) &&
 	       /* the master's word length too: 16 bits (the field is bits - 1; not banked, so once) */
