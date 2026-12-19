@@ -1034,6 +1034,40 @@ preview_init(id self, SEL selector, id configuration, id preview, id raw_preview
         scheduler, device, tap, zoom, personal, stills);
 }
 
+/*
+ * The streams container at its end: what it held -- streams by port type (the
+ * key the source's outputs are looked up by), the primary stream, the device.
+ * Dumped before dealloc, since its only method is dealloc.
+ */
+static void (*original_container_dealloc)(id, SEL);
+
+static void
+container_dealloc(id self, SEL selector)
+{
+    Class cls = object_getClass(self);
+    static const char *const object_names[] = { "_streamsByPortType", "_streams", "_primaryStream", "_device" };
+
+    say("hakios: cameracaptured: FigCaptureSourceStreamsContainer goes\n");
+    for (unsigned i = 0; i < sizeof(object_names) / sizeof(object_names[0]); i++) {
+        Ivar ivar = class_getInstanceVariable(cls, object_names[i]);
+        id value = ivar != NULL ? object_getIvar(self, ivar) : NULL;
+        long count = -1;
+
+        if (value != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, sel_registerName("respondsToSelector:"),
+            sel_registerName("count"))) {
+            count = ((long (*)(id, SEL))objc_msgSend)(value, sel_registerName("count"));
+        }
+        say("hakios: cameracaptured:   %s: %s%s\n", object_names[i], value != NULL ? object_getClassName(value) : "nil",
+            count >= 0 ? " with entries" : "");
+        if (count >= 0) {
+            say("hakios: cameracaptured:     %s\n", object_text(value));
+        }
+    }
+    if (original_container_dealloc != NULL) {
+        original_container_dealloc(self, selector);
+    }
+}
+
 static void
 camera_init(void)
 {
@@ -1127,6 +1161,11 @@ camera_init(void)
 		say("hakios: cameracaptured: the camera plist hooks: bundle %d %d, flat %d, dictionary %d\n", b2, b3, flat, dict);
 	}
 {
+        IMP was;
+
+        if (replace("FigCaptureSourceStreamsContainer", "dealloc", "v@:", (IMP)container_dealloc, &was)) {
+            original_container_dealloc = (void (*)(id, SEL))was;
+        }
         bool bid = replace_class_now("NSBundle", "bundleWithIdentifier:", "@@:@", (IMP)bundle_with_identifier,
             (IMP *)&original_bundle_with_identifier);
         char model[64] = "";
