@@ -1102,7 +1102,8 @@ container_dealloc(id self, SEL selector)
  * from, before it becomes live: the four the preview pipeline takes (preview,
  * raw preview, hue map, still image by port type) are looked up from these.
  */
-static void (*original_prepare_live)(id, SEL);
+static id (*original_preview_output)(id, SEL);
+static bool node_outputs_dumped;
 
 static void
 dump_node_outputs(id self)
@@ -1130,12 +1131,17 @@ dump_node_outputs(id self)
     }
 }
 
-static void
-prepare_live(id self, SEL selector)
+static id
+preview_output(id self, SEL selector)
 {
-    original_prepare_live(self, selector);
-    say("hakios: cameracaptured: the source node is prepared to become live\n");
-    dump_node_outputs(self);
+    id output = original_preview_output(self, selector);
+
+    if (!node_outputs_dumped) {
+        node_outputs_dumped = true;
+        say("hakios: cameracaptured: the source node preview output is asked\n");
+        dump_node_outputs(self);
+    }
+    return output;
 }
 
 static void
@@ -1236,10 +1242,12 @@ camera_init(void)
         if (replace("FigCaptureSourceStreamsContainer", "dealloc", "v@:", (IMP)container_dealloc, &was)) {
             original_container_dealloc = (void (*)(id, SEL))was;
         }
-        if (replace("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", "v@:",
-            (IMP)prepare_live, &was)) {
-            original_prepare_live = (void (*)(id, SEL))was;
+        bool node = replace("BWMultiStreamCameraSourceNode", "previewOutput", "@@:", (IMP)preview_output, &was);
+
+        if (node) {
+            original_preview_output = (id (*)(id, SEL))was;
         }
+        say("hakios: cameracaptured: the source node hook %d\n", node);
         bool bid = replace_class_now("NSBundle", "bundleWithIdentifier:", "@@:@", (IMP)bundle_with_identifier,
             (IMP *)&original_bundle_with_identifier);
         char model[64] = "";
