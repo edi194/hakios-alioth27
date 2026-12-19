@@ -1,0 +1,16 @@
+# Settings test 3g: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings3g, ui_plan=ui-plan-cellular2
+# Taps are rwtouch's, from this job (init runs it as root: /dev/hakios-touch is not openable from inside
+# Preferences, where the sandbox says EPERM). Wallet's alert is dismissed first (Don't Allow 0.31/0.587),
+# then Cellular (cell y 539-591 of 844 points: 0.669). Nothing is tapped after it.
+# Screenshots ~120 s, ~160 s, ~210 s; 220 s of sleep.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 20
+/hakios/bin/rwtouch tap 0.31 0.587 wait 3
+/hakios/bin/rwtouch tap 0.5 0.669 wait 60
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A
