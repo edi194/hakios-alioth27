@@ -161,7 +161,7 @@ hakios_cs35l41_init(void)
 				uint8_t v40 = 0, v44 = 0, v46 = 0;
 				const char *p40, *p44, *p46;
 
-				if (map == 0 || (SPMI_ID_OF(map) >> 8) != 2) {
+				if (map == 0) {
 					continue;
 				}
 				if (SPMI_ID_OF(map) == 0x2c5) {
@@ -172,11 +172,13 @@ hakios_cs35l41_init(void)
 				p44 = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x44, &v44, 1);
 				p46 = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x46, &v46, 1);
 				hakios_spmi_unlock();
-				say("cs35l41: SPMI channel %u id %#x owner %u: 0x40 %#x%s, 0x44 %#x%s, 0x46 %#x%s\n", n, SPMI_ID_OF(map),
-				    hakios_spmi_channel_owner(&arb, n), v40, p40 ? p40 : "", v44, p44 ? p44 : "", v46, p46 ? p46 : "");
-				seen++;
+				if (v40 != 0 || v44 != 0 || v46 != 0) {
+					say("cs35l41: SPMI channel %u id %#x owner %u: 0x40 %#x%s, 0x44 %#x%s, 0x46 %#x%s\n", n, SPMI_ID_OF(map),
+					    hakios_spmi_channel_owner(&arb, n), v40, p40 ? p40 : "", v44, p44 ? p44 : "", v46, p46 ? p46 : "");
+					seen++;
+				}
 			}
-			say("cs35l41: %u channels of slave 2 looked at\n", seen);
+			say("cs35l41: %u channels with a non-zero GPIO block, of all the SPMI channels\n", seen);
 			if (boost >= 0) {
 				/* PM8150B GPIO5, the vdd_boost_vreg enable: output, high (the SPMI GPIO block of camera.c) */
 				vm_offset_t obs = hakios_spmi_observer(&arb, (uint32_t)boost), write = hakios_spmi_map_write(&arb, (uint32_t)boost);
