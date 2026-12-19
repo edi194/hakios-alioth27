@@ -22,6 +22,7 @@ HAKIOS_DEFINE_SAY(true)
 
 #include "mmio.h"
 #include "time.h"
+#include "spmi.h"
 
 #define wait_ms(ms)             hakios_wait_ms((ms), false)
 
@@ -143,6 +144,35 @@ hakios_cs35l41_init(void)
 
 		say("cs35l41: speaker enable gpio%u as the boot chain left it: config %#x, level %#x\n", pin, rd(GPIO_CFG(pin)),
 		    rd(GPIO_IO(pin)));
+	}
+	{
+		/* read only: which SPMI channels are SID 2's, and their GPIO register block's first words */
+		struct hakios_spmi arb;
+		unsigned seen = 0;
+
+		if (!hakios_spmi_map(&arb)) {
+			say("cs35l41: no SPMI arbiter to look at (spmi { })\n");
+		} else {
+			say("cs35l41: SPMI %u channels, version %#x: looking at slave 2\n", arb.channels, arb.version);
+			for (uint32_t n = 0; n < arb.channels; n++) {
+				uint32_t map = hakios_spmi_channel_map(&arb, n);
+				uint8_t v40 = 0, v44 = 0, v46 = 0;
+				const char *p40, *p44, *p46;
+
+				if (map == 0 || (SPMI_ID_OF(map) >> 8) != 2) {
+					continue;
+				}
+				hakios_spmi_lock();
+				p40 = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x40, &v40, 1);
+				p44 = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x44, &v44, 1);
+				p46 = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x46, &v46, 1);
+				hakios_spmi_unlock();
+				say("cs35l41: SPMI channel %u id %#x owner %u: 0x40 %#x%s, 0x44 %#x%s, 0x46 %#x%s\n", n, SPMI_ID_OF(map),
+				    hakios_spmi_channel_owner(&arb, n), v40, p40 ? p40 : "", v44, p44 ? p44 : "", v46, p46 ? p46 : "");
+				seen++;
+			}
+			say("cs35l41: %u channels of slave 2 looked at\n", seen);
+		}
 	}
 	reset_restore();
 }
