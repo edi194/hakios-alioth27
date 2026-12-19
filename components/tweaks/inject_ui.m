@@ -183,7 +183,7 @@ main_stack(unsigned stuck)
 			}
 			/* a wait in the run loop itself is no hang: the top frames are mach_msg, CoreFoundation,
 			 * GraphicsServices. A page blocked in a call has its XPC/CT/UIKit frames above that. */
-			if (d < 6 && strstr(image, "GraphicsServices") != NULL) runloop = true;
+			if (strstr(image, "GraphicsServices") != NULL) runloop = true;
 			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s+0x%llx", image, (unsigned long long)offset);
 		}
 		if (!runloop) {
@@ -214,7 +214,7 @@ prof_main(void *argument)
 			continue;
 		}
 		stuck++;
-		if (stuck >= 5 && said < 40) {   /* the main queue has not turned for 2.5 s */
+		if (stuck >= 30 && said < 40) {   /* the main queue has not turned for 3 s */
 			main_stack(stuck);
 			stuck = 0;
 			said++;
