@@ -14,6 +14,16 @@ does not repeat it. The full phone picture is `Documentation/alioth-audio.md` on
   firmware, WMDR tuning, DSP boot, health and volume. It is the reference for the port.
 - On this branch: `include/board/cs35l41.h` (the chip's constants and the volume encoding) and
   `workbench/cs35l41_test.c` (1637 checks of the encoding, 0 failed).
+- On the phone, probe payloads of `speaker-savant` (each 110 s):
+  - **probe6**: no panic; PM8150 SMPS4 (`smpa4`) voted at 1800 mV through RPMh: "RPMh said done".
+    The amplifiers still NACK their address (0x40 to 0x43), with external pull-ups working and
+    the interrupt lines high once pulled up.
+  - **probe7**: all four bit-bang combinations NACK too: the two lines each way round (SDA
+    GPIO119/SCL GPIO120 and the reverse), each at 100 kHz and 25 kHz. So it is not the lines'
+    order or the bit-bang's speed.
+  - **probe8**: the real I2C engine of QUP SE3 instead of the bit-bang: its GCC clocks voted on,
+    the rate generator at the crystal, GPIO119/120 to function qup3, GENI I2C at 100 kHz
+    (`board/geni_i2c.h`), then the chip IDs and the strap addresses through it.
 
 ## Hardware
 
