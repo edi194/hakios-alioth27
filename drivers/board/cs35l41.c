@@ -42,11 +42,13 @@ reset_release(void)
 
 	reset_cfg = rd(GPIO_CFG(reset));
 	reset_io = rd(GPIO_IO(reset));
+	say("cs35l41: reset gpio%u as found: config %#x, level %#x; low, then high\n", reset, reset_cfg, reset_io);
 	wr(GPIO_IO(reset), 0);
 	wr(GPIO_CFG(reset), CFG_DRIVE_MA(8));           /* plain output, no pull, 8 mA */
-	wait_ms(2);
+	wait_ms(5);
 	wr(GPIO_IO(reset), 2);
-	wait_ms(10);
+	wait_ms(50);
+	say("cs35l41: reset gpio%u now: config %#x, level %#x\n", reset, rd(GPIO_CFG(reset)), rd(GPIO_IO(reset)));
 }
 
 static void
@@ -116,9 +118,16 @@ hakios_cs35l41_init(void)
 	for (unsigned i = 0; i < 2; i++) {
 		uint8_t address = board->cs35l41.address[i];
 		uint32_t id = 0, revision = 0;
+		bool answered = false;
 
-		if (!read32(address, CS35L41_DEVID_REG, &id)) {
-			say("cs35l41: the amplifier %#x did not answer\n", address);
+		for (unsigned attempt = 0; attempt < 3 && !answered; attempt++) {
+			answered = read32(address, CS35L41_DEVID_REG, &id);
+			if (!answered) {
+				wait_ms(20);
+			}
+		}
+		if (!answered) {
+			say("cs35l41: the amplifier %#x did not answer (three tries): it may be unpowered, or held in reset\n", address);
 			continue;
 		}
 		if (!read32(address, CS35L41_REVID_REG, &revision)) {
