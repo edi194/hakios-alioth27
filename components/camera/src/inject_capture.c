@@ -766,20 +766,36 @@ hook_source_manager(void)
 }
 
 /*
- * The model-specific camera plists. CMCapture makes the source info
- * dictionaries from AVCaptureSession.plist of the phone's model
- * (FigCaptureGetModelSpecificName, csu_createSourceInfoDictionariesFromAVCaptureSessionPlist...):
- * the image has iOS/AVCaptureSession.plist (no AVCaptureDevices) and
- * N104/AVCaptureSession.plist (with them), and no directory for this phone.
- * Our copy in the small image is given instead, and every such lookup is said.
+ * The model-specific camera plists. CMCapture makes the source info dictionaries from
+ * AVCaptureSession.plist of the phone's model (FigCaptureGetModelSpecificName, then NSBundle's
+ * URLForResource:withExtension: and flatPlistWithContentsOfURL:): the image has
+ * iOS/AVCaptureSession.plist (no AVCaptureDevices) and N104/AVCaptureSession.plist (with them), and
+ * no directory for this phone. Our copy in the small image is given instead, and every lookup said.
  */
 #define CAMERA_PLIST_DIR        "/hakios/fw/camera"
 
-typedef CFURLRef (*bundle_resource_fn)(CFBundleRef, CFStringRef, CFStringRef, CFStringRef);
-static bundle_resource_fn original_bundle_resource;
+static CFURLRef
+camera_plist_url_named(const char *name)
+{
+	char path[128];
+	CFStringRef file;
+	CFURLRef url;
 
-static bool
-camera_plist(CFStringRef name, CFStringRef type, char *out, size_t size)
+	if (name == NULL || (strcmp(name, "AVCaptureSession") != 0 && strcmp(name, "CameraSetup") != 0)) {
+		return NULL;
+	}
+	snprintf(path, sizeof(path), "%s/%s.plist", CAMERA_PLIST_DIR, name);
+	file = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
+	url = file != NULL ? CFURLCreateWithFileSystemPath(NULL, file, kCFURLPOSIXPathStyle, false) : NULL;
+	if (file != NULL) {
+		CFRelease(file);
+	}
+	say("hakios: cameracaptured: the camera plist given from %s\n", path);
+	return url;
+}
+
+static CFURLRef
+camera_plist_url(CFStringRef name, CFStringRef type)
 {
 	char n[64] = "", t[32] = "";
 
@@ -789,57 +805,69 @@ camera_plist(CFStringRef name, CFStringRef type, char *out, size_t size)
 	if (type != NULL) {
 		CFStringGetCString(type, t, sizeof(t), kCFStringEncodingUTF8);
 	}
-	if ((strcmp(n, "AVCaptureSession") != 0 && strcmp(n, "CameraSetup") != 0) || strcmp(t, "plist") != 0) {
-		return false;
-	}
-	snprintf(out, size, "%s/%s.plist", CAMERA_PLIST_DIR, n);
-	return true;
+	return strcmp(t, "plist") == 0 ? camera_plist_url_named(n) : NULL;
 }
 
+/* for a URL that is read: ours when it names one of the camera plists */
 static CFURLRef
-bundle_resource(CFBundleRef bundle, CFStringRef name, CFStringRef type, CFStringRef subdir)
+camera_plist_url_of(id url)
 {
-	char path[128];
+	id path = url != NULL ? ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path")) : NULL;
+	const char *text = path != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(path, sel_registerName("UTF8String")) : NULL;
+	char name[64] = "";
+	const char *base;
 
-	if (camera_plist(name, type, path, sizeof(path))) {
-		CFStringRef file = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
-		CFURLRef url = file != NULL ? CFURLCreateWithFileSystemPath(NULL, file, kCFURLPOSIXPathStyle, false) : NULL;
-
-		if (file != NULL) {
-			CFRelease(file);
-		}
-		say("hakios: cameracaptured: the camera plist given from %s\n", path);
-		return url;
+	if (text == NULL) {
+		return NULL;
 	}
-	return original_bundle_resource(bundle, name, type, subdir);
+	base = strrchr(text, '/');
+	base = base != NULL ? base + 1 : text;
+	strncpy(name, base, sizeof(name) - 1);
+	char *dot = strrchr(name, '.');
+
+	if (dot != NULL) {
+		*dot = 0;
+	}
+	return camera_plist_url_named(name);
 }
 
-/* dyld hands the calls to CFBundleCopyResourceURL to the function above (__DATA,__interpose) */
-#define DYLD_INTERPOSE(_replacement, _replacee) 	__attribute__((used)) static struct { const void *replacement; const void *replacee; } 	_interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { 		(const void *)(unsigned long)&_replacement, (const void *)(unsigned long)&_replacee };
-
-extern CFURLRef CFBundleCopyResourceURL(CFBundleRef, CFStringRef, CFStringRef, CFStringRef);
-DYLD_INTERPOSE(bundle_resource, CFBundleCopyResourceURL)
-
-/* the same for NSBundle's two lookups */
-typedef id (*bundle_url_fn)(id, SEL, id, id);
-static bundle_url_fn original_bundle_url[2];
+typedef id (*bundle_url2_fn)(id, SEL, id, id);
+typedef id (*bundle_url3_fn)(id, SEL, id, id, id);
+typedef id (*url_read_fn)(id, SEL, id);
+static bundle_url2_fn original_bundle_url2;
+static bundle_url3_fn original_bundle_url3;
+static url_read_fn original_flat_plist, original_dictionary_url;
 
 static id
-bundle_url(id self, SEL selector, id name, id type)
+bundle_url2(id self, SEL selector, id name, id type)
 {
-	char path[128];
+	CFURLRef mine = camera_plist_url((CFStringRef)name, (CFStringRef)type);
 
-	if (camera_plist((CFStringRef)name, (CFStringRef)type, path, sizeof(path))) {
-		CFStringRef file = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
-		CFURLRef url = file != NULL ? CFURLCreateWithFileSystemPath(NULL, file, kCFURLPOSIXPathStyle, false) : NULL;
+	return mine != NULL ? (id)mine : original_bundle_url2(self, selector, name, type);
+}
 
-		if (file != NULL) {
-			CFRelease(file);
-		}
-		say("hakios: cameracaptured: the camera plist given from %s\n", path);
-		return (id)url;
-	}
-	return original_bundle_url[selector == sel_registerName("URLForResource:withExtension:") ? 0 : 1](self, selector, name, type);
+static id
+bundle_url3(id self, SEL selector, id name, id type, id subdir)
+{
+	CFURLRef mine = camera_plist_url((CFStringRef)name, (CFStringRef)type);
+
+	return mine != NULL ? (id)mine : original_bundle_url3(self, selector, name, type, subdir);
+}
+
+static id
+flat_plist(id self, SEL selector, id url)
+{
+	CFURLRef mine = camera_plist_url_of(url);
+
+	return original_flat_plist(self, selector, mine != NULL ? (id)mine : url);
+}
+
+static id
+dictionary_url(id self, SEL selector, id url)
+{
+	CFURLRef mine = camera_plist_url_of(url);
+
+	return original_dictionary_url(self, selector, mine != NULL ? (id)mine : url);
 }
 
 static void
@@ -899,20 +927,28 @@ camera_init(void)
 	hook_source_registration();
 	hook_source_manager();
 	{
-		static const char *const names[2] = { "URLForResource:withExtension:", "URLForResource:withExtension:subdirectory:" };
+		IMP was;
+		bool b2 = replace("NSBundle", "URLForResource:withExtension:", "@@:@@", (IMP)bundle_url2, &was);
 
-		original_bundle_resource = (bundle_resource_fn)dlsym(RTLD_NEXT, "CFBundleCopyResourceURL");
-	if (original_bundle_resource != NULL) {
-			say("hakios: cameracaptured: the bundle resource lookup is watched for the camera plists\n");
+		if (b2) {
+			original_bundle_url2 = (bundle_url2_fn)was;
 		}
-		for (int i = 0; i < 2; i++) {
-			Class cls = objc_getClass("NSBundle");
-			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(names[i])) : NULL;
+		bool b3 = replace("NSBundle", "URLForResource:withExtension:subdirectory:", "@@:@@@", (IMP)bundle_url3, &was);
 
-			if (m != NULL && original_bundle_url[i] == NULL && strcmp(method_getTypeEncoding(m), "@@:@@") == 0) {
-			original_bundle_url[i] = (bundle_url_fn)method_setImplementation(m, (IMP)bundle_url);
-			}
+		if (b3) {
+			original_bundle_url3 = (bundle_url3_fn)was;
 		}
+		bool flat = replace_class_method("FigCaptureFlatPlist", "flatPlistWithContentsOfURL:", "@@:@", (IMP)flat_plist, &was);
+
+		if (flat) {
+			original_flat_plist = (url_read_fn)was;
+		}
+		bool dict = replace_class_method("NSDictionary", "dictionaryWithContentsOfURL:", "@@:@", (IMP)dictionary_url, &was);
+
+		if (dict) {
+			original_dictionary_url = (url_read_fn)was;
+		}
+		say("hakios: cameracaptured: the camera plist hooks: bundle %d %d, flat %d, dictionary %d\n", b2, b3, flat, dict);
 	}
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
