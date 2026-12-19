@@ -236,6 +236,8 @@ static int ufs_var_busy_pid;
 
 /* ufs_write=1 and the one partition it is for: everything else answers EROFS as it always did */
 static int ufs_write_part = -1;
+static uint64_t ufs_write_first;                /* its first 4096-byte block a write may reach */
+static bool ufs_write_dsu;                      /* that partition is the DSU image, not darwin */
 static volatile bool ufs_write_busy;            /* a write of ours has this kernel's list out: not a failure */
 static bool ufs_write_out, ufs_write_was_native;        /* the list is out for writing, and was in before */
 static uint64_t ufs_writes, ufs_write_bytes, ufs_write_errors, ufs_write_refused;
@@ -661,6 +663,52 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 }
 
 /*
+ * The DSU image's data window: the system volume of this port on alioth is an Android DSU image
+ * (its storage has no darwin partition), and an image installed with room after its APFS
+ * container leaves that room at the end of the "dsu" partition: [the container's blocks, the
+ * partition's).  Nothing of iOS is in it, and it is where a data volume's copy is kept when there
+ * is no darwin partition to keep it in.  The container's own superblock (block 0: NXSB, its block
+ * size and block count) says where it ends, so the window follows from the image itself and a
+ * DSU installed with no room after the container gives none.  Returns the partition's index, or
+ * -1, and its window's first block in *FIRST.
+ */
+static int
+ufs_dsu_window(uint64_t *first)
+{
+	static int dsu_part = -2;               /* (-2: not looked for yet) */
+	static uint64_t dsu_first;
+	uint8_t *block;
+
+	if (dsu_part == -2) {
+		dsu_part = -1;
+		block = kalloc_data(4096, Z_WAITOK);
+		for (uint32_t i = 0; block != NULL && i < ufs_parts; i++) {
+			uint32_t bs;
+			uint64_t blocks, container;
+
+			if (strncmp((const char *)ufs_page->part[i].name, "dsu", 4) != 0 ||
+			    ufs_read(i, 0, block, 4096) != 0 || memcmp(block + 32, "NXSB", 4) != 0) {
+				continue;
+			}
+			bs = *(uint32_t *)(void *)(block + 36);
+			blocks = *(uint64_t *)(void *)(block + 40);
+			container = blocks * bs;
+			if (bs != 4096 || container % 4096 != 0 || container >= ufs_part_bytes(i)) {
+				continue;
+			}
+			dsu_part = (int)i;
+			dsu_first = container / 4096;
+			break;
+		}
+		if (block != NULL) {
+			kfree_data(block, 4096);
+		}
+	}
+	*first = dsu_first;
+	return dsu_part;
+}
+
+/*
  * Whole blocks [offset, offset + len) of the one partition that takes writes, from src, through
  * the loader. This kernel's own driver never writes -- its whitelist of commands has no write in
  * it -- so for the length of a write its transfer list goes out and UEFI's driver, which the
@@ -682,9 +730,9 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
 		return EINVAL;          /* whole blocks only: nothing is read before a write */
 	}
-	if (offset / nbs < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
+	if (offset / nbs < ufs_write_first || offset > ufs_part_bytes(part) ||
 	    len > ufs_part_bytes(part) - offset) {
-		/* the Darwin volume, the cryptexes, and anything past the partition's end: never */
+		/* the Darwin volume, the cryptexes, the DSU image, and anything past the partition's end: never */
 		ufs_write_refused++;
 		return EROFS;
 	}
@@ -949,7 +997,7 @@ ufs_var_ioctl(u_long cmd, caddr_t data)
 int
 hakios_ufs_var_flush(void)
 {
-	return ufs_ready && ufs_write_part >= 0 ? ufs_var_flush() : ENXIO;
+	return ufs_ready && ufs_write_part >= 0 && !ufs_write_dsu ? ufs_var_flush() : ENXIO;
 }
 
 /* ---- the devices ---- */
@@ -2117,11 +2165,24 @@ hakios_ufs_init(void)
 			ufs_write_part = (int)i;
 		}
 		if (ufs_write_part >= 0) {
+			ufs_write_first = UFS_WRITE_FIRST;
 			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
 			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
 			    (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
 		} else {
-			printf("ufs: nothing takes writes: darwin is not among the partitions\n");
+			uint64_t first = 0;
+			int dsu = ufs_dsu_window(&first);
+
+			if (dsu >= 0) {
+				ufs_write_part = dsu;
+				ufs_write_dsu = true;
+				ufs_write_first = first;
+				printf("ufs: /dev/rufs_dsu takes writes, whole blocks from %llu on (%llu MB of it, the room "
+				    "after the DSU image's APFS container); everything else of the storage is read only\n",
+				    first, (ufs_part_bytes((uint32_t)dsu) - first * 4096) >> 20);
+			} else {
+				printf("ufs: nothing takes writes: no darwin partition, and no room after the DSU image\n");
+			}
 		}
 	}
 
@@ -2186,7 +2247,7 @@ hakios_ufs_init(void)
 	 * on. Its writes through this kernel's own driver into that window alone (ufs_var_native=0: through the
 	 * loader), when the driver is in and knows darwin's unit.
 	 */
-	if (ufs_write_part >= 0) {
+	if (ufs_write_part >= 0 && !ufs_write_dsu) {
 		uint32_t native = 1;
 
 		(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");

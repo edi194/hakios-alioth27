@@ -1,0 +1,150 @@
+# The data volume on alioth
+
+/private/var is a memory filesystem: init mounts it empty at every boot and
+fills it from the skeleton Darwin ships with.  Everything iOS keeps there -- the
+TCC database with the applications' permissions, locationd's preferences, the
+home screen's layout, application data -- is gone at the next boot unless it is
+put somewhere first.  That is why the Weather widget asks for location again on
+every boot, and every other first-run question with it.
+
+## What the port already has
+
+Two ways of keeping /private/var, both in this repository:
+
+| Mechanism | Boot arguments | Where it is kept | Written by |
+| --- | --- | --- | --- |
+| var_store (init/var_store.c) | `var_store=1 ufs_write=1` | an archive in two slots of the *darwin* partition, past the Darwin volume and the cryptexes | the var_store program, at the end of the run (or every SECS) |
+| var_apfs (init/init.c) | `var_apfs=1 ufs_write=1` | a real APFS container in the *darwin* partition from block 3145728 to its end | the kernel's APFS write path, committed as it goes |
+
+Both need a **darwin partition**: the loader and the kernel take writes for one
+partition alone, the port's own (board file `storage { }`), and only in it.
+The keychain is left out of the var_store archive unless
+`var_store_keychain=1` (nothing encrypts it in the flash).
+
+## Why nothing of it happens on alioth
+
+alioth has no darwin partition.  Its `board.dts` says so:
+
+    //   storage { }  this phone has no darwin partition: its system image is an Android DSU image (the loader's
+    //                partition "dsu", the kernel's /dev/ufs_dsu)
+
+and a boot's log says the same:
+
+    ufs: nothing takes writes: this board's file does not say which partition is the port's own (storage { })
+    var_store: not asked to keep the data volume (var_store=1): nothing to watch
+
+The second line is from `/hakios/bin/var_store watch &` in rc.jobs: the
+command runs, but the boot line has no `var_store=1`, so it stops at once.
+Even with the boot argument it could not save: `/dev/rufs_darwin` does not
+exist on alioth.  The system image is an Android DSU image installed in
+userdata; the loader exposes it to the kernel as the synthetic partition
+`dsu` (block service), read only.
+
+## The design: the room after the DSU image
+
+A DSU image installed with room after it leaves that room at the end of the
+`dsu` partition.  The image's APFS container says where it ends in its own
+superblock (block 0: `NXSB`, its block size and block count), so both the
+loader and the kernel can tell, each by itself, which blocks are the image's
+and which are the room after it:
+
+    [ 0 ................ container blocks ][ room after it ]
+     the iOS system image (read only)      the data store
+
+* The **loader** (arch/arm64/boot/src/ufs_service.c) reads block 0 of the DSU
+  image when it registers the `dsu` partition.  A write request for that
+  partition is served only for blocks at or after the container's end, and
+  through `dsu_write()` -- the image's extents, each piece read back.  The
+  rest of the image stays read only, as before.
+* The **kernel** (drivers/board/ufs.c) reads the same block 0.  With
+  `ufs_write=1` and no darwin partition, it makes `/dev/rufs_dsu` the write
+  partition, with its first writable block at the container's end.
+* **var_store** (init/var_store.c) uses `/dev/rufs_dsu` when `/dev/rufs_darwin`
+  is not there.  It reads the container superblock and puts the store after
+  it: the boot state's block, then two slots, each half of the rest.  The
+  layout is discovered, not configured: the same image with more or less room
+  needs no new boot argument.
+
+Nothing of this is committed to the repository: the store lives on the phone,
+in the DSU's room, and an image installed without room simply keeps nothing
+(the messages say so and the boot goes on).
+
+### Safety
+
+* The window begins where the APFS container says it ends -- both sides check
+  it independently -- so a write can never reach the system image.
+* A DSU installed with no room after the container has an empty window:
+  every write is refused.
+* Two slots, the one not holding the newest good archive is written, its
+  header first zeroed, the archive next, the header last, each with a CRC:
+  a save cut short loses itself, not the last good one.
+* The keychain stays out of the archive unless `var_store_keychain=1`.
+  Nothing is encrypted in the flash, so it stays out by default.
+* Reset: `var_store erase` forgets both slots (the next boot starts empty);
+  reinstalling the DSU image forgets them too.
+
+## What is kept, and what is not
+
+Everything under /private/var the SKIP list does not name (runtime sockets,
+swap, logs, the widget timelines, MobileGestalt's cache, the trash), and not
+the keychain unless `var_store_keychain=1`.  That is where TCC's database
+(the Weather widget's location question), SpringBoard's preferences and the
+UserNotifications settings (Wallet's "Would Like to Send You
+Notifications") live, so a question answered once stays answered.
+
+To preseed an answer rather than give it on the first boot: boot once, answer
+it, let the store save, and compare /private/var with the boot before it (over
+SSH while it runs, or two saved archives unpacked on a host) to find the files
+the answer wrote.  Put those files into the root image's `var/` directory
+(root26-darwin.sh copies it over the skeleton) and the next data volume starts
+with the answer already given.  The exact files are best found this way, not
+guessed: the stores change between iOS releases.
+
+## Installing the DSU with room
+
+The install script pipes the image to `gsi_tool install --gsi-size=SIZE`.
+`SIZE` may be larger than the image: the image is written at the start of the
+logical partition and the room after it is the store.  A sparse file of the
+image's size plus the room (2 GiB is enough for two ~1 GiB slots) is installed
+as it is:
+
+    IMG=/data/local/tmp/system27-modem.apfs
+    SZ=$(( $(wc -c < "$IMG") + 2147483648 ))
+    cp --sparse=always "$IMG" /data/local/tmp/system27-room.apfs
+    truncate -s $SZ /data/local/tmp/system27-room.apfs
+    cat /data/local/tmp/system27-room.apfs | gsi_tool install --install-dir=/data/gsi/dsu/alioth27 --gsi-size=$SZ --no-reboot
+
+(The same file, more or less room, no other change.)
+
+## Test
+
+Payload boot arguments: the usual ones plus `var_store=1 ufs_write=1`
+(and, if the run is short, `var_save_ms=60000` so the save at the end is waited
+for).
+
+First boot, in the log:
+
+    ufs: /dev/rufs_dsu takes writes, whole blocks from <N> on (<M> MB of it, the room after the DSU image's APFS container)
+    var_store: /dev/rufs_dsu: the store at <N> MB, two slots of <M> MB (the room after the APFS container)
+    var_store: watching: the volume is saved when the run ends
+
+Then grant the location permission (Weather widget: "Allow While Using App")
+and end the run in the orderly way (let `loader_return_after` expire, or
+`oem stop`), not by pulling the power.  The log should then have:
+
+    var_store: the run is ending: the data volume is asked for
+    var_store: saving into slot 0 (slot 0 holds generation 0)
+    var_store: slot 0: generation 1, <entries> entries, <bytes> bytes, crc ...
+    var_store: the saver has finished after <ms> ms
+
+Second boot, in the log:
+
+    var_store: slot 0: generation 1 of <time>, <entries> entries, <bytes> bytes
+    var_store: <dirs> directories, <files> files (<bytes> bytes), <links> links back in /private/var
+
+and on the screen: the location question does not appear again (or appears
+already answered in Settings > Privacy), the home screen layout is the one
+left, and the same for the other first-run questions.
+
+If a restored part keeps a boot from coming up, `var_store_skip=PATH,PATH`
+leaves it out for one boot (which then does not save), to find it by halves.

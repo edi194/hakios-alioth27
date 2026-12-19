@@ -506,7 +506,7 @@ main(void)
 		return 1;
 	}
 	/* (as long as the partition, sparse: a slot is read a bufferful at a time, past its archive) */
-	CHECK(ftruncate(fd, STORE_AT + SLOTS * SLOT_BYTES) == 0, "the partition's file is as long as the slots");
+	CHECK(ftruncate(fd, store_at + SLOTS * slot_bytes) == 0, "the partition's file is as long as the slots");
 
 	/* erase: an archive that does not end on a block (10000 bytes), one of whole blocks, and what lies past each */
 	put_slot(0, 10000, 0xa5, 7);
@@ -538,7 +538,7 @@ main(void)
 		struct head *bad = (struct head *)block;
 
 		CHECK(device_read(slot_at(0), block, BLOCK), "header read");
-		bad->bytes = (uint64_t)SLOT_BYTES;
+		bad->bytes = (uint64_t)slot_bytes;
 		bad->head_crc = head_checksum(bad);
 		CHECK(device_write(slot_at(0), block, BLOCK), "header written");
 		CHECK(!read_head(0, &h), "a header that says more than the slot holds is not one");
