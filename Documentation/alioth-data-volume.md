@@ -165,8 +165,9 @@ leaves it out for one boot (which then does not save), to find it by halves.
 ### The first run on alioth (2026-12-19)
 
 DSU installed from `/data/gsi/system27-modem.apfs` (4 937 797 632 B) plus 2 GiB of
-zeros: `system_gsi.img.0000` 7 085 281 280 B.  The loader (with `alioth-boot27-data2.img`)
-said:
+zeros: `system_gsi.img.0000` 7 085 281 280 B.  (The audio-research image that was on
+the phone had been lost to the broken copy of the backing file.)  The loader (with
+`alioth-boot27-data2.img`) said:
 
     ufs: dsu: the APFS container ends at block 1205517: 524288 blocks (2048 MB) after it for the data volume
 
@@ -187,3 +188,16 @@ At the end of the run (oem stop), the first save:
 
 The archive is 878 MB of the 1023 MB slot: a /private/var much larger than this
 one does not fit, and the save would say so and keep the old generation.
+
+The second boot read it back:
+
+    var_store: /dev/rufs_dsu: the store at 4709 MB, two slots of 1023 MB
+    var_store: slot 0: generation 1 of 1797693589 seconds, 28842 entries, 878910472 bytes
+    var_store: 11332 directories, 5816 files (863855726 bytes), 13 links back in /private/var
+    LaunchServices' database left for lsd to make again
+    101 entries left out (the skipped directories, var_store_skip)
+
+and then the boot went on as usual (38 of 38 checks), with `var_store: watching`
+registering the next save.  `bootok: no boot state (not started from darwin)`
+is expected on alioth: the boot guard is part of the darwin partition's boot
+area, and there is no darwin partition.
