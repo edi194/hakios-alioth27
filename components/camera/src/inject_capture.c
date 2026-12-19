@@ -1036,8 +1036,31 @@ preview_init(id self, SEL selector, id configuration, id preview, id raw_preview
 {
     say("hakios: cameracaptured: preview init: source preview %s, raw preview %s, hue map %s, still image outputs %s\n",
         object_text(preview), object_text(raw_preview), object_text(hue_preview), object_text(stills));
-    return original_preview_init(self, selector, configuration, preview, raw_preview, hue_preview, image_queue, graph, name,
+    /*
+     * The still image outputs came as nil (the graph zeroes them), and the
+     * thumbnail pipeline then asserts on the nil output it makes from them.
+     * Given the preview output under the back camera's port instead: if the
+     * init maps it to the video thumbnail output, that output is no longer
+     * nil. An experiment: the log says what it is given.
+     */
+    CFDictionaryRef made = NULL;
+
+    if (stills == NULL && preview != NULL) {
+        const void *keys[] = { CFSTR("PortTypeBack") };
+        const void *values[] = { preview };
+
+        made = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        stills = (id)made;
+        say("hakios: cameracaptured: still image outputs were nil: { PortTypeBack: preview } given instead\n");
+    }
+    id result = original_preview_init(self, selector, configuration, preview, raw_preview, hue_preview, image_queue, graph, name,
         scheduler, device, tap, zoom, personal, stills);
+
+    if (made != NULL) {
+        CFRelease(made);
+    }
+    return result;
 }
 
 /*
