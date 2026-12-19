@@ -330,6 +330,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `mic` | here happens unless boot-arg mic=N asks for it, with adsp=1 (board/adsp.c), which calls hakios_mic_dsp_up() once the DSP's audio services are up. |
 | `mic_supplies` | mic_supplies=1 (a test): the codec's supplies asked for from RPMh -- S4A (`smpa4`) at 1.8 V and BOB (`bobc1`) at 3.296 V, as Android's audio overlay switches them |
 | `mic_trace` | mic_trace=1 (a test): every period's peak, mean and first four samples said, the first 120 periods; 2: all of them |
+| `mic_bias_sweep` | mic_bias_sweep=1 (a test): MIC BIAS1's output 0, 10, 20, 35 (1.0 to 2.75 V) at 2..5 s, off at 6 s and on again at 7 s -- a capsule on AMIC1 gives a step at each change |
 | `mic_bias_test` | mic_bias_test=1 (a test): MIC BIAS1 off and on at 2 s and 3 s, ADC1's volume 20 and 6 at 4 s and 5 s -- a transient says the change reached the ADC |
 | `mic_adc` | mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held), |
 | `mic_adc2` | mic_adc2=1 (a test): ADC2 and MIC BIAS2 set up as ADC1's are, its data on SWR_MIC1 (with `mic_input=2`) |

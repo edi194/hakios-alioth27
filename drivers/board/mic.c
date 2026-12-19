@@ -1133,6 +1133,7 @@ static uint32_t adc4;                   /* boot-arg mic_adc4=1 (a test): ADC4 (t
 static uint32_t both;                   /* boot-arg mic_both=1 (a test): both decimators up -- DEC1 from ADC1, DEC0 from ADC4 -- as Android's two-microphone path */
 static uint32_t trace;                  /* boot-arg mic_trace=N (a test): every period's peak and mean said, the first 120 (N 1) or all (N 2) */
 static uint32_t bias_test;              /* boot-arg mic_bias_test=1 (a test): MIC BIAS1 off and on again at 2 s and 3 s, ADC1's volume 20 and 6 at 4 s and 5 s */
+static uint32_t bias_sweep;             /* boot-arg mic_bias_sweep=1 (a test): MIC BIAS1's output 0, 10, 20, 35 at 2..5 s, off at 6 s, on again at 7 s */
 static uint32_t supplies;               /* boot-arg mic_supplies=1 (a test): S4A and BOB asked for, the codec's supplies */
 static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's analog gain, 0 to 20 (Xiaomi's path: 6; 20, the most, a test) */
 /*
@@ -1369,6 +1370,8 @@ codec_state(void)
 		{ "DP1 PREPARESTATUS", 0x104 }, { "DP1 SAMPLECTRL1", 0x122 }, { "DP1 OFFSETCTRL1", 0x124 },
 		{ "DP1 LANECTRL", 0x128 }, { "LDORXTX INT BIAS", 0x31c5 }, { "LDORXTX INT STATUS", 0x31ca },
 		{ "INTR STATUS 0", 0x3471 }, { "INTR STATUS 1", 0x3472 }, { "INTR STATUS 2", 0x3473 },
+		{ "TX COM ADC VCM", 0x3078 }, { "TX 1/2 TEST EN", 0x307f }, { "TX 1/2 ADC IB", 0x3080 },
+		{ "TX 1/2 TEST CTL", 0x3082 }, { "TX 1/2 TEST BLK EN1", 0x3083 }, { "TX 1/2 SAR1 ERR", 0x3086 },
 		{ "TOP CLK CFG", 0x3407 }, { "SWR RST EN", 0x340a }, { "CDC PATH MODE", 0x340b },
 		{ "CDC TX RST", 0x3456 }, { "CDC RST", 0x3458 }, { "CDC TX0 CTL", 0x3453 }, { "CDC TX1 CTL", 0x3454 },
 	};
@@ -1906,7 +1909,7 @@ dsp_path_on(void)
 		not_done("the stream, opened for reading", answered, &answer, answer.words[1]);
 		return false;
 	}
-	say("mic: the stream (session 2), opened for reading 16-bit linear PCM, no processing: done\n");
+	say("mic: the stream (session 2), opened for reading %u-bit linear PCM, no processing: done\n", bit_width);
 	step("the stream's format");
 	answered = hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_SET_ENCDEC_PARAM, &encoder, sizeof(encoder),
 	    APR_WAIT_MS, &answer);
@@ -1914,7 +1917,8 @@ dsp_path_on(void)
 		not_done("the stream's format", answered, &answer, answer.words[1]);
 		return false;
 	}
-	say("mic: the stream's format: 1 channel of 16 bits at 48 kHz: done\n");
+	say("mic: the stream's format: %u channel%s of %u bits at 48 kHz: done\n", MIC_CHANNELS, MIC_CHANNELS == 2 ? "s" : "",
+	    bit_width);
 	step("a device path from the port (ADM)");
 	answered = hakios_adsp_apr(APR_SVC_ADM, MIC_PORT, 0, ADM_CMD_DEVICE_OPEN_V5, &open, sizeof(open), APR_WAIT_MS, &answer);
 	if (!answered) {
@@ -2350,6 +2354,20 @@ listen(bool for_darwin)
 					ch_samples[0] = ch_samples[1] = 0;
 				}
 			}
+			if (bias_sweep) {
+				static const uint32_t vout[] = { 0, 10, 20, 35 };
+
+				if (seconds >= 2 && seconds <= 5) {
+					say("mic: the test: MIC BIAS1 output %u (%u mV)\n", vout[seconds - 2], 1000 + 50 * vout[seconds - 2]);
+					(void)codec_bits(WCD_ANA_MICB1, 0x3f, vout[seconds - 2]);
+				} else if (seconds == 6) {
+					say("mic: the test: MIC BIAS1 off\n");
+					(void)codec_bits(WCD_ANA_MICB1, 0xc0, 0x00);
+				} else if (seconds == 7) {
+					say("mic: the test: MIC BIAS1 on again at 2.75 V\n");
+					(void)codec_bits(WCD_ANA_MICB1, 0xc0, 0x40);
+				}
+			}
 			if (bias_test) {
 				/* a change of the mic bias or of the gain moves the ADC's DC as well: a transient says it got there */
 				if (seconds == 2) {
@@ -2695,6 +2713,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_both", &both, sizeof(both));
 	PE_parse_boot_argn("mic_trace", &trace, sizeof(trace));
 	PE_parse_boot_argn("mic_bias_test", &bias_test, sizeof(bias_test));
+	PE_parse_boot_argn("mic_bias_sweep", &bias_sweep, sizeof(bias_sweep));
 	PE_parse_boot_argn("mic_supplies", &supplies, sizeof(supplies));
 	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
