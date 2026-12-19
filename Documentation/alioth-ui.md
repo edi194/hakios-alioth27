@@ -111,3 +111,21 @@ the log carries only slotID=CTSubscriptionSlotOne: the UI has no second line.
 libhakios-commcenter says "hakios.commcenter: off (dualsim=1 with mdm_cc=1 turns it
 on)" -- the joint cmdline did not have dualsim=1. That is a boot-arg/CommCenter
 matter, not a ui-savant change.
+
+## State at the end of 2026-12-19
+
+- About opens and draws (3u). Cellular opens with the Orange carrier bundle and
+  its groups (8r3w); the MobileHelperImpl loop is gone (18 lines, 644 before).
+- MAD: getActivationState is read by type and a dictionary is answered
+  Activated (data-savant fc9717fc, ported as f852136f). The "iPhone is not
+  Activated" alert is gone in 8r3w (eight answers, no mobileactivationd crash).
+- CommCenter[41] was restarted at 21:43:11 (new PID 321) after Preferences'
+  synchronous XPC call to getSIMToolkitMenuForContext went unanswered. No killer
+  is named in the log; the timing is that of a watchdog restart of a hung
+  process.
+- The second SIM is inventoried by the baseband but not exposed by CT while
+  dualsim=1 is absent; cellular9b carries dualsim=1.
+- Next step: stub getSIMToolkitMenuForContext in libhakios-commcenter (the same
+  pattern as needToLaunchSetUpeSIM), so Preferences does not wait on CommCenter.
+- cellular9b (plan logging, ui_stub_cpd=0 option, dualsim=1, frozen modem kernel
+  13a6cebd) is queued, not built yet: no payload SHA.
