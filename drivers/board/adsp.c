@@ -2789,7 +2789,8 @@ servreg_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
 #define SERVREG_REGISTER_LISTENER 0x20
 #define SERVREG_STATE_UPDATED   0x22
 #define SERVREG_SET_ACK         0x23
-static bool servreg_pdr_sent;
+static const char *const servreg_paths[] = { "msm/adsp/root_pd", "msm/adsp/charger_pd" };
+static bool servreg_path_sent[2];
 static int servreg_pdr_state = -1;
 
 static unsigned
@@ -2804,26 +2805,27 @@ servreg_put_tlv(uint8_t *at, uint8_t type, const void *value, uint16_t length)
 	return 3u + length;
 }
 
-/* A QMI message to NODE:PORT: the 7-byte header, then TLVS. */
-static bool
+/* A QMI message to NODE:PORT: the 7-byte header, then TLVS. The transaction sent, or -1 if not sent. */
+static int
 servreg_send(uint32_t node, uint32_t port, uint8_t message, const void *tlvs, unsigned length)
 {
 	uint8_t packet[160];
 	static uint16_t transaction = 1;
+	uint16_t sent = transaction;
 
 	if (7 + length > sizeof(packet)) {
-		return false;
+		return -1;
 	}
 	bzero(packet, 7);
 	packet[0] = 0;                          /* a request */
-	packet[1] = (uint8_t)transaction;
-	packet[2] = (uint8_t)(transaction >> 8);
+	packet[1] = (uint8_t)sent;
+	packet[2] = (uint8_t)(sent >> 8);
 	transaction++;
 	packet[3] = message;
 	packet[5] = (uint8_t)length;
 	packet[6] = (uint8_t)(length >> 8);
 	memcpy(packet + 7, tlvs, length);
-	return qrtr_send(servreg_port, node, port, packet, 7 + length) == 0;
+	return qrtr_send(servreg_port, node, port, packet, 7 + length) == 0 ? (int)sent : -1;
 }
 
 /*
@@ -2834,20 +2836,25 @@ servreg_send(uint32_t node, uint32_t port, uint8_t message, const void *tlvs, un
 static void
 servreg_notifier_input(uint32_t node, uint32_t port, const uint8_t *m, size_t length)
 {
-	uint16_t message = (uint16_t)(m[3] | m[4] << 8), size = 0;
+	uint16_t message = (uint16_t)(m[3] | m[4] << 8), size = 0, transaction = (uint16_t)(m[1] | m[2] << 8);
 	const uint8_t *value;
+	static unsigned said;
 
+	if (said++ < 24) {
+		tell("adsp: servreg: < type %u, message %#x, transaction %u, %u bytes\n", m[0], message, transaction,
+		    (unsigned)length);
+	}
 	if (message == SERVREG_REGISTER_LISTENER) {
 		value = servreg_tlv(m, length, 0x02, &size);
 		if (value != NULL && size >= 4) {
-			tell("adsp: servreg: the notifier's answer to the listener: result %u, error %u\n",
+			tell("adsp: servreg: the notifier's answer to transaction %u: result %u, error %u\n", transaction,
 			    value[0] | value[1] << 8, value[2] | value[3] << 8);
 		}
 		value = servreg_tlv(m, length, 0x10, &size);
 		if (value != NULL && size >= 4) {
 			servreg_pdr_state = (int)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
-			tell("adsp: servreg: the charger PD's state is %#x (up: %s)\n", (unsigned)servreg_pdr_state,
-			    servreg_pdr_state == 0x1fffffff ? "yes" : "not yet");
+			tell("adsp: servreg: the PD of transaction %u has state %#x (up: %s)\n", transaction,
+			    (unsigned)servreg_pdr_state, servreg_pdr_state == 0x1fffffff ? "yes" : "not yet");
 		}
 	} else if (message == SERVREG_STATE_UPDATED) {
 		uint8_t ack[96];
@@ -2957,17 +2964,18 @@ servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void
 	(void)qrtr_send(servreg_port, node, port, answer, at);
 }
 
-/* Register the listener once the notifier is among the DSP's services (the comment above says why); once. */
+/*
+ * Register the listeners once the notifier is among the DSP's services (the comment above says why): the
+ * charger's, and the root PD's beside it -- up already, its state says whether the notifier gives real ones.
+ */
 static void
 servreg_pdr_try(void)
 {
 	uint8_t tlvs[96];
-	unsigned at = 0;
 	uint32_t node = 0, port = 0;
 	uint8_t enable = 1;
-	static const char path[] = "msm/adsp/charger_pd";
 
-	if (servreg_port == NULL || servreg_pdr_sent) {
+	if (servreg_port == NULL) {
 		return;
 	}
 	lck_mtx_lock(&qrtr_lock);
@@ -2983,12 +2991,21 @@ servreg_pdr_try(void)
 	if (port == 0) {
 		return;
 	}
-	at += servreg_put_tlv(tlvs + at, 0x01, &enable, sizeof(enable));
-	at += servreg_put_tlv(tlvs + at, 0x02, path, sizeof(path));
-	if (servreg_send(node, port, SERVREG_REGISTER_LISTENER, tlvs, at)) {
-		servreg_pdr_sent = true;
-		tell("adsp: servreg: a listener for \"%s\" is registered with the notifier at node %u port %u\n", path, node,
-		    port);
+	for (unsigned i = 0; i < sizeof(servreg_paths) / sizeof(servreg_paths[0]); i++) {
+		unsigned at = 0;
+		int transaction;
+
+		if (servreg_path_sent[i]) {
+			continue;
+		}
+		at += servreg_put_tlv(tlvs + at, 0x01, &enable, sizeof(enable));
+		at += servreg_put_tlv(tlvs + at, 0x02, servreg_paths[i], (uint16_t)strlen(servreg_paths[i]) + 1);
+		transaction = servreg_send(node, port, SERVREG_REGISTER_LISTENER, tlvs, at);
+		if (transaction >= 0) {
+			servreg_path_sent[i] = true;
+			tell("adsp: servreg: a listener for \"%s\" is registered with the notifier at node %u port %u "
+			    "(transaction %d)\n", servreg_paths[i], node, port, transaction);
+		}
 	}
 }
 
