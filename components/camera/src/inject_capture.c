@@ -1014,6 +1014,26 @@ thumbnail_output(id self, SEL selector)
 	return output;
 }
 
+/*
+ * The preview sink pipeline's init, with every source output it is given:
+ * initWithConfiguration:sourcePreviewOutput:sourceSensorRawPreviewOutput:sourceHueMapPreviewOutput:
+ * imageQueueSinkNode:graph:name:inferenceScheduler:captureDevice:previewTapDelegate:zoomPIPOverlayDelegate:
+ * personalPhotographerCaptureDelegate:sourceStillImageOutputsByPortType: -- logged before it runs, so the
+ * output the video thumbnail is made from is seen (it is nil now and the thumbnail pipeline asserts).
+ */
+typedef id (*preview_init_fn)(id, SEL, id, id, id, id, id, id, id, id, id, id, id, id, id);
+static preview_init_fn original_preview_init;
+
+static id
+preview_init(id self, SEL selector, id configuration, id preview, id raw_preview, id hue_preview, id image_queue, id graph,
+    id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
+{
+    say("hakios: cameracaptured: preview init: source preview %s, raw preview %s, hue map %s, still image outputs %s\n",
+        object_text(preview), object_text(raw_preview), object_text(hue_preview), object_text(stills));
+    return original_preview_init(self, selector, configuration, preview, raw_preview, hue_preview, image_queue, graph, name,
+        scheduler, device, tap, zoom, personal, stills);
+}
+
 static void
 camera_init(void)
 {
@@ -1075,6 +1095,11 @@ camera_init(void)
 
 		if (replace("FigCapturePreviewSinkPipeline", "videoThumbnailSinkOutput", "@@:", (IMP)thumbnail_output, &was)) {
 			original_thumbnail_output = (id (*)(id, SEL))was;
+		}
+		if (replace("FigCapturePreviewSinkPipeline",
+		    "initWithConfiguration:sourcePreviewOutput:sourceSensorRawPreviewOutput:sourceHueMapPreviewOutput:imageQueueSinkNode:graph:name:inferenceScheduler:captureDevice:previewTapDelegate:zoomPIPOverlayDelegate:personalPhotographerCaptureDelegate:sourceStillImageOutputsByPortType:",
+		    "@@:@@@@@@@@@@@@@", (IMP)preview_init, &was)) {
+			original_preview_init = (preview_init_fn)was;
 		}
 	}
 	{
