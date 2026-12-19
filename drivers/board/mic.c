@@ -1049,6 +1049,7 @@ static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the defau
 #define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
+static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's analog gain, 0 to 20 (Xiaomi's path: 6; 20, the most, a test) */
 
 /*
  * The codec's DP1 prepare status, read only: the WCD938x prepares its ports itself (simple_ch_prep_sm
@@ -1267,8 +1268,8 @@ adc1_on(void)
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB4_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
-	       /* "ADC1 Volume" 6 (Xiaomi's mixer paths) */
-	       codec_bits(WCD_ANA_TX_CH1, 0x1f, 6) &&
+	       /* "ADC1 Volume" (Xiaomi's mixer paths: 6; mic_adc_vol can raise it) */
+	       codec_bits(WCD_ANA_TX_CH1, 0x1f, adc_volume & 0x1f) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, 0x05) &&
@@ -1286,7 +1287,7 @@ adc2_on(void)
 {
 	step("the codec's MIC BIAS2 and ADC2");
 	return codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) &&
-	       codec_bits(WCD_ANA_MICB2, 0xc0, 0x40) && codec_bits(WCD_ANA_TX_CH2, 0x1f, 6) &&
+	       codec_bits(WCD_ANA_MICB2, 0xc0, 0x40) && codec_bits(WCD_ANA_TX_CH2, 0x1f, adc_volume & 0x1f) &&
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       codec_bits(WCD_ANA_TX_CH2, 0x20, 0x20) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0xf0, 0x50) &&
@@ -2346,6 +2347,8 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_tap", &tap, sizeof(tap));
 	PE_parse_boot_argn("mic_scan", &scan, sizeof(scan));
 	PE_parse_boot_argn("mic_adc2", &adc2, sizeof(adc2));
+	PE_parse_boot_argn("mic_adc_vol", &adc_volume, sizeof(adc_volume));
+	adc_volume = adc_volume > 20 ? 20 : adc_volume;
 	mic_secs = mic_secs < 1 ? 1 : mic_secs > 600 ? 600 : mic_secs;
 	running = true;
 	if (watch_call == NULL) {
