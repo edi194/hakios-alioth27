@@ -107,20 +107,22 @@ the image, then the room, as zeros.  `--gsi-size` may be larger than the
 image; the image is written at the start of the logical partition and the room
 after it is the store (2 GiB is enough for two ~1 GiB slots).
 
-Keep the image that is installed before installing it again: the install makes
-a new backing image, and the old one is what a copy of the data volume could be
-moved from.  `gsi_tool` makes the DSU's own userdata image again; nothing of it
-is kept.
+Install from the original system image (`/data/gsi/system27-*.apfs` on the
+phone, or an image from the build server): a copy of the installed backing file
+(`cp /data/gsi/dsu/alioth27/system_gsi.img.0000 …`) came out without the APFS
+superblock at its start -- the bootloader mounted nothing and the loader found
+no container -- so such a copy is not a source to install again.  `gsi_tool`
+makes the DSU's own userdata image again; nothing of it is kept.
 
 Add the size up in 64 bits.  Some Android shells do arithmetic in 32 bits,
 where 4 986 109 952 + 2 147 483 648 wraps to -1 456 340 992 and `gsi_tool`
 answers "Could not parse image size" -- after the old DSU has been deleted.
 `awk` (floating point, exact below 2^53) or a literal does:
 
-    IMG=/data/local/tmp/current-dsu.img          # cp /data/gsi/dsu/alioth27/system_gsi.img.0000 $IMG
+    IMG=/data/gsi/system27-modem.apfs            # the original image, not a copy of the installed one
     ROOM=2147483648
     SZ=$(awk -v a=$(wc -c < "$IMG") -v b=$ROOM 'BEGIN { printf "%.0f", a + b }')
-    # or, for the 4 986 109 952-byte image with 2 GiB of room: SZ=7133593600
+    # or, for the 4 937 797 632-byte image with 2 GiB of room: SZ=7085281280
     { cat "$IMG"; dd if=/dev/zero bs=1048576 count=$((ROOM / 1048576)) 2>/dev/null; } | \
       gsi_tool install --install-dir=/data/gsi/dsu/alioth27 --gsi-size=$SZ --no-reboot
 
@@ -159,3 +161,29 @@ left, and the same for the other first-run questions.
 
 If a restored part keeps a boot from coming up, `var_store_skip=PATH,PATH`
 leaves it out for one boot (which then does not save), to find it by halves.
+
+### The first run on alioth (2026-12-19)
+
+DSU installed from `/data/gsi/system27-modem.apfs` (4 937 797 632 B) plus 2 GiB of
+zeros: `system_gsi.img.0000` 7 085 281 280 B.  The loader (with `alioth-boot27-data2.img`)
+said:
+
+    ufs: dsu: the APFS container ends at block 1205517: 524288 blocks (2048 MB) after it for the data volume
+
+and init:
+
+    var_store: /dev/rufs_dsu: the store at 4709 MB, two slots of 1023 MB (the room after the APFS container)
+    var_store: no store yet: /private/var stays as init made it
+    var_store: watching: the volume is saved when the run ends
+
+At the end of the run (oem stop), the first save:
+
+    var_store: saving into slot 0 (slot -1 holds generation 0)
+    var_store: the keychain is left out (var_store_keychain=1 keeps it)
+    var_store: slot 0: generation 1, 28842 entries, 878910472 bytes, crc 4b321cfa
+    var_store: 213554 blocks into the flash, 1024 left alone (they held this already)
+    var_store: the run is ending: the data volume is asked for
+    var_store: the saver has finished after 24900 ms
+
+The archive is 878 MB of the 1023 MB slot: a /private/var much larger than this
+one does not fit, and the save would say so and keep the old generation.
