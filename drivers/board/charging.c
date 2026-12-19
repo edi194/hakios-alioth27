@@ -10,9 +10,11 @@
  * need no clock setup or firmware check, and each bus's pins are given back as they were found.  Their
  * configuration as the boot chain left it (function, pull, drive, level) is said first.
  *
- * chgprobe=1: the look is made; without it nothing is touched.
+ * chgprobe=1: the look is made; 2: and a look every 5 s after it, its figures in one line each time
+ * (usbpd's negotiation, the charger's state), until the run ends. Without it nothing is touched.
  */
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/input.h>
@@ -188,6 +190,106 @@ smb5_look(void)
 	}
 }
 
+/* ---- the same figures again and again (chgprobe=2), one line each time -------------------------------- */
+
+static int
+smb5_value(struct smb5_part *p, uint8_t reg)
+{
+	uint8_t value = 0;
+	const char *problem;
+
+	if (p == NULL || p->channel < 0) {
+		return -1;
+	}
+	hakios_spmi_lock();
+	problem = hakios_spmi_read(hakios_spmi_observer(&arb, (uint32_t)p->channel), reg, &value, 1);
+	hakios_spmi_unlock();
+	return problem == NULL ? value : -1;
+}
+
+static const char *
+charger_state_name(unsigned status)
+{
+	switch (status & 7) {
+	case 0: return "trickle";
+	case 1: return "pre";
+	case 2: return "fullon";
+	case 3: return "fast";
+	case 4: return "taper";
+	case 5: return "terminate";
+	case 6: return "inhibit";
+	default: return "disable";
+	}
+}
+
+/* the adapter as APSD says it (smb5-lib.c's table and smb5-reg.h's bits) */
+static const char *
+adapter_name(unsigned bit)
+{
+	if ((bit & 0x48) == 0x48) return "HVDCP3";
+	if ((bit & 0x28) == 0x28) return "HVDCP2";
+	switch (bit) {
+	case 0x01: return "SDP";
+	case 0x02: return "OCP";
+	case 0x04: return "CDP";
+	case 0x08: return "DCP";
+	case 0x10: return "FLOAT";
+	default: return "unknown";
+	}
+}
+
+static const char *
+qc_name(unsigned status)
+{
+	if (status & 4) return "12 V";
+	if (status & 2) return "9 V";
+	if (status & 1) return "5 V";
+	return "none";
+}
+
+/* One line of what the charger and the pump say now: read-only, as everything here. */
+static void
+say_now(uint64_t since_us)
+{
+	struct i2c_gpio bus = { .sda = SE15_SDA, .scl = SE15_SCL };
+	struct smb5_part *chgr = smb5_part("CHGR"), *dcdc = smb5_part("DCDC"), *usbin = smb5_part("USBIN");
+	uint8_t vbus[2] = { 0, 0 }, vbat[2] = { 0, 0 }, ibus[2] = { 0, 0 }, ibat[2] = { 0, 0 };
+	unsigned vbus_mv = 0, vbat_mv = 0, ibus_ma = 0, ibat_ma = 0;
+	int status, enable, icl, icl_max, apsd, qc, fcc;
+
+	if (i2c_gpio_take(&bus)) {
+		if (i2c_gpio_read_regs(&bus, 0x66, 0x18, vbus, 2)) vbus_mv = (unsigned)(vbus[0] << 8 | vbus[1]);
+		if (i2c_gpio_read_regs(&bus, 0x66, 0x1e, vbat, 2)) vbat_mv = (unsigned)(vbat[0] << 8 | vbat[1]);
+		if (i2c_gpio_read_regs(&bus, 0x66, 0x16, ibus, 2)) ibus_ma = (unsigned)(ibus[0] << 8 | ibus[1]);
+		if (i2c_gpio_read_regs(&bus, 0x66, 0x20, ibat, 2)) ibat_ma = (unsigned)(ibat[0] << 8 | ibat[1]);
+		i2c_gpio_give_back(&bus);
+	}
+	status = smb5_value(chgr, 0x06);
+	enable = smb5_value(chgr, 0x42);
+	fcc = smb5_value(chgr, 0x61);
+	icl = smb5_value(dcdc, 0x07);
+	icl_max = smb5_value(dcdc, 0x06);
+	apsd = smb5_value(usbin, 0x08);
+	qc = smb5_value(usbin, 0x09);
+	say("charging: +%llu ms: %s (%d), enable %d, adapter %s (%d), QC %s (%d), ICL %d of %d, FCC %d "
+	    "(50 mA a step), BQ2597x: VBUS %u mV, VBAT %u mV, IBUS %u mA, IBAT %u mA\n",
+	    (unsigned long long)(since_us / 1000), status < 0 ? "?" : charger_state_name((unsigned)status), status,
+	    enable, apsd < 0 ? "?" : adapter_name((unsigned)apsd), apsd, qc < 0 ? "?" : qc_name((unsigned)qc), qc,
+	    icl, icl_max, fcc, vbus_mv, vbat_mv, ibus_ma, ibat_ma);
+}
+
+static void
+charging_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint64_t began = now_us();
+
+	for (unsigned look = 0; look < 120; look++) {
+		sleep_ms(5000);
+		say_now(now_us() - began);
+	}
+	thread_terminate(current_thread());
+}
+
 void
 hakios_charging_init(void)
 {
@@ -219,4 +321,11 @@ hakios_charging_init(void)
 		say_pin(SE16_SCL, "given back (SE16 clock)");
 	}
 	smb5_look();
+	if (on >= 2) {
+		thread_t thread;
+
+		if (kernel_thread_start(charging_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+	}
 }

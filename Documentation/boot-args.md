@@ -660,7 +660,7 @@ beside the code, so the file named in each heading has the full explanation.
 
 | Argument | What the source says |
 | --- | --- |
-| `chgprobe` | chgprobe=1: the look is made; without it nothing is touched. |
+| `chgprobe` | chgprobe=1: the look is made; 2: and a look every 5 s after it, its figures in one line each time (usbpd's negotiation, the charger's state), until the run ends. |
 
 ### `bsd/dev/board/ipa.c`
 
