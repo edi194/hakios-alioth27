@@ -4812,7 +4812,7 @@ loc_args(void)
 
 		loc.wanted = PE_parse_boot_argn("mdm_loc", &want, sizeof(want)) && want != 0;
 		/* low power (airplane) keeps only GNSS; with CommCenter the radio stays online (mdm_opmode still wins) */
-		loc.opmode_wanted = mdm_cc ? 0 : 1;
+		loc.opmode_wanted = (mdm_cc || loc.wanted) ? 0 : 1;
 		(void)PE_parse_boot_argn("mdm_opmode", &loc.opmode_wanted, sizeof(loc.opmode_wanted));
 		{
 			uint32_t time_arg = 0;

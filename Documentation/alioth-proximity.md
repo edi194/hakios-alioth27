@@ -66,6 +66,11 @@ Cheap alternatives are not faithful: "screen off when the ambient light sensor i
 fires in a pocket or at night, and would need care not to break raise-to-wake. A virtual proximity
 driven by the accelerometer (phone upright, not moving) is a guess, not a measurement.
 
+The plumbing after the sensor is already there: `drivers/board/ssc.c` reads the hub's proximity
+event (769, `HAKIOS_MOTION_PROXIMITY`) and `userland/userland/src/inject.c` exposes it as a HID
+service. If the hub ever reported one, the port would take it; it is the ultrasonic source that is
+missing.
+
 Recommendation: leave it out of the port for now, as the README says. If it is ever done, the
 integration (HID event to backboardd) can be built and tested first with a fake source, and the
 ultrasonic measurement added behind it.
