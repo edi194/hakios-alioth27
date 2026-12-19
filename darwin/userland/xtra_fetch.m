@@ -87,6 +87,9 @@ left(const struct hakios_loc_xtra *x)
 	return (long long)x->valid_from + (long long)x->valid_hours * 3600 - (long long)time(NULL);
 }
 
+/* the time the HTTP answer carried (Date), ms since 1970: the calendar may be days off before the network sets it */
+static int64_t network_utc_ms;
+
 static NSData *
 fetch(NSString *url)
 {
@@ -103,6 +106,18 @@ fetch(NSString *url)
 	NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration];
 	[[session dataTaskWithURL:where completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
 		NSInteger code = [response isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)response statusCode] : 0;
+
+		if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+			NSString *date = [(NSHTTPURLResponse *)response allHeaderFields][@"Date"];
+			NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+
+			formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+			formatter.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss zzz";
+			NSDate *when = date != nil ? [formatter dateFromString:date] : nil;
+			if (when != nil) {
+				network_utc_ms = (int64_t)(when.timeIntervalSince1970 * 1000);
+			}
+		}
 
 		if (error == nil && code == 200 && data.length != 0) {
 			got = data;
@@ -197,6 +212,29 @@ alioth_give(NSData *data)
 	return -1;
 }
 
+/* the driver's struct alioth_gnss_time (drivers/board/alioth_mdm.c): keep the two together */
+struct alioth_gnss_time {
+	uint64_t utc_ms;
+	uint32_t uncertainty_ms, reserved;
+};
+
+/* the network's time to the receiver, as kern.hakios.gnss_time takes it (the calendar is not trusted) */
+static void
+give_time(void)
+{
+	struct alioth_gnss_time t;
+
+	if (network_utc_ms == 0) {
+		return;
+	}
+	memset(&t, 0, sizeof(t));
+	t.utc_ms = (uint64_t)network_utc_ms;
+	t.uncertainty_ms = 2000;
+	if (sysctlbyname("kern.hakios.gnss_time", NULL, NULL, &t, sizeof(t)) == 0) {
+		say("the network's time given to the receiver (+-2 s)");
+	}
+}
+
 /*
  * One round of the state machine. 1 is the only state a file can be given in; after a give the state stays 3 and
  * nothing is fetched for six hours, a refusal is tried again in ten minutes, and with no session (0) it is asked
@@ -216,14 +254,15 @@ alioth_round(uint32_t state)
 			}
 			int status = alioth_give(data);
 
+			give_time();
 			say("%s: %lu bytes, %s", fallback[i].UTF8String, (unsigned long)data.length,
 				status == 0 ? "the receiver took them" : status > 0 ? "the receiver refused them" :
 				"no word from the receiver");
 			given = status == 0;
 		}
-		sleep(given ? 6 * 3600 : 600);
+		sleep(given ? 60 : 600);
 	} else {
-		sleep(state == 2 ? 5 : state == 3 ? 6 * 3600 : state == 4 ? 600 : 60);
+		sleep(state == 0 ? 5 : 60);      /* (the session may begin any moment: the file is fetched then) */
 	}
 }
 

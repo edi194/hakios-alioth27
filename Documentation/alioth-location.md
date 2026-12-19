@@ -71,6 +71,10 @@ The session runs for 240 s after the modem is up (`mdm_loc=1`), and the modem ke
 `kern.hakios.gnss_xtra_info` what the receiver has and gives the file to `kern.hakios.gnss_xtra`.
 On alioth the interface is `kern.hakios.alioth_gnss_xtra`, which only says the state and takes a
 file while it is 1: `xtra_fetch` uses the fallback server list and the state as the receiver's word.
+It looks at the state every five seconds until a session begins (a minute once it has one), and
+gives the receiver the HTTP answer's own time (`kern.hakios.gnss_time`, +-2 s) with the file: the
+calendar at boot is the kernel's build date until the network sets it, so the driver's first
+INJECT_UTC_TIME can be days off.
 
 ### Seed and time
 
@@ -157,6 +161,15 @@ window (or outdoors) is the next test; 0 satellites is not yet a fault.
 
 gpsd's device was not seen in this run (no `#hkgnss` line): locationd did not start it, or it did
 not get to log. The locationd -> gpsd -> kernel path is the next layer after the receiver.
+
+Later indoor runs: the engine listed 21 to 50 satellites in view, every signal 0 dB-Hz, and no
+fix. The list is the almanac's (or XTRA's); a zero SNR means that nothing was heard. That is what
+an indoor test away from a window gives, and no software setting makes a signal: the levers left
+are a place with the sky in view, the full 240 s (or `mdm_listen=86400`, as the reference port's
+line had it), `mdm_opmode=0` (online; the reference port's line used it, our session ran in the
+default low power mode), a seed position from Wi-Fi, and the network time above. SUPL/AGPS would
+need a SUPL server and ASN.1 in the device (its SUPL methods answer "not supported"), and NMEA
+would only show what the engine has, not get a fix.
 
 ## `location_status`
 
