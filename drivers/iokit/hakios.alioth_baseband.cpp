@@ -990,9 +990,12 @@ static bool bb_wda_dap(uint8_t *sdu, uint32_t n, uint32_t ul, uint32_t dl)
 // The activation indication (coachz_bb_data.h) to the BSP client that registered, with slot one's ICCID and IMSI once read.
 static uint8_t bb_iccid[2][CBD_ICCID_BYTES], bb_imsi[2][CBD_IMSI_BYTES], bb_iccid_known[2], bb_imsi_known[2], bb_act_known, bb_act_channel, bb_act_cid;
 // Phase 2 (0x4f/0x50/0x51 and the SIM identity) goes out only once a slot's provisioning may be released: its ICCID is
-// known and 4 s have passed since it was read (or it registered); see the comment in coachz_bb_data.h.
+// known and 4 s have passed since it was read (or it registered); see the comment in coachz_bb_data.h. It also never
+// shares a batch with the activation itself: 4 s after the phase 1 indication at the earliest.
 static uint8_t bb_slot_prov_ready[2];
 static uint32_t bb_iccid_time[2];
+static uint32_t bb_act_phase1_ms;   // when the last phase 1 indication was sent
+static uint8_t bb_act_dirty;        // phase 2 owes an update (phase 1 sent, or an ICCID read since the last one)
 // UIM session to physical slot (1, 4, 6 and 0 are slot one; 2, 3, 5, 7 slot two): the provisioning session of the
 // secondary GW is 2, so 0 and 2 alone are not enough.
 static const uint8_t bb_uim_session_slot[8] = { 0, 0, 1, 1, 0, 1, 0, 1 };
@@ -1011,22 +1014,33 @@ static void bb_activation_indicate(bool include_sim_identity)
   const uint32_t n = cbq_private_indication(CBD_BSP_ACTIVATION_REGISTER, CBD_SVC_BSP, bb_act_cid, tlvs, t, bb_out, sizeof bb_out);
   if (!n) return;
   bb_push(bb_act_channel, bb_out, n);
+  const uint32_t now = bb_now_ms();
+  if (include_sim_identity) bb_act_dirty = 0;
+  else { bb_act_phase1_ms = now ? now : 1u; bb_act_dirty = 1; }
   static uint32_t sent;
-  if (sent++ < 8) BB_LOG("activation indication sent: %s, slot1 %u slot2 %u (0x50/0x51 = 3)\n",
-    include_sim_identity ? "phase 2" : "phase 1 (base only)", s0 ? 1u : 0u, s1 ? 1u : 0u);
+  if (sent++ < 8) {
+    if (include_sim_identity)
+      BB_LOG("activation indication sent: phase 2 (%u ms after phase 1), slot1 %u slot2 %u (0x50/0x51 = 3)\n",
+             now - bb_act_phase1_ms, s0 ? 1u : 0u, s1 ? 1u : 0u);
+    else
+      BB_LOG("activation indication sent: phase 1 (base only), no 0x4f/0x50/0x51\n");
+  }
 }
 
-// Phase 2 for a slot whose ICCID was read 4 s ago (or that registered: the registration part is not wired here).
+// Phase 2 for a slot whose ICCID was read 4 s ago, and only 4 s after phase 1: the activation must be
+// processed (baseband activated) before the card provisioning arrives, or CommCenter queues the stale
+// kUnknown and puts the provisioned state back.
 static void bb_activation_prov_poll(uint32_t now)
 {
-  bool release = false;
   for (unsigned s = 0; s < 2; s++) {
     if (!bb_iccid_known[s] || bb_slot_prov_ready[s] || !bb_iccid_time[s] || now - bb_iccid_time[s] < 4000u) continue;
     bb_slot_prov_ready[s] = 1;
-    release = true;
+    bb_act_dirty = 1;
     BB_LOG("slot %u activation provisioning released after %u ms\n", s + 1u, now - bb_iccid_time[s]);
   }
-  if (release) bb_activation_indicate(true);
+  if (!bb_act_dirty || !bb_act_phase1_ms || now - bb_act_phase1_ms < 4000u) return;
+  if (!bb_slot_prov_ready[0] && !bb_slot_prov_ready[1]) return;
+  bb_activation_indicate(true);
 }
 
 // CommCenter's own EF_ICCID and EF_IMSI reads: client, transaction and file, so the answer can be recognized. Never logged.
@@ -1086,10 +1100,10 @@ static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32
     if (*known && !memcmp(value, have, size)) return;
     memcpy(have, value, size); *known = 1;
     if (iccid) bb_iccid_time[slot] = bb_now_ms();
-    BB_LOG("slot %d %s read session=%u first=%02x%02x%02x%02x, activation indication %s\n", slot + 1, iccid ? "ICCID" : "IMSI",
+    bb_act_dirty = 1;
+    BB_LOG("slot %d %s read session=%u first=%02x%02x%02x%02x, phase 2 %s\n", slot + 1, iccid ? "ICCID" : "IMSI",
            (unsigned)q.session, value[0], value[1], value[2], value[3],
-           bb_slot_prov_ready[slot] ? "sent again with it" : "phase 2 in 4 s");
-    if (bb_slot_prov_ready[slot]) bb_activation_indicate(true);
+           bb_slot_prov_ready[slot] ? "re-sent with it" : "after the 4 s delay");
     return;
   }
 }
@@ -1171,8 +1185,6 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     if (n) bb_push(channel, bb_out, n);
     bb_act_known = 1; bb_act_channel = (uint8_t)channel; bb_act_cid = r.cid;
     bb_activation_indicate(false);
-    if ((bb_iccid_known[0] && bb_slot_prov_ready[0]) || (bb_iccid_known[1] && bb_slot_prov_ready[1]))
-      bb_activation_indicate(true);
     if (bb_activations++ < 4)
       BB_LOG("activation register answered, state activated, slot1 ICCID %s IMSI %s, slot2 ICCID %s IMSI %s\n",
              bb_iccid_known[0] ? "included" : "not read", bb_imsi_known[0] ? "included" : "not read",

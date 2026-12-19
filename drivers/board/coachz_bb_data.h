@@ -258,8 +258,10 @@ static inline int cbd_answer(struct cbd_setup *s, uint32_t service, const uint8_
  * The first indication after ActivationRegister carries only the base activation and the DSDS capability TLVs (0x01, 0x53,
  * 0x54, 0x56, 0x57, 0x58, 0x59, 0x15): on iOS 27 CommCenter's 0xb00c handler checks ActivationInfo before it moves the baseband
  * to activated, and 0x4f/0x50/0x51 sent before that are dropped and later 0xb00c updates ignored ("Not handling service
- * provisioned change"). Once a slot's ICCID is known (and 4 s have passed, or it registered) the indication with 0x4f=2,
- * 0x50=3 for slot one, 0x51=3 for slot two and 0x42/0x43/0x46/0x47 follows.
+ * provisioned change"). The card provisioning queued for after activation then carries the stale kUnknown and CommCenter
+ * logs "Baseband activation result is unexpected!" and puts the provisioned state back to kUnknown. So the second indication
+ * (0x4f=2, 0x50=3 for slot one, 0x51=3 for slot two and 0x42/0x43/0x46/0x47) goes out only 4 s after the first one, never in
+ * the same batch.
  *
  * TLV 0x56 and 0x57 (Slot1IsAccepted, Slot2IsAccepted, one byte, nonzero true) are the activation's verdict on each slot's SIM, the
  * SIM lock. While slot one is not accepted CommCenter logs "Baseband activation result is unexpected!" and "BB activated, but there
