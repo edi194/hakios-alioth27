@@ -163,7 +163,11 @@ gpsd's device was not seen in this run (no `#hkgnss` line): locationd did not st
 not get to log. The locationd -> gpsd -> kernel path is the next layer after the receiver.
 
 Later indoor runs: the engine listed 21 to 50 satellites in view, every signal 0 dB-Hz, and no
-fix. The list is the almanac's (or XTRA's); a zero SNR means that nothing was heard. That is what
+fix. With the modem online (the driver now asks for mode 0 when `mdm_loc=1`, and that run set it)
+48 satellites were listed at the start, 21 later, XTRA 48,510 bytes in 48 parts given at 16.9 s,
+the network time at 17.9 s -- and still 0 dB-Hz, 0 tracked, no fix. A run that tracked one
+satellite at 26-27 dB-Hz was online too: the mode decides what the engine reports, the signal is
+the RF path and the place. The list is the almanac's (or XTRA's); a zero SNR means that nothing was heard. That is what
 an indoor test away from a window gives, and no software setting makes a signal: the levers left
 are a place with the sky in view, the full 240 s (or `mdm_listen=86400`, as the reference port's
 line had it), the modem online (`mdm_opmode=0`, now the default for a GNSS session: in low power
@@ -195,3 +199,13 @@ works with no modem fix. The position is never printed, as the kernel driver nev
 - XTRA's validity is unknown on alioth (the interface says nothing of it): `xtra_fetch` fetches
   when the session asks and stays quiet for six hours after a give.
 
+Where that leaves it: the software side is done as far as the phone's own GNSS is reachable
+without a signal -- the session, XTRA, the time, the seed path, the fix filter and gpsd's device.
+What is left is not code:
+
+- a place with the sky in view, or a window. The reference port (iOS 16.5, this phone) needed
+  716 s for its first fix indoors with no help, and 41-63 s with everything (XTRA, time AND a
+  Wi-Fi seed);
+- a position seed, which only Wi-Fi positioning gives (locationd gave none: 0 seeds);
+- the antenna: it is the phone's own, the one Android uses, so checking it is an Android GPS test
+  outdoors, not HakiOS work -- the port has no RF test interface.
