@@ -1101,9 +1101,9 @@ alioth_mhi_report_channels(struct alioth_mhi *host)
 		if (!c->open) {
 			continue;
 		}
-		say(host, "MHI: channel %u dir %u slot %u", c->number, c->direction, c->slot);
-		say(host, "MHI:   elements %u ring wp/rp %llx/%llx", c->ring.elements, c->ring.wp, c->ring.rp);
-		say(host, "MHI:   done %u failed %u db %u", c->done, c->failed, c->db_mode ? 1 : 0);
+		say(host, "MHI: channel, dir, slot", c->number, c->direction, c->slot);
+		say(host, "MHI:   elements, ring wp, rp", c->ring.elements, c->ring.wp, c->ring.rp);
+		say(host, "MHI:   done, failed, db", c->done, c->failed, c->db_mode ? 1 : 0);
 	}
 }
 
