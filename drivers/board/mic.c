@@ -1867,7 +1867,7 @@ static uint32_t mic_secs = 10;
 static bool
 listen(bool for_darwin)
 {
-	uint32_t run[3] = { 0, 0, 0 }, frames = 0, samples_got = 0, seconds = 0, peak = 0, periods = 0, empty = 0;
+	uint32_t run[3] = { 0, 0, 0 }, frames = 0, samples_got = 0, seconds = 0, peak = 0, periods = 0, empty = 0, untouched = 0;
 	int64_t sum = 0;
 	uint64_t squares = 0, ch_squares[2] = { 0, 0 };
 	uint32_t ch_samples[2] = { 0, 0 };
@@ -1879,6 +1879,19 @@ listen(bool for_darwin)
 
 	read_ready = 0;
 	reads_done = read_errors = 0;
+	/*
+	 * What the DSP leaves in the periods is told from what was there: each period filled with a
+	 * pattern of its own and written out to memory, so that a period the DSP did not write still
+	 * holds it (a cache invalidate then reads memory, not the pattern's own cache lines).
+	 */
+	for (unsigned p = 0; p < MIC_PERIODS; p++) {
+		int16_t *samples = (int16_t *)(mic_memory + 4096 * p);
+
+		for (unsigned i = 0; i < MIC_PERIOD_FRAMES * MIC_CHANNELS; i++) {
+			samples[i] = (int16_t)(0x5a5a + p);
+		}
+	}
+	hakios_cache_clean((uintptr_t)mic_memory, (uintptr_t)mic_memory + MIC_PERIODS * 4096);
 	answered = hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_SESSION_CMD_RUN_V2, run, sizeof(run), APR_WAIT_MS, &answer);
 	if (!answered || answer.opcode != APR_BASIC_RSP_RESULT || answer.words[1] != 0) {
 		not_done("the session, run", answered, &answer, answer.words[1]);
@@ -1957,6 +1970,10 @@ listen(bool for_darwin)
 			hakios_cache_invalidate((uintptr_t)samples, (uintptr_t)samples + MIC_PERIOD_BYTES * MIC_CHANNELS);
 			got = got > MIC_PERIOD_FRAMES * MIC_CHANNELS ? MIC_PERIOD_FRAMES * MIC_CHANNELS : got;
 			empty += got == 0;
+			if (got > 0 && (uint16_t)samples[0] == (uint16_t)(0x5a5a + next) &&
+			    (uint16_t)samples[got / 2 - 1] == (uint16_t)(0x5a5a + next)) {
+				untouched++;           /* the DSP did not write this period: the pattern is still there */
+			}
 			if (got > 0) {
 				heard_ms = elapsed_ms;
 			}
@@ -2021,6 +2038,9 @@ listen(bool for_darwin)
 				    "reads %u, errors %u%s%s\n", seconds, frames, periods, empty, db10 / 10, db10 < 0 ? -db10 % 10 : db10 % 10,
 				    rms, peak, sum / (int64_t)samples_got, reads_done, read_errors, unmuted ? "" : " (muted)",
 				    settled ? "" : " (settling)");
+				if (untouched > 0) {
+					say("mic:   %u of the periods still held the pattern: the DSP did not write them\n", untouched);
+				}
 				if (MIC_CHANNELS == 2) {
 					say("mic:   channel 0: rms %u, channel 1: rms %u\n", rms_of(ch_squares[0], ch_samples[0]),
 					    rms_of(ch_squares[1], ch_samples[1]));
@@ -2046,7 +2066,7 @@ listen(bool for_darwin)
 				say("mic: the scan: second %u was the master's DP1 sample interval %u; it is %u now\n", seconds,
 				    (next_si + 15) % 16, next_si);
 			}
-			frames = samples_got = periods = empty = peak = 0;
+			frames = samples_got = periods = empty = untouched = peak = 0;
 			sum = 0;
 			squares = 0;
 		}
