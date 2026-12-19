@@ -104,8 +104,13 @@ static void voice_nas(const uint8_t *p, uint32_t n)
     } else if (message == 0x24 && p[0] != 0) {
         v = cbd_find(p, n, 0x01, &len);
         if (!v || len < 5u || len != 5u + v[4]) return;
+        static int said_reg = -1;
         nas_obs.serving_reg = v[0];
         if (v[4] > 0) nas_obs.serving_rat = v[5];
+        if (nas_obs.serving_reg != said_reg) {
+            said_reg = nas_obs.serving_reg;
+            VOICE_LOG("NAS registration now %d: CS-attach %u PS-attach %u (%u RATs)\n", v[0], v[1], v[2], v[4]);
+        }
         if (voice.enabled) {
             VOICE_LOG("NAS serving reg %u CS-attach %u PS-attach %u network %u RAT-count %u\n",
                 v[0], v[1], v[2], v[3], v[4]);
