@@ -1097,6 +1097,47 @@ container_dealloc(id self, SEL selector)
     }
 }
 
+/*
+ * The camera source node's outputs, and the stream output IDs it maps them
+ * from, before it becomes live: the four the preview pipeline takes (preview,
+ * raw preview, hue map, still image by port type) are looked up from these.
+ */
+static void (*original_prepare_live)(id, SEL);
+
+static void
+dump_node_outputs(id self)
+{
+    for (Class cls = object_getClass(self); cls != Nil; cls = class_getSuperclass(cls)) {
+        unsigned count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+
+        for (unsigned i = 0; i < count; i++) {
+            const char *name = ivar_getName(ivars[i]);
+
+            if (name == NULL || (strstr(name, "Output") == NULL && strstr(name, "StreamOutputID") == NULL &&
+                strstr(name, "PortType") == NULL)) {
+                continue;
+            }
+            if (strcmp(ivar_getTypeEncoding(ivars[i]), "@") != 0) {
+                continue;
+            }
+            id value = object_getIvar(self, ivars[i]);
+
+            say("hakios: cameracaptured: source node %s = %s %s\n", name, value != NULL ? object_getClassName(value) : "nil",
+                object_text(value));
+        }
+        free(ivars);
+    }
+}
+
+static void
+prepare_live(id self, SEL selector)
+{
+    original_prepare_live(self, selector);
+    say("hakios: cameracaptured: the source node is prepared to become live\n");
+    dump_node_outputs(self);
+}
+
 static void
 camera_init(void)
 {
@@ -1194,6 +1235,10 @@ camera_init(void)
 
         if (replace("FigCaptureSourceStreamsContainer", "dealloc", "v@:", (IMP)container_dealloc, &was)) {
             original_container_dealloc = (void (*)(id, SEL))was;
+        }
+        if (replace("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", "v@:",
+            (IMP)prepare_live, &was)) {
+            original_prepare_live = (void (*)(id, SEL))was;
         }
         bool bid = replace_class_now("NSBundle", "bundleWithIdentifier:", "@@:@", (IMP)bundle_with_identifier,
             (IMP *)&original_bundle_with_identifier);
