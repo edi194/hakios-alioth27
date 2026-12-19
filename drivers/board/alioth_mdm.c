@@ -892,6 +892,16 @@ smmu_up(void)
 	bool ok;
 
 	lck_mtx_lock(&hakios_smmu_lock);
+	{
+		/* mdm_window_skip_mb=N (diagnosis): the first bring-up starts handing out the window at N MB,
+		 * to tell an X55 that dies on a low address from one that dies on the first open at all. */
+		uint32_t skip_mb = 0;
+
+		if (window_next == 0 && PE_parse_boot_argn("mdm_window_skip_mb", &skip_mb, sizeof(skip_mb)) && skip_mb != 0) {
+			window_next = (uint64_t)skip_mb << 20;
+			say("mdm: 4: the window starts at %u MB (mdm_window_skip_mb)\n", skip_mb);
+		}
+	}
 	ok = smmu_find();
 	if (ok && tables == 0) {
 		ok = kmem_alloc(kernel_map, &tables, (2 + MDM_THIRDS) * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) ==

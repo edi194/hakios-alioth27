@@ -901,15 +901,19 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 	set64(context, 9, c->ring.dma.address);
 	c->open = true;
 	write_barrier();
+	say(host, "MHI: starting channel, direction, event", number, direction, event_ring);
 	/* as Linux: started empty, the buffers for the device's bytes given after */
 	if ((error = command(host, TYPE_START_CHANNEL, number)) != 0) {
+		say(host, "MHI: channel START failed, command code, error", number, (uint32_t)host->command_code, (uint32_t)error);
 		c->open = false;
 		return error;
 	}
+	say(host, "MHI: channel START taken, command code, elements", number, (uint32_t)host->command_code, elements);
 	if (direction == ALIOTH_MHI_FROM_DEVICE) {
 		while (ring_room(&c->ring) > 0) {
 			post_buffer(c);
 		}
+		say(host, "MHI: RX buffers posted, ring wp, elements", number, (uint32_t)c->ring.wp, elements);
 		channel_doorbell(host, c);
 	}
 	say(host, "MHI: channel open: number, direction, elements", number, direction, elements);
