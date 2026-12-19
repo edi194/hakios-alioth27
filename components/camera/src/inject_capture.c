@@ -1200,6 +1200,61 @@ attributes_port_type(id self, SEL selector)
     return (id)type;
 }
 
+/*
+ * The objects of the loop that decides still image outputs: the preview
+ * pipeline's secondary preview output, and the source configurations of the
+ * parsed sink configurations (their source IDs). Said as they are asked.
+ */
+struct getter_hook {
+    SEL selector;
+    IMP original;
+};
+static struct getter_hook getter_hooks[16];
+static unsigned getter_hook_count;
+
+static id
+getter_asked(id self, SEL selector)
+{
+    IMP original = NULL;
+    id value;
+
+    for (unsigned i = 0; i < getter_hook_count; i++) {
+        if (getter_hooks[i].selector == selector) {
+            original = getter_hooks[i].original;
+        }
+    }
+    value = original != NULL ? ((id (*)(id, SEL))original)(self, selector) : NULL;
+    say("hakios: cameracaptured: %s -%s = %s %s\n", object_getClassName(self), sel_getName(selector),
+        value != NULL ? object_getClassName(value) : "nil", object_text(value));
+    return value;
+}
+
+static unsigned
+hook_named_getters(void)
+{
+    static const struct { const char *class_name, *selector; } list[] = {
+        { "FigCapturePreviewSinkPipeline", "secondaryPreviewSinkOutput" },
+        { "FigCaptureSourceConfiguration", "sourceID" },
+        { "FigCaptureSessionParsedVideoDataSinkConfiguration", "cameraConfiguration" },
+    };
+    unsigned hooked = 0;
+
+    for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+        Class cls = objc_getClass(list[i].class_name);
+        Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(list[i].selector)) : NULL;
+
+        if (!types_are(m, "@@:") || getter_hook_count >= sizeof(getter_hooks) / sizeof(getter_hooks[0])) {
+            say("hakios: cameracaptured: no -[%s %s] to watch\n", list[i].class_name, list[i].selector);
+            continue;
+        }
+        getter_hooks[getter_hook_count].selector = method_getName(m);
+        getter_hooks[getter_hook_count].original = method_setImplementation(m, (IMP)getter_asked);
+        getter_hook_count++;
+        hooked++;
+    }
+    return hooked;
+}
+
 static void
 camera_init(void)
 {
@@ -1306,6 +1361,7 @@ camera_init(void)
             original_container_dealloc = (void (*)(id, SEL))was;
         }
         say("hakios: cameracaptured: the source node hooks %u\n", hook_output_getters());
+        say("hakios: cameracaptured: the getter hooks %u\n", hook_named_getters());
         bool bid = replace_class_now("NSBundle", "bundleWithIdentifier:", "@@:@", (IMP)bundle_with_identifier,
             (IMP *)&original_bundle_with_identifier);
         char model[64] = "";
