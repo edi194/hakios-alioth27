@@ -545,8 +545,16 @@ codec_supplies(void)
 	uint32_t addresses[6], values[6];
 	unsigned n = 0;
 	const char *problem;
+	static vm_offset_t rsc;         /* the sequencer, mapped (it is registers: a physical address faults) */
 
 	step("the codec's supplies (S4A and BOB, as Android switches them)");
+	if (rsc == 0) {
+		rsc = ml_io_map(hakios_board()->rpmh.rsc, 0x10000);
+	}
+	if (rsc == 0) {
+		say("mic: the RPMh sequencer at %#x cannot be mapped\n", hakios_board()->rpmh.rsc);
+		return false;
+	}
 	for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
 		uint32_t base = supply_resource(wanted[i].name);
 
@@ -565,7 +573,7 @@ codec_supplies(void)
 	if (n == 0) {
 		return false;
 	}
-	problem = hakios_rpmh_send_shared(hakios_board()->rpmh.rsc, hakios_board()->rpmh.tcs_offset, addresses, values, n, false);
+	problem = hakios_rpmh_send_shared(rsc, hakios_board()->rpmh.tcs_offset, addresses, values, n, false);
 	say("mic: the supplies asked for (%u writes): %s\n", n, problem ? problem : "RPMh said done");
 	return problem == NULL;
 }
