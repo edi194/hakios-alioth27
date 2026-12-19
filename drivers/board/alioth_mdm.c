@@ -4656,9 +4656,10 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 	if (!iphw_open) {
 		/* mdm_iphw_rx_first=1 and mdm_iphw_elements=N (diagnosis): the order and the ring size of the
 		 * IP_HW0 channels, the two other things that could make the first RX START fail. */
-		uint32_t rx_first = 0, elements = IPHW_ELEMENTS;
+		uint32_t rx_first = 0, elements = IPHW_ELEMENTS, gap_ms = 0;
 
 		(void)PE_parse_boot_argn("mdm_iphw_rx_first", &rx_first, sizeof(rx_first));
+		(void)PE_parse_boot_argn("mdm_iphw_gap_ms", &gap_ms, sizeof(gap_ms));
 		if (PE_parse_boot_argn("mdm_iphw_elements", &elements, sizeof(elements))) {
 			elements = elements < 2 ? 2 : elements > 1024 ? 1024 : elements;
 		}
@@ -4675,6 +4676,15 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 			const bool rx = (pass == 0) == (rx_first != 0);
 
 			if (rx && !iphw_rx_open) {
+				/* mdm_iphw_gap_ms=N (diagnosis): time between the TX and the RX START, the device
+				 * given the chance to settle after the first one. */
+				if (iphw_tx_open && gap_ms) {
+					say("mdm: cc: waiting %u ms between IP_HW0 TX and RX (mdm_iphw_gap_ms)\n", gap_ms);
+					for (uint32_t waited = 0; waited < gap_ms; waited += 100) {
+						(void)cc_service_drain(NULL);
+						delay_for_interval(100, NSEC_PER_MSEC);
+					}
+				}
 				alioth_mhi_report_state(&mhi);
 				err = alioth_mhi_open(&mhi, IPHW_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPHW_RX_ER, elements,
 				    IPHW_PACKET, iphw_received, NULL);
