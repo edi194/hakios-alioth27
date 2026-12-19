@@ -1047,25 +1047,18 @@ static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibr
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 
 /*
- * The codec's DP1 prepared, as Linux's SoundWire core does it (simple_ch_prep_sm): the port's status says
- * when it is ready, and is given up on after 100 ms.
+ * The codec's DP1 prepare status, read only: the WCD938x prepares its ports itself (simple_ch_prep_sm
+ * in Linux's SoundWire core, which for such a slave writes no PREPARECTRL and waits for nothing).
+ * On the phone the status reads 0; nothing waits for it.
  */
-static bool
-codec_port_prepare(void)
+static void
+codec_port_prepare_state(void)
 {
 	uint8_t status = 0;
 
-	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_PREPARE_CTRL(0), 0x01, write_id);
-	for (int waited = 0; waited < 200; waited++) {
-		if (swr_read(codec_device, SWRS_DP_PREPARE_STATUS(0), &status) && (status & 0x01) == 0x01) {
-			note("mic: the codec's DP1 is prepared (%d ms)\n", waited / 2);
-			return true;
-		}
-		spin_us(500);
+	if (swr_read(codec_device, SWRS_DP_PREPARE_STATUS(0), &status)) {
+		note("mic: the codec's DP1 prepare status: %#x (simple_ch_prep_sm: nothing waits for it)\n", status);
 	}
-	say("mic: the codec's DP1 is NOT prepared after 100 ms (status %#x)\n", status);
-	return false;
 }
 
 static bool
@@ -1078,10 +1071,7 @@ port_config(uint8_t bank, bool first)
 		uint8_t found = 0;
 
 		to_all(SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(bank), 0x01);
-		/* the port prepared first, as the core does: its registers take what is written once it is ready */
-		if (!codec_port_prepare()) {
-			return false;
-		}
+		codec_port_prepare_state();
 		/*
 		 * The port's word length: 16 bits -- the field is bits - 1, as Linux's SoundWire core writes it
 		 * (SDW_DPN_BLOCKCTRL1_WDLEN). It is not a banked register, so once. Left at reset it is 0: one bit
@@ -1617,10 +1607,15 @@ dsp_path_on(void)
 static bool
 dsp_port_on(void)
 {
+	/*
+	 * The port's one channel is channel 0: ADC1 comes out of the codec on DP1 channel 0 (BIT(0) of
+	 * wcd938x's TX port map) and the SoundWire port is enabled on channel 0 at both ends, so the AFE's
+	 * channel is the same 0 -- a mask of 1 << 1 would read a channel nothing is sent on.
+	 */
 	struct {
 		uint32_t version, rate;
 		uint16_t bits, format, channels, mask;
-	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, 1u << 1 };
+	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, 1u << 0 };
 	uint16_t start[2] = { MIC_PORT, 0 };
 
 	step("the port's format (TX_CDC_DMA_TX_3)");
