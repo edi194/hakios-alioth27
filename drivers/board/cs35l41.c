@@ -8,6 +8,9 @@
  *
  * The register protocol is 32-bit big-endian: the register address is written, then four bytes of
  * data are read back (Documentation/alioth-speaker.md, include/board/cs35l41.h).
+ *
+ * sound.c asks for it again once the MI2S port runs (hakios_cs35l41_probe): the amplifiers' bit clock
+ * is their master clock, and without it they do not answer on I2C.
  */
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -94,6 +97,38 @@ read32(uint8_t address, uint32_t reg, uint32_t *value)
 	return answered;
 }
 
+/* each amplifier's chip ID and revision, said; `when` goes before it ("after the boost enable, ") */
+static void
+probe_amps(const char *when)
+{
+	const struct hakios_board *board = hakios_board();
+
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = board->cs35l41.address[i];
+		uint32_t id = 0, revision = 0;
+		bool answered = false;
+
+		for (unsigned attempt = 0; attempt < 3 && !answered; attempt++) {
+			answered = read32(address, CS35L41_DEVID_REG, &id);
+			if (!answered) {
+				wait_ms(20);
+			}
+		}
+		if (!answered) {
+			say("cs35l41: %sthe amplifier %#x did not answer (three tries): it may be unpowered, or held in reset\n", when,
+			    address);
+			continue;
+		}
+		if (!read32(address, CS35L41_REVID_REG, &revision)) {
+			say("cs35l41: %sthe amplifier %#x answered with ID %#x, but not its revision\n", when, address, id);
+			continue;
+		}
+		say("cs35l41: %sthe amplifier %#x: chip ID %#x%s, revision %#x%s\n", when, address, id,
+		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
+		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
+	}
+}
+
 void
 hakios_cs35l41_init(void)
 {
@@ -117,29 +152,7 @@ hakios_cs35l41_init(void)
 	say("cs35l41: probe: I2C on gpio%u/%u, shared reset gpio%u; amplifiers %#x and %#x\n", bus.sda, bus.scl,
 	    board->cs35l41.reset, board->cs35l41.address[0], board->cs35l41.address[1]);
 	reset_release();
-	for (unsigned i = 0; i < 2; i++) {
-		uint8_t address = board->cs35l41.address[i];
-		uint32_t id = 0, revision = 0;
-		bool answered = false;
-
-		for (unsigned attempt = 0; attempt < 3 && !answered; attempt++) {
-			answered = read32(address, CS35L41_DEVID_REG, &id);
-			if (!answered) {
-				wait_ms(20);
-			}
-		}
-		if (!answered) {
-			say("cs35l41: the amplifier %#x did not answer (three tries): it may be unpowered, or held in reset\n", address);
-			continue;
-		}
-		if (!read32(address, CS35L41_REVID_REG, &revision)) {
-			say("cs35l41: the amplifier %#x answered with ID %#x, but not its revision\n", address, id);
-			continue;
-		}
-		say("cs35l41: the amplifier %#x: chip ID %#x%s, revision %#x%s\n", address, id,
-		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
-		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
-	}
+	probe_amps("");
 	for (unsigned i = 0; i < board->cs35l41.enable_count; i++) {
 		uint8_t pin = board->cs35l41.enables[i];
 
@@ -204,28 +217,78 @@ hakios_cs35l41_init(void)
 	}
 	/* the amplifiers again, now that their boost enable is high */
 	wait_ms(10);
-	for (unsigned i = 0; i < 2; i++) {
-		uint8_t address = board->cs35l41.address[i];
-		uint32_t id = 0, revision = 0;
-		bool answered = false;
-
-		for (unsigned attempt = 0; attempt < 3 && !answered; attempt++) {
-			answered = read32(address, CS35L41_DEVID_REG, &id);
-			if (!answered) {
-				wait_ms(20);
-			}
-		}
-		if (!answered) {
-			say("cs35l41: after the boost enable, the amplifier %#x did not answer (three tries)\n", address);
-			continue;
-		}
-		if (!read32(address, CS35L41_REVID_REG, &revision)) {
-			say("cs35l41: after the boost enable, %#x answered ID %#x but no revision\n", address, id);
-			continue;
-		}
-		say("cs35l41: after the boost enable, the amplifier %#x: chip ID %#x%s, revision %#x%s\n", address, id,
-		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
-		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
-	}
+	probe_amps("after the boost enable, ");
 	reset_restore();
+}
+
+/* PM8150B GPIO5, the vdd_boost_vreg enable (SPMI slave 2, peripheral 0x2c5): output, high. The first probe
+ * sets it; this asks again, in case the probe after the MI2S start ran first. */
+static void
+boost_on(void)
+{
+	struct hakios_spmi arb;
+	int boost = -1;
+
+	if (!hakios_spmi_map(&arb)) {
+		say("cs35l41: no SPMI arbiter (spmi { }): the boost enable is not looked at\n");
+		return;
+	}
+	for (uint32_t n = 0; n < arb.channels; n++) {
+		uint32_t map = hakios_spmi_channel_map(&arb, n);
+
+		if (map != 0 && SPMI_ID_OF(map) == 0x2c5) {
+			boost = (int)n;
+			break;
+		}
+	}
+	if (boost < 0) {
+		say("cs35l41: no SPMI channel for PM8150B GPIO5: the boost enable is not looked at\n");
+		return;
+	}
+	{
+		vm_offset_t obs = hakios_spmi_observer(&arb, (uint32_t)boost), write = hakios_spmi_map_write(&arb, (uint32_t)boost);
+		uint8_t b40 = 0, b44 = 0, a40 = 0, a44 = 0;
+		const char *w40 = "no write channel", *w44 = "no write channel";
+
+		hakios_spmi_lock();
+		(void)hakios_spmi_read(obs, 0x40, &b40, 1);
+		(void)hakios_spmi_read(obs, 0x44, &b44, 1);
+		if (write != 0) {
+			w40 = hakios_spmi_write(write, 0x40, 0x1);
+			w44 = hakios_spmi_write(write, 0x44, 0x80);
+		}
+		(void)hakios_spmi_read(obs, 0x40, &a40, 1);
+		(void)hakios_spmi_read(obs, 0x44, &a44, 1);
+		hakios_spmi_unlock();
+		say("cs35l41: PM8150B GPIO5 (channel %d): was 0x40 %#x 0x44 %#x; writes %s/%s; now 0x40 %#x 0x44 %#x\n",
+		    boost, b40, b44, w40 ? w40 : "ok", w44 ? w44 : "ok", a40, a44);
+	}
+}
+
+/*
+ * The amplifiers again, once the sound's MI2S port runs (sound.c calls this after afe_on()): their bit
+ * clock is what they lock to, and without it they do not answer on I2C. The reset is released and left
+ * released (they play from here on), and the boost enable is asked for again.
+ */
+void
+hakios_cs35l41_probe(void)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("cs35l41", &on, sizeof(on)) || on == 0) {
+		return;
+	}
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41) || board->pins.tlmm == 0) {
+		return;
+	}
+	if (tlmm == 0) {
+		tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
+	}
+	bus.sda = board->cs35l41.sda;
+	bus.scl = board->cs35l41.scl;
+	say("cs35l41: the MI2S port runs: probing the amplifiers again, with their bit clock\n");
+	boost_on();
+	reset_release();
+	probe_amps("with the bit clock, ");
 }

@@ -1512,6 +1512,10 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	sleep_ms(20);
 	say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
 	    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		/* the amplifiers' master clock is this bit clock: without it they do not answer on I2C */
+		hakios_cs35l41_probe();
+	}
 	if (level == 1) {
 		/* (the run's end waits for this under sound_lock: it is not held past it) */
 		for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {

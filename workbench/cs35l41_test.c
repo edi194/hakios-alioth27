@@ -11,8 +11,13 @@ static int failures;
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc < 2) {
+		/* the workbench's convention: no argument lists the scenarios, one runs it */
+		printf("volume_encoding\n");
+		return 0;
+	}
 	CHECK(cs35l41_volume_code(0) == 0x0004u, "0 dB: %#x", cs35l41_volume_code(0));
 	CHECK(cs35l41_volume_code(CS35L41_VOLUME_MAX_ATTENUATION) == 0x2684u, "the lowest level: %#x",
 	    cs35l41_volume_code(CS35L41_VOLUME_MAX_ATTENUATION));
