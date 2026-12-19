@@ -166,8 +166,9 @@ Later indoor runs: the engine listed 21 to 50 satellites in view, every signal 0
 fix. The list is the almanac's (or XTRA's); a zero SNR means that nothing was heard. That is what
 an indoor test away from a window gives, and no software setting makes a signal: the levers left
 are a place with the sky in view, the full 240 s (or `mdm_listen=86400`, as the reference port's
-line had it), `mdm_opmode=0` (online; the reference port's line used it, our session ran in the
-default low power mode), a seed position from Wi-Fi, and the network time above. SUPL/AGPS would
+line had it), the modem online (`mdm_opmode=0`, now the default for a GNSS session: in low power
+the engine reported no satellite at all; the reference port's line used 0 too), a seed position
+from Wi-Fi, and the network time above. SUPL/AGPS would
 need a SUPL server and ASN.1 in the device (its SUPL methods answer "not supported"), and NMEA
 would only show what the engine has, not get a fix.
 

@@ -4956,7 +4956,13 @@ step_qrtr(void)
 		uint32_t want = 0;
 
 		loc.wanted = PE_parse_boot_argn("mdm_loc", &want, sizeof(want)) && want != 0;
-		loc.opmode_wanted = 1;                          /* low power (airplane): GNSS on, cellular radio off */
+		/*
+		 * Online for a GNSS session, low power otherwise: with the modem in low power (1) the engine
+		 * reported no satellite at all (0 in view, 0 dB-Hz; 2026-12-19), while every run that was online
+		 * (mdm_cc=1, or the iOS 16.5 port's mdm_opmode=0) reported 21 to 50 in view. An explicit
+		 * mdm_opmode wins.
+		 */
+		loc.opmode_wanted = loc.wanted ? 0 : 1;
 		(void)PE_parse_boot_argn("mdm_opmode", &loc.opmode_wanted, sizeof(loc.opmode_wanted));
 		{
 			uint32_t time_arg = 0;
