@@ -986,6 +986,34 @@ dictionary_url(id self, SEL selector, id url)
 	return original_dictionary_url(self, selector, mine != NULL ? (id)mine : url);
 }
 
+/*
+ * The preview sink pipeline's video thumbnail output: nil where the graph
+ * builds a thumbnail pipeline from it, which then asserts "Output can't be
+ * nil". Said, with the other outputs the pipeline has, to see what is there.
+ */
+static id (*original_thumbnail_output)(id, SEL);
+
+static id
+thumbnail_output(id self, SEL selector)
+{
+	id output = original_thumbnail_output(self, selector);
+	static const char *const others[] = { "videoOutput", "previewOutput", "stillImageOutput", "metadataOutput" };
+
+	say("hakios: cameracaptured: preview pipeline videoThumbnailSinkOutput %s\n", output != NULL ? "set" : "nil");
+	if (output == NULL) {
+		for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+			SEL other = sel_registerName(others[i]);
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), other)) {
+				id value = ((id (*)(id, SEL))objc_msgSend)(self, other);
+
+				say("hakios: cameracaptured:   %s %s\n", others[i], value != NULL ? "set" : "nil");
+			}
+		}
+	}
+	return output;
+}
+
 static void
 camera_init(void)
 {
@@ -1042,6 +1070,13 @@ camera_init(void)
 	}
 	hook_source_registration();
 	hook_source_manager();
+	{
+		IMP was;
+
+		if (replace("FigCapturePreviewSinkPipeline", "videoThumbnailSinkOutput", "@@:", (IMP)thumbnail_output, &was)) {
+			original_thumbnail_output = (id (*)(id, SEL))was;
+		}
+	}
 	{
 		IMP was;
 		bool b2 = replace("NSBundle", "URLForResource:withExtension:", "@@:@@", (IMP)bundle_url2, &was);
