@@ -458,10 +458,24 @@ scroll_pages(double pages)
 }
 
 static void
+plan_log(NSString *format, ...)
+{
+	va_list args;
+	NSString *message;
+
+	va_start(args, format);
+	message = [[NSString alloc] initWithFormat:format arguments:args];
+	va_end(args);
+	say("ui-plan: %s\n", message.UTF8String);
+	NSLog(@"ui-plan: %@", message);
+}
+
+static void
 run_plan(void)
 {
 	const char *name = boot_arg_str("ui_plan");
 	NSString *path, *plan;
+	unsigned number = 0;
 
 	if (name[0] == '\0') {
 		return;
@@ -469,23 +483,28 @@ run_plan(void)
 	path = [@"/hakios/etc/" stringByAppendingString:@(name)];
 	plan = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
 	if (plan == nil) {
-		say("ui-plan: no %s\n", [path UTF8String]);
+		plan_log(@"no %s", [path UTF8String]);
 		return;
 	}
-	say("ui-plan: running %s\n", [path UTF8String]);
+	plan_log(@"running %s", [path UTF8String]);
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		for (NSString *raw in [plan componentsSeparatedByString:@"\n"]) {
 			NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 			NSArray<NSString *> *words;
 			NSString *command;
 
+			number++;
 			if ([line length] == 0 || [line hasPrefix:@"#"]) {
 				continue;
 			}
+			plan_log(@"line %u: %@", number, line);
 			words = [line componentsSeparatedByString:@" "];
 			command = words[0];
 			if ([command isEqualToString:@"wait"]) {
-				sleep((unsigned)atoi([words.lastObject UTF8String]));
+				unsigned seconds = (unsigned)atoi([words.lastObject UTF8String]);
+
+				plan_log(@"wait %u", seconds);
+				sleep(seconds);
 				continue;
 			}
 			dispatch_sync(dispatch_get_main_queue(), ^{
@@ -497,10 +516,12 @@ run_plan(void)
 					tap_at(atof([words[1] UTF8String]), atof([words[2] UTF8String]));
 				} else if ([command isEqualToString:@"scroll"]) {
 					scroll_pages([words count] > 1 ? atof([words[1] UTF8String]) : 1);
+				} else {
+					plan_log(@"unknown command: %@", command);
 				}
 			});
 		}
-		say("ui-plan: done\n");
+		plan_log(@"done");
 	});
 }
 
@@ -601,11 +622,19 @@ xpc_sync(id self, SEL cmd, id handler)
 		}
 	}
 	/* The wait is in the proxy's making, before any message: a failed connection is what a
-	 * caller has to handle anyway, so the plan daemon's is failed here on purpose, with an error. */
+	 * caller has to handle anyway, so the plan daemon's is failed here on purpose, with an error
+	 * -- unless ui_stub_cpd=0 asks for the real one. */
 	if ([name isEqualToString:@"com.apple.CellularPlanDaemon.xpc"] && handler != nil) {
-		say("ui-xpc: stub for %s: no plans\n", name.UTF8String);
-		((void (^)(id))handler)([NSError errorWithDomain:@"com.hakios.ui" code:4097 userInfo:nil]);
-		return nil;
+		static int said;
+
+		if (boot_arg("ui_stub_cpd", 1) != 0) {
+			say("ui-xpc: stub for %s: no plans\n", name.UTF8String);
+			((void (^)(id))handler)([NSError errorWithDomain:@"com.hakios.ui" code:4097 userInfo:nil]);
+			return nil;
+		}
+		if (said++ == 0) {
+			say("ui-xpc: the plan daemon is not stubbed (ui_stub_cpd=0)\n");
+		}
 	}
 	proxy = xpc_orig_sync(self, cmd, handler);
 	proxy_watch(proxy, name);
