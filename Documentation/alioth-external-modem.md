@@ -178,4 +178,9 @@ and last 1 MB).
   bridge came live again and WDS was served again. One such Start was answered with QMI error 3
   after about 7.4 s, i.e. after the restart decision: the 5 s threshold is a trade-off. Next to try:
   recycle the WDS client after a Stop instead of restarting the modem.
+- Dual SIM: the X55's UIM reports both slots and iOS makes a subscription for each (`dualsim=1` runs the
+  personality shim; `sim_single=1` forces one). NAS clients are kept on wire ports per subscription (their
+  Bind Subscription; 0 is the primary), and WDS clients bind 1 or 2. Data is DSDS -- one line at a time -- and
+  a Stop/Start switch is what the X55's WDS has hung on; the bridge detects and restarts it. A line whose SIM
+  is inactive must not be expected to register.
 - The first IP_HW0 RX START of a cold boot takes the endpoint away (`MHISTATUS` all ones) and the same open works after a modem restart. Ruled out as its cause on the phone (2026-12-19): the window's low addresses, a 2 s delay before IP_HW0, ring sizes of 32 or 128, RX 101 before TX 100 (that fails every time), a 500 ms gap between the two STARTs, arming the HW event rings after the channels (that fails every time), and a second power-on sequence. The restart after the fault is the recovery; `mdm_auto_restart_ms` is how long it waits before it (1000 by default since 2026-12-19, measured stable on the phone; 4000 is the old value).
