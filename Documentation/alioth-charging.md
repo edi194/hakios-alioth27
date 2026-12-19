@@ -57,6 +57,21 @@ So under HakiOS the phone charges at 5 V with at most 1.5 A of input (`~7.5 W`),
 tapering at high charge, exactly as the firmware leaves it. There is no PD contract
 and the charge pump is idle.
 
+## Measured again with the monitor (chgprobe=2)
+
+The same look, then one line every 5 s (`run27-charging-monitor.bin`, SHA256
+`32a770d789c3b185ca83ec54363b34f176660df114ffcc75566438eb652e94ee`). At 99-100 % SOC,
+in taper:
+
+- charger enabled, adapter CDP, QC at 5 V, ICL 30 of 30 (1.5 A), FCC 30 (1.5 A);
+- the BQ2597x answers on its bus: VBUS 5030 mV, VBAT 4452 mV, IBUS and IBAT 0 mA --
+  the pump is idle, as at the one-shot look.
+
+The monitor works (a line every 5 s for the whole run). The firmware keeps the
+phone at 5 V and at most 1.5 A of input, and the pump is not used. Fast charging
+would need PD/PPS negotiation on the application processor, and the pump driver
+with it: the next session's work.
+
 ## What fast charging would take
 
 1. **PD/PPS policy** in the application processor (or wherever the PD PHY is
