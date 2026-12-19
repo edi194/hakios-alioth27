@@ -40,6 +40,7 @@
 #include <CoreMedia/CoreMedia.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -62,6 +63,7 @@ static unsigned level_said;
 static void
 say(const char *format, ...) __printflike(1, 2);
 static void preview_path(void);
+static uintptr_t cache_slide(void);
 
 static void
 say(const char *format, ...)
@@ -999,14 +1001,43 @@ dictionary_url(id self, SEL selector, id url)
  */
 static id (*original_thumbnail_output)(id, SEL);
 
+/*
+ * What the preview init was given, kept for the thumbnail output: the still image outputs
+ * by port type and the port the video thumbnail connection is for. The graph zeroed the
+ * stills, so the init's loop that maps them to the thumbnail output found nothing and the
+ * output stayed nil; if the stills have the thumbnail's port, that output is given here.
+ * Without it, the preview output, so the thumbnail pipeline's graph gets an output at all.
+ */
+static id saved_stills;
+static id saved_thumbnail_port;
+static id saved_preview_output;
+
 static id
 thumbnail_output(id self, SEL selector)
 {
 	id output = original_thumbnail_output(self, selector);
 	static const char *const others[] = { "videoOutput", "previewOutput", "stillImageOutput", "metadataOutput" };
 
-	say("hakios: cameracaptured: preview pipeline videoThumbnailSinkOutput %s\n", output != NULL ? "set" : "nil");
+	say("hakios: cameracaptured: preview pipeline videoThumbnailSinkOutput %s %s\n", output != NULL ? "set" : "nil",
+	    object_text(output));
 	if (output == NULL) {
+		id candidate = NULL;
+
+		if (saved_stills != NULL && saved_thumbnail_port != NULL &&
+		    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(saved_stills, sel_registerName("respondsToSelector:"),
+		    sel_registerName("objectForKey:"))) {
+			candidate = ((id (*)(id, SEL, id))objc_msgSend)(saved_stills, sel_registerName("objectForKey:"),
+			    saved_thumbnail_port);
+			say("hakios: cameracaptured:   the stills' output for port %s: %s\n", object_text(saved_thumbnail_port),
+			    candidate != NULL ? object_text(candidate) : "nil");
+		}
+		if (candidate == NULL) {
+			candidate = saved_preview_output;
+			say("hakios: cameracaptured:   the preview output %s given instead\n", candidate != NULL ? "is" : "is nil too");
+		}
+		if (candidate != NULL) {
+			output = candidate;
+		}
 		for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
 			SEL other = sel_registerName(others[i]);
 
@@ -1034,8 +1065,49 @@ static id
 preview_init(id self, SEL selector, id configuration, id preview, id raw_preview, id hue_preview, id image_queue, id graph,
     id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
 {
+    static const char *const connections[] = {
+        "_videoPreviewSinkConnectionConfiguration", "_secondaryVideoPreviewSinkConnectionConfigurations",
+        "_videoThumbnailConnectionConfiguration", "_depthDataConnectionConfiguration",
+        "_previewTimeMachineConnectionConfiguration", "_sceneClassifierConnectionConfiguration",
+        "_sensitiveContentAnalyzerConnectionConfiguration", "_metadataObjectConnectionConfiguration",
+        "_stillImageConnectionConfiguration", "_previewSmartStyleCoefficientsTimeMachineConnectionConfiguration",
+    };
+
     say("hakios: cameracaptured: preview init: source preview %s, raw preview %s, hue map %s, still image outputs %s\n",
         object_text(preview), object_text(raw_preview), object_text(hue_preview), object_text(stills));
+    saved_preview_output = preview;
+    if (saved_stills != stills) {
+        if (saved_stills != NULL) {
+            CFRelease(saved_stills);
+        }
+        saved_stills = stills != NULL ? (id)CFRetain(stills) : NULL;
+    }
+    if (configuration != NULL) {
+        for (unsigned i = 0; i < sizeof(connections) / sizeof(connections[0]); i++) {
+            Ivar ivar = class_getInstanceVariable(object_getClass(configuration), connections[i]);
+            id connection = ivar != NULL ? object_getIvar(configuration, ivar) : NULL;
+            id port = connection != NULL ? attribute_of(connection, "portType") : NULL;
+
+            say("hakios: cameracaptured:   configuration %s: %s port %s\n", connections[i],
+                connection != NULL ? object_getClassName(connection) : "nil", object_text(port));
+            if (strcmp(connections[i], "_videoThumbnailConnectionConfiguration") == 0) {
+                saved_thumbnail_port = port;
+            }
+        }
+    }
+    if (stills != NULL) {
+        say("hakios: cameracaptured:   stills %s\n", object_text(stills));
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(stills, sel_registerName("respondsToSelector:"), sel_registerName("allKeys"))) {
+            id keys = ((id (*)(id, SEL))objc_msgSend)(stills, sel_registerName("allKeys"));
+            long count = ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
+
+            for (long k = 0; k < count && k < 12; k++) {
+                id key = ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), k);
+
+                say("hakios: cameracaptured:     stills key %s\n", object_text(key));
+            }
+        }
+    }
     /*
      * The still image outputs came as nil (the graph zeroes them), and the
      * thumbnail pipeline then asserts on the nil output it makes from them.
@@ -1061,6 +1133,346 @@ preview_init(id self, SEL selector, id configuration, id preview, id raw_preview
         CFRelease(made);
     }
     return result;
+}
+
+/*
+ * The graph's connect: the output and the input it is given, and where it was called from
+ * when either is nil -- BWGraph throws NSInvalidArgumentException "Output can't be nil" (or
+ * the input's) from here, and the caller is what names the output that is missing.
+ */
+typedef id (*connect_fn)(id, SEL, id, id, int, BOOL);
+static connect_fn original_connect;
+
+/*
+ * A free output of the node of the given output, for an input that would
+ * otherwise be connected to an output already taken: a BWNodeOutput has one
+ * consumer, and the preview output is the thumbnail downscaler's. The same
+ * media type is preferred. If the node has none free, a new output is made
+ * on it (BWNodeOutput initWithMediaType:node:, added with -addOutput:) when
+ * it takes one.
+ */
+static id taken_outputs[16];
+static unsigned taken_output_count;
+
+static bool
+output_used(id output)
+{
+	for (unsigned i = 0; i < taken_output_count; i++) {
+		if (taken_outputs[i] == output) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+output_taken(id output)
+{
+	if (output != NULL && taken_output_count < sizeof(taken_outputs) / sizeof(taken_outputs[0])) {
+		taken_outputs[taken_output_count++] = output;
+	}
+}
+
+static id
+free_output_like(id output, id input)
+{
+	id node = attribute_of(output, "node");
+	id outputs = attribute_of(node, "outputs");
+	id wanted = attribute_of(input, "mediaType");
+	long count = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured:   outputs %s, count %ld\n", object_text(outputs), count);
+	for (long i = 0; i < count; i++) {
+		say("hakios: cameracaptured:   objectAtIndex %ld of %ld\n", i, count);
+		id candidate = ((id (*)(id, SEL, long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), i);
+		id media = attribute_of(candidate, "mediaType");
+
+		if (i < 3) {
+			SEL responds = sel_registerName("respondsToSelector:");
+			say("hakios: cameracaptured:   output %ld %s: consumer %s, connection %s (has consumer %d, has connection %d)\n", i,
+			    object_text(candidate), object_text(attribute_of(candidate, "consumer")),
+			    object_text(attribute_of(candidate, "connection")),
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(candidate, responds, sel_registerName("consumer")),
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(candidate, responds, sel_registerName("connection")));
+		}
+
+		/*
+		 * -consumer was nil for an output the connect still refused ("already has a consumer"):
+		 * the connection is the property it goes by, so both are asked.
+		 */
+		if (candidate == output || attribute_of(candidate, "consumer") != NULL ||
+		    attribute_of(candidate, "connection") != NULL || output_used(candidate)) {
+			continue;
+		}
+		if (wanted == NULL || media == NULL || CFEqual((CFTypeRef)wanted, (CFTypeRef)media)) {
+			return candidate;
+		}
+	}
+	return NULL;
+}
+/* (an existing output is never taken now: the connect's own consumer check is not the one we can see) */
+
+static id
+new_output_like(id output, id input)
+{
+	id node = attribute_of(output, "node");
+	id media = attribute_of(input, "mediaType");
+	Class cls = objc_getClass("BWNodeOutput");
+	id made;
+
+	if (node == NULL || media == NULL || cls == NULL) {
+		return NULL;
+	}
+	made = ((id (*)(id, SEL, id, id))objc_msgSend)(
+	    ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")),
+	    sel_registerName("initWithMediaType:node:"), media, node);
+	/*
+	 * Added to the node's outputs (the first time): an output outside the array was
+	 * indexed by BWGraph as if it were in it. The same output serves every later
+	 * connect, so the node's outputs grow by one, not by one per connect.
+	 */
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(node, sel_registerName("respondsToSelector:"),
+	    sel_registerName("addOutput:"))) {
+		((void (*)(id, SEL, id))objc_msgSend)(node, sel_registerName("addOutput:"), made);
+	}
+	/*
+	 * The new output must look like the node's others: its primary media configuration
+	 * (passthrough mode 1, the format requirements) is copied from the first output,
+	 * or passthrough mode 1 is set by the setters that answer.
+	 */
+	{
+		id outputs = attribute_of(node, "outputs");
+		long n = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : 0;
+
+		for (long i = 0; i < n && i < 2; i++) {
+			id other = ((id (*)(id, SEL, long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), i);
+			Method configuration_method = other != made ?
+			    class_getInstanceMethod(object_getClass(other), sel_registerName("primaryMediaConfiguration")) : NULL;
+			const char *configuration_type = configuration_method != NULL ? method_getTypeEncoding(configuration_method) : NULL;
+			id configuration = configuration_type != NULL && configuration_type[0] == '@' ?
+			    attribute_of(other, "primaryMediaConfiguration") : NULL;
+
+			say("hakios: cameracaptured:   output %ld %s: primaryMediaConfiguration type %s\n", i, object_text(other),
+			    configuration_type != NULL ? configuration_type : "absent");
+
+			if (configuration != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(made, sel_registerName("respondsToSelector:"),
+			    sel_registerName("setPrimaryMediaConfiguration:"))) {
+				((void (*)(id, SEL, id))objc_msgSend)(made, sel_registerName("setPrimaryMediaConfiguration:"), configuration);
+				say("hakios: cameracaptured:   the new output's primary media configuration taken from output %ld\n", i);
+				break;
+			}
+		}
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(made, sel_registerName("respondsToSelector:"),
+		    sel_registerName("setPassthroughMode:"))) {
+			((void (*)(id, SEL, int))objc_msgSend)(made, sel_registerName("setPassthroughMode:"), 1);
+			say("hakios: cameracaptured:   the new output's passthrough mode set to 1\n");
+		}
+	}
+	{
+		id outputs = attribute_of(node, "outputs");
+		long count = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : -1;
+		long where = outputs != NULL ? ((long (*)(id, SEL, id))objc_msgSend)(outputs, sel_registerName("indexOfObject:"), made) : -1;
+
+		say("hakios: cameracaptured:   the new output %s is in the node's %ld output(s) at %ld\n",
+		    object_text(made), count, where);
+	}
+	return made;
+}
+
+static id
+connect_output(id self, SEL selector, id output, id input, int stage, BOOL deferred)
+{
+    bool made = false;
+    /*
+     * The thumbnail pipeline's video source output is nil (the preview pipeline's
+     * videoThumbnailSinkOutput was nil when it was taken), and the connect throws
+     * "Output can't be nil". The source preview output is given instead -- a video
+     * output, as the downscaler's input is -- so the graph has an output to wire.
+     * An experiment: it is said, and the graph may still refuse it.
+     */
+    if (output == NULL && input != NULL) {
+        id candidate = NULL;
+
+        (void)free_output_like(saved_preview_output, input);
+        if (candidate != NULL) {
+            say("hakios: cameracaptured: the output for the connect to %s was nil: a free output %s given\n",
+                object_text(input), object_text(candidate));
+            output_taken(candidate);
+        } else {
+            candidate = new_output_like(saved_preview_output, input);
+            say("hakios: cameracaptured: the output for the connect to %s was nil: %s\n", object_text(input),
+                candidate != NULL ? "a new output is made" : "nothing free to give (the assert will say)");
+        }
+        say("hakios: cameracaptured:   connected with what was made\n");
+        output = candidate;
+        made = true;
+    }
+    if (output == NULL || input == NULL) {
+        void *frames[24];
+        int count = backtrace(frames, 24);
+        uintptr_t slide = cache_slide();
+
+        say("hakios: cameracaptured: BWGraph connect output %s, input %s, stage %d, deferred %d\n",
+            output != NULL ? object_text(output) : "nil", input != NULL ? object_text(input) : "nil", stage, deferred);
+        for (int i = 0; i < count; i++) {
+            say("hakios: cameracaptured:   #%d %#lx\n", i,
+                (unsigned long)((((uintptr_t)frames[i]) & 0x0000ffffffffffffULL) - slide));
+        }
+    }
+    /*
+     * safelyConnect... returns the graph's error code instead of throwing (BWGraph.h):
+     * said, and the connection is left unmade when it refuses.
+     */
+    if (made) {
+        SEL safe_selector = sel_registerName("safelyConnectOutput:toInput:pipelineStage:deferredAttach:");
+        Method safe = class_getInstanceMethod(object_getClass(self), safe_selector);
+
+        if (safe != NULL) {
+            int (*safe_connect)(id, SEL, id, id, int, BOOL) =
+                (int (*)(id, SEL, id, id, int, BOOL))method_getImplementation(safe);
+            int result = safe_connect(self, safe_selector, output, input, stage, deferred);
+
+            say("hakios: cameracaptured: safelyConnect of %s to %s: %d\n", object_text(output), object_text(input), result);
+            return NULL;
+        }
+    }
+    return original_connect(self, selector, output, input, stage, deferred);
+}
+
+/*
+ * Every insertion of an output into a dictionary: which key gets which source
+ * output, said. The movie file pipeline's video source outputs by connection ID
+ * are kept this way, and an empty dictionary is what leaves the iris staging
+ * node with no inputs at all.
+ */
+typedef void (*set_object_fn)(id, SEL, id, id);
+static set_object_fn original_set_object;
+
+static void
+set_object(id self, SEL selector, id value, id key)
+{
+	static __thread bool inside;
+	const char *class_name = value != NULL ? object_getClassName(value) : "nil";
+
+	if (!inside && value != NULL && strstr(class_name, "Output") != NULL) {
+		inside = true;
+		say("hakios: cameracaptured: a dictionary takes %s -> %s %s\n", object_text(key), class_name, object_text(value));
+		inside = false;
+	}
+	original_set_object(self, selector, value, key);
+}
+
+/*
+ * The movie file pipeline's nodes assert "Need at least 1 input" when they are
+ * given no video, auxiliary picture, audio or metadata inputs at all: the
+ * source pipeline has no capture outputs for its connection IDs. One video
+ * input is given instead -- the assert is a guard, and what the pipeline wires
+ * into the input comes later. Trampolines: these inits take tens of arguments,
+ * only the first count is changed, and every other register is the caller's,
+ * untouched. The change is made in the saved copy of the arguments, before
+ * they are restored.
+ */
+__attribute__((noinline, used)) static void
+iris_said(long video, long audio, long metadata)
+{
+	say("hakios: cameracaptured: the iris staging node with %ld video, %ld audio, %ld metadata inputs: one video input given\n",
+	    video, audio, metadata);
+}
+
+__attribute__((noinline, used)) static void
+quicktime_said(long video, long aux, long audio, long metadata)
+{
+	say("hakios: cameracaptured: the movie file sink node with %ld video, %ld auxiliary, %ld audio, %ld metadata inputs: one video input given\n",
+	    video, aux, audio, metadata);
+}
+
+__attribute__((noinline, used)) static void
+coordinator_said(long video, long audio, long metadata)
+{
+	say("hakios: cameracaptured: the file coordinator node with %ld video, %ld audio, %ld metadata inputs: one video input given\n",
+	    video, audio, metadata);
+}
+
+#define INPUT_TRAMPOLINE(NAME, SUM, SAID, SAID_ARGS) \
+static void (*original_##NAME)(void); \
+__attribute__((naked)) static void NAME(void) \
+{ \
+	__asm__ volatile( \
+		"stp x0, x1, [sp, #-0x60]!\n\t" \
+		"stp x2, x3, [sp, #0x10]\n\t" \
+		"stp x4, x5, [sp, #0x20]\n\t" \
+		"stp x6, x7, [sp, #0x30]\n\t" \
+		"stp x29, x30, [sp, #0x40]\n\t" \
+		SUM \
+		"cbnz x8, 1f\n\t" \
+		SAID_ARGS \
+		"bl _" #SAID "\n\t" \
+		"mov x9, #1\n\t" \
+		"str x9, [sp, #0x10]\n\t" \
+		"1:\n\t" \
+		"ldp x29, x30, [sp, #0x40]\n\t" \
+		"ldp x6, x7, [sp, #0x30]\n\t" \
+		"ldp x4, x5, [sp, #0x20]\n\t" \
+		"ldp x2, x3, [sp, #0x10]\n\t" \
+		"ldp x0, x1, [sp], #0x60\n\t" \
+		"adrp x9, _original_" #NAME "@PAGE\n\t" \
+		"ldr x9, [x9, _original_" #NAME "@PAGEOFF]\n\t" \
+		"br x9\n\t"); \
+}
+
+INPUT_TRAMPOLINE(iris_init_clamped,
+	"add x8, x2, x3\n\t"
+	"add x8, x8, x4\n\t",
+	iris_said,
+	"ldr x0, [sp, #0x10]\n\t"
+	"ldr x1, [sp, #0x18]\n\t"
+	"ldr x2, [sp, #0x20]\n\t")
+
+INPUT_TRAMPOLINE(quicktime_init_clamped,
+	"add x8, x2, x3\n\t"
+	"add x8, x8, x4\n\t"
+	"add x8, x8, x5\n\t",
+	quicktime_said,
+	"ldr x0, [sp, #0x10]\n\t"
+	"ldr x1, [sp, #0x18]\n\t"
+	"ldr x2, [sp, #0x20]\n\t"
+	"ldr x3, [sp, #0x28]\n\t")
+
+INPUT_TRAMPOLINE(coordinator_init_clamped,
+	"add x8, x2, x3\n\t"
+	"add x8, x8, x4\n\t",
+	coordinator_said,
+	"ldr x0, [sp, #0x10]\n\t"
+	"ldr x1, [sp, #0x18]\n\t"
+	"ldr x2, [sp, #0x20]\n\t")
+
+/*
+ * The exception with the reason this session's graph fails on, and where it was
+ * made: "Need at least 1 input" is the movie file pipeline's assert, and the
+ * frames name the node whose init it is.
+ */
+typedef id (*exception_fn)(Class, SEL, id, id, id);
+static exception_fn original_exception;
+
+static id
+exception_made(Class self, SEL selector, id name, id reason, id user_info)
+{
+	if (reason != NULL) {
+		const char *text = string_text(reason);
+
+		if (strstr(text, "Need at least") != NULL || strstr(text, "Output can't") != NULL) {
+			void *frames[28];
+			int count = backtrace(frames, 28);
+			uintptr_t slide = cache_slide();
+
+			say("hakios: cameracaptured: the exception %s: %s\n", string_text(name), text);
+			for (int i = 0; i < count; i++) {
+				say("hakios: cameracaptured:   #%d %#lx\n", i,
+				    (unsigned long)((((uintptr_t)frames[i]) & 0x0000ffffffffffffULL) - slide));
+			}
+		}
+	}
+	return original_exception(self, selector, name, reason, user_info);
 }
 
 /*
@@ -1297,6 +1709,24 @@ hook_named_getters(void)
     return hooked;
 }
 
+/* the first method of the class whose selector starts with prefix */
+static Method
+method_with_prefix(Class cls, const char *prefix)
+{
+	unsigned count = 0;
+	Method *methods = cls != NULL ? class_copyMethodList(cls, &count) : NULL;
+	Method found = NULL;
+	size_t length = strlen(prefix);
+
+	for (unsigned i = 0; i < count && found == NULL; i++) {
+		if (strncmp(sel_getName(method_getName(methods[i])), prefix, length) == 0) {
+			found = methods[i];
+		}
+	}
+	free(methods);
+	return found;
+}
+
 static void
 camera_init(void)
 {
@@ -1337,6 +1767,59 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
+	{
+		Method m = class_getInstanceMethod(objc_getClass("BWGraph"),
+		    sel_registerName("connectOutput:toInput:pipelineStage:deferredAttach:"));
+
+		if (m != NULL) {
+			original_connect = (connect_fn)method_setImplementation(m, (IMP)connect_output);
+			say("hakios: cameracaptured: BWGraph connect hooked, type %s\n", method_getTypeEncoding(m));
+		} else {
+			say("hakios: cameracaptured: no -[BWGraph connectOutput:toInput:pipelineStage:deferredAttach:]\n");
+		}
+	}
+	{
+		IMP was;
+
+		if (replace("__NSDictionaryM", "setObject:forKey:", "v@:@@", (IMP)set_object, &was)) {
+			original_set_object = (set_object_fn)was;
+			say("hakios: cameracaptured: the dictionary insertions are watched\n");
+		} else {
+			say("hakios: cameracaptured: no -[__NSDictionaryM setObject:forKey:] to watch\n");
+		}
+	}
+	{
+		static const struct { const char *class_name; const char *prefix; void (**original)(void); IMP hook; } inits[] = {
+			{ "BWIrisStagingNode", "initWithNumberOfVideoInputs:", &original_iris_init_clamped, (IMP)iris_init_clamped },
+			{ "BWQuickTimeMovieFileSinkNode", "initWithNumberOfVideoInputs:", &original_quicktime_init_clamped, (IMP)quicktime_init_clamped },
+			{ "BWFileCoordinatorNode", "initWithNumberOfVideoInputs:", &original_coordinator_init_clamped, (IMP)coordinator_init_clamped },
+		};
+
+		for (unsigned i = 0; i < sizeof(inits) / sizeof(inits[0]); i++) {
+			Method m = method_with_prefix(objc_getClass(inits[i].class_name), inits[i].prefix);
+
+			if (m != NULL) {
+				*inits[i].original = (void (*)(void))method_getImplementation(m);
+				method_setImplementation(m, inits[i].hook);
+				say("hakios: cameracaptured: %s init hooked, type %s\n", inits[i].class_name,
+				    method_getTypeEncoding(m));
+			} else {
+				say("hakios: cameracaptured: no %s init to hook\n", inits[i].class_name);
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("NSException");
+		Method m = cls != NULL ? class_getClassMethod(cls, sel_registerName("exceptionWithName:reason:userInfo:")) : NULL;
+
+		if (m != NULL) {
+			original_exception = (exception_fn)method_setImplementation(m, (IMP)exception_made);
+			say("hakios: cameracaptured: NSException's exceptionWithName:reason:userInfo: hooked, type %s\n",
+			    method_getTypeEncoding(m));
+		} else {
+			say("hakios: cameracaptured: no +[NSException exceptionWithName:reason:userInfo:]\n");
+		}
+	}
 	register_hevc_encoder();
 	{
 		IMP was;

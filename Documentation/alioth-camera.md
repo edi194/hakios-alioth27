@@ -70,3 +70,14 @@ run27-camera-savant-cam2.bin .. cam5.bin and run27-camera-savant-probe.bin,
 and camera-savant-fw/ (the sensor tables made from fw-camera/). The
 sensor module files and the tables are the vendor's and are never
 committed.
+
+## 2026-12-19: v40-v43, the inputs connected, the diagnostics made safe
+- v40: safelyConnectOutput:toInput:pipelineStage:deferredAttach: accepted the substituted
+  outputs (14 times), with one new BWNodeOutput per connect added by -addOutput:; no
+  "already has a consumer" and no NSRangeException.
+- v42: the kernel's IMX582 gives 4000x3000 frames (stream: frames begin, frames of 4000x3000
+  from the kernel, CSID rx packets, IFE), but the diagnostic getters crashed cameracaptured
+  (SIGSEGV: an int getter's result was taken as an object).
+- v43 (payload e63a776d7417ca78aead565dcf88af8a98e60e2be9dc282c792c20490ca459ea): a getter
+  is called only when its type encoding is an object type; passthrough mode 1 is set.
+  Waiting for a test. Next: no crash -> see whether the preview comes up.
