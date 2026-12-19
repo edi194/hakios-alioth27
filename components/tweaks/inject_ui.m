@@ -542,13 +542,56 @@ xpc_service_options(id self, SEL cmd, NSString *name, NSUInteger options)
 	return xpc_orig_service_options(self, cmd, name, options);
 }
 
+static NSString *xpc_last;
+static void (*proxy_orig_forward)(id, SEL, NSInvocation *);
+static NSMethodSignature *(*proxy_orig_signature)(id, SEL, SEL);
+
+static void
+proxy_forward(id self, SEL cmd, NSInvocation *invocation)
+{
+	say("ui-xpc: %s sent to %s\n", sel_getName([invocation selector]), xpc_last.UTF8String ?: "?");
+	proxy_orig_forward(self, cmd, invocation);
+}
+
+static NSMethodSignature *
+proxy_signature(id self, SEL cmd, SEL selector)
+{
+	say("ui-xpc: signature of %s asked on %s\n", sel_getName(selector), xpc_last.UTF8String ?: "?");
+	return proxy_orig_signature(self, cmd, selector);
+}
+
+/* The proxy of the last synchronous connection: what is sent through it is named before it
+ * waits. Installed once (the proxy class is the same for every service). */
+static void
+proxy_watch(id proxy, NSString *service)
+{
+	static bool done;
+	Class cls = object_getClass(proxy);
+	Method method;
+
+	xpc_last = service;
+	if (done || cls == Nil) {
+		return;
+	}
+	done = true;
+	if ((method = class_getInstanceMethod(cls, sel_registerName("forwardInvocation:"))) != NULL) {
+		proxy_orig_forward = (void *)method_setImplementation(method, (IMP)proxy_forward);
+	}
+	if ((method = class_getInstanceMethod(cls, sel_registerName("methodSignatureForSelector:"))) != NULL) {
+		proxy_orig_signature = (NSMethodSignature *(*)(id, SEL, SEL))method_setImplementation(method, (IMP)proxy_signature);
+	}
+}
+
 static id
 xpc_sync(id self, SEL cmd, id handler)
 {
 	NSString *name = xpc_name(self);
+	id proxy;
 
 	say("ui-xpc: synchronous reply wait on %s\n", name.UTF8String ?: "?");
-	return xpc_orig_sync(self, cmd, handler);
+	proxy = xpc_orig_sync(self, cmd, handler);
+	proxy_watch(proxy, name);
+	return proxy;
 }
 
 static void
