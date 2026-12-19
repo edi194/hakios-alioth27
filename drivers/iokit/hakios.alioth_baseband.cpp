@@ -2087,7 +2087,8 @@ public:
       // restarts the X55 itself, so a reset ABM asks for while the transport is dead is what starts (or retries) that
       // bring-up. Refused: kill switch off, the per-boot cap used up, or no service thread left.
       const int transport = umi_modem_state();
-      const uint32_t restart = transport == 1 ? 0u : (uint32_t)umi_modem_restart();
+      const int bringing = umi_modem_bringing_up();
+      const uint32_t restart = transport == 1 || bringing ? 0u : (uint32_t)umi_modem_restart();
       if (transport != 1)
         bb_control.in_reset = 1;
       /* cell4d / guacamole 27.2: ABM ResetDetection expects 0xe3ff8000 10 ms after EVERY selector 0/1/6,
@@ -2099,7 +2100,7 @@ public:
                selector, freed, stopped, umi_modem_restarts());
       else
         BB_LOG("AppleBaseband selector %u (reset or power) recorded; the X55 is NOT running; full bring-up %s; %u QMI clients of ABM pooled, %u data calls stopped, %u restarts so far\n",
-               selector, restart ? "requested" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
+               selector, restart ? "requested" : bringing ? "already in progress" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
                freed, stopped, umi_modem_restarts());
     }
     IOLockUnlock(bb_lock);
@@ -2665,6 +2666,13 @@ static void bb_set_bootstage(int32_t stage, bool notify)
 static void bb_set_baseband_state(uint32_t state)
 {
   if (bb_state_on && bb_nub_service) bb_nub_service->setProperty("BasebandState", (unsigned long long)state, 64);
+}
+
+// The driver's view of the boot stage, for ABM: 0 PBL, 1 SBL, 2 AMSS (umi_baseband.h).
+extern "C" void
+umi_bb_bootstage(int32_t stage)
+{
+  bb_set_bootstage(stage, true);
 }
 
 static void
