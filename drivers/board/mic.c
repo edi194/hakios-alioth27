@@ -917,6 +917,7 @@ codec_look(void)
 #define SWRS_DP_PREPARE_STATUS(n)       (0x104 + 0x100 * (n))     /* the port's prepare handshake (not banked) */
 #define SWRS_DP_PREPARE_CTRL(n)         (0x105 + 0x100 * (n))
 #define SWRM_MCP_STATUS                 0x104c
+#define SWRM_INTERRUPT_STATUS           0x0200
 #define SWRM_MCP_FRAME_CTRL_BANK(m)     (0x101c + 0x40 * (m))
 #define SWRM_DP_PORT_CTRL_BANK(n, m)    (0x1024 + 0x100 * (n) + 0x40 * (m))
 #define SWRM_DP_PORT_CTRL_2_BANK(n, m)  (0x1028 + 0x100 * (n) + 0x40 * (m))
@@ -1046,6 +1047,7 @@ static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus
 static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
 static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC MUX1's input changes every second (SWR_MIC0..7), 2 the master's DP1 sample interval (0..15) */
 static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
+static uint32_t afe_channel = 1;        /* boot-arg mic_afe_ch=N: the AFE port's channel (1, which gave periods; 0 a test with decimator 0) */
 #define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
@@ -1235,7 +1237,8 @@ codec_state(void)
 		{ "SWR_HM_TEST_TX_0", 0x3486 }, { "TX_DATA_EDGE_CTL", 0x349f }, { "DP1 INT", 0x100 },
 		{ "DP1 INTMASK", 0x101 }, { "DP1 PORTCTRL", 0x102 }, { "DP1 BLOCKCTRL1", 0x103 },
 		{ "DP1 PREPARESTATUS", 0x104 }, { "DP1 SAMPLECTRL1", 0x122 }, { "DP1 OFFSETCTRL1", 0x124 },
-		{ "DP1 LANECTRL", 0x128 },
+		{ "DP1 LANECTRL", 0x128 }, { "LDORXTX INT BIAS", 0x31c5 }, { "LDORXTX INT STATUS", 0x31ca },
+		{ "INTR STATUS 0", 0x3471 }, { "INTR STATUS 1", 0x3472 }, { "INTR STATUS 2", 0x3473 },
 	};
 
 	step("the codec's TX registers, as they are left");
@@ -1747,7 +1750,7 @@ dsp_port_on(void)
 	 * handset-mic path has two -- so mic_channels=2 asks for both.
 	 */
 	config.channels = (uint16_t)MIC_CHANNELS;
-	config.mask = MIC_CHANNELS == 2 ? 0x3 : 1u << 1;
+	config.mask = MIC_CHANNELS == 2 ? 0x3 : 1u << (afe_channel & 7);
 	snprintf(what, sizeof(what), "the port TX_CDC_DMA_TX_3 (0xb037): %u channel%s of 16 bits at 48 kHz, decimator %u",
 	    MIC_CHANNELS, MIC_CHANNELS == 2 ? "s" : "", decimator);
 	step("the port's format (TX_CDC_DMA_TX_3)");
@@ -2201,6 +2204,18 @@ path_up(void)
 	if (!datapath_on()) {
 		return false;
 	}
+	/*
+	 * The master's interrupt status: the read FIFO underflowing (the codec sends nothing), overflowing
+	 * (it sends more than is read) or a command error is the difference between a dead codec TX and a
+	 * wrong port setup, where the level alone says only "zero".
+	 */
+	{
+		uint32_t status = swr_rd(SWRM_INTERRUPT_STATUS);
+
+		say("mic: the SoundWire master's interrupt status after the setup: %#x (read FIFO: underflow %u, overflow %u; "
+		    "command error %u, read-enable mismatch %u, auto-enum failed %u)\n", status, (status >> 5) & 1, (status >> 4) & 1,
+		    (status >> 7) & 1, (status >> 9) & 1, (status >> 11) & 1);
+	}
 	if (!quiet) {
 		codec_state();
 	}
@@ -2340,6 +2355,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
 	PE_parse_boot_argn("mic_dec", &decimator, sizeof(decimator));
 	PE_parse_boot_argn("mic_channels", &mic_channels, sizeof(mic_channels));
+	PE_parse_boot_argn("mic_afe_ch", &afe_channel, sizeof(afe_channel));
 	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
