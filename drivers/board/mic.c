@@ -914,6 +914,8 @@ codec_look(void)
 #define SWRS_DP_OFFSET_CONTROL_2_BANK(n, m) (0x125 + 0x100 * (n) + 0x10 * (m))
 #define SWRS_DP_LANE_CONTROL_BANK(n, m) (0x128 + 0x100 * (n) + 0x10 * (m))
 #define SWRS_DP_BLOCK_CTRL1(n)          (0x103 + 0x100 * (n))     /* the port's word length, bits - 1 (not banked) */
+#define SWRS_DP_PREPARE_STATUS(n)       (0x104 + 0x100 * (n))     /* the port's prepare handshake (not banked) */
+#define SWRS_DP_PREPARE_CTRL(n)         (0x105 + 0x100 * (n))
 #define SWRM_MCP_STATUS                 0x104c
 #define SWRM_MCP_FRAME_CTRL_BANK(m)     (0x101c + 0x40 * (m))
 #define SWRM_DP_PORT_CTRL_BANK(n, m)    (0x1024 + 0x100 * (n) + 0x40 * (m))
@@ -1044,6 +1046,28 @@ static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus
 static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 
+/*
+ * The codec's DP1 prepared, as Linux's SoundWire core does it (simple_ch_prep_sm): the port's status says
+ * when it is ready, and is given up on after 100 ms.
+ */
+static bool
+codec_port_prepare(void)
+{
+	uint8_t status = 0;
+
+	write_id = write_id < 14 ? write_id + 1 : 0;
+	swr_write(codec_device, SWRS_DP_PREPARE_CTRL(0), 0x01, write_id);
+	for (int waited = 0; waited < 200; waited++) {
+		if (swr_read(codec_device, SWRS_DP_PREPARE_STATUS(0), &status) && (status & 0x01) == 0x01) {
+			note("mic: the codec's DP1 is prepared (%d ms)\n", waited / 2);
+			return true;
+		}
+		spin_us(500);
+	}
+	say("mic: the codec's DP1 is NOT prepared after 100 ms (status %#x)\n", status);
+	return false;
+}
+
 static bool
 port_config(uint8_t bank, bool first)
 {
@@ -1054,6 +1078,10 @@ port_config(uint8_t bank, bool first)
 		uint8_t found = 0;
 
 		to_all(SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(bank), 0x01);
+		/* the port prepared first, as the core does: its registers take what is written once it is ready */
+		if (!codec_port_prepare()) {
+			return false;
+		}
 		/*
 		 * The port's word length: 16 bits -- the field is bits - 1, as Linux's SoundWire core writes it
 		 * (SDW_DPN_BLOCKCTRL1_WDLEN). It is not a banked register, so once. Left at reset it is 0: one bit
@@ -1169,6 +1197,16 @@ datapath_on(void)
 		dp_ctl = 0;
 		if (swr_read(codec_device, SWRS_DP_BLOCK_CTRL1(0), &dp_ctl)) {
 			note("mic: the codec's DP1 word length reads back as %u bits\n", (dp_ctl & 0x3f) + 1);
+			if ((dp_ctl & 0x3f) != 16 - 1) {
+				uint8_t again = 0;
+
+				write_id = write_id < 14 ? write_id + 1 : 0;
+				swr_write(codec_device, SWRS_DP_BLOCK_CTRL1(0), (uint8_t)((dp_ctl & ~0x3fu) | (16 - 1)), write_id);
+				if (swr_read(codec_device, SWRS_DP_BLOCK_CTRL1(0), &again)) {
+					say("mic: the codec's DP1 word length was written again after the banks: it reads %u bits\n",
+					    (again & 0x3f) + 1);
+				}
+			}
 		}
 	}
 	return true;
