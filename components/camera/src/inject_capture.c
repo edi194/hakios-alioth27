@@ -39,6 +39,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -49,6 +50,8 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static int torch = -1;                  /* /dev/hakios-torch */
@@ -277,6 +280,41 @@ replace(const char *class_name, const char *selector, const char *types, IMP wit
 	if (original != NULL) {
 		*original = method_getImplementation(m);
 	}
+	method_setImplementation(m, with);
+	return true;
+}
+
+/*
+ * The original kept before the replacement is set: a method called from every thread
+ * (stringByAppendingPathComponent:) is entered as soon as it is replaced, and its hook
+ * would call a NULL original in between.
+ */
+static bool
+replace_now(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
+{
+	Class cls = objc_getClass(class_name);
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (!types_are(m, types)) {
+		say("hakios: cameracaptured: no -[%s %s] of type %s: left alone\n", class_name, selector, types);
+		return false;
+	}
+	*original = method_getImplementation(m);
+	method_setImplementation(m, with);
+	return true;
+}
+
+static bool
+replace_class_now(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
+{
+	Class cls = objc_getClass(class_name);
+	Method m = cls ? class_getClassMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (!types_are(m, types)) {
+		say("hakios: cameracaptured: no +[%s %s] of type %s: left alone\n", class_name, selector, types);
+		return false;
+	}
+	*original = method_getImplementation(m);
 	method_setImplementation(m, with);
 	return true;
 }
@@ -831,6 +869,84 @@ camera_plist_url_of(id url)
 	return camera_plist_url_named(name);
 }
 
+/*
+ * The model-specific camera directory. CMCapture asks NSBundle for its resources and then appends
+ * <model>/AVCaptureSession.plist; the image has no directory for this phone, so CMCapture's bundle
+ * is given a resource path of ours instead (/private/var/tmp/hakios-camera), with every likely
+ * model's directory in it, the plists in each linked to the small image's (/hakios/fw/camera).
+ */
+static const char *
+string_text(id object)
+{
+    const char *text = object != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(object, sel_registerName("UTF8String")) : NULL;
+
+    return text != NULL ? text : "";
+}
+
+static id (*original_bundle_with_identifier)(id, SEL, id);
+
+static void
+camera_directory(const char *model)
+{
+    static const char *const plists[] = { "AVCaptureSession.plist", "CameraSetup.plist" };
+    char dir[160];
+
+    snprintf(dir, sizeof(dir), "/private/var/tmp/hakios-camera/%s", model);
+    mkdir(dir, 0755);
+    for (unsigned i = 0; i < sizeof(plists) / sizeof(plists[0]); i++) {
+        char file[192], from[192];
+
+        snprintf(file, sizeof(file), "%s/%s", dir, plists[i]);
+        snprintf(from, sizeof(from), "/hakios/fw/camera/%s", plists[i]);
+        if (symlink(from, file) != 0 && errno != EEXIST) {
+            say("hakios: cameracaptured: no link %s to %s (%s)\n", file, from, strerror(errno));
+        }
+    }
+}
+
+static id
+bundle_with_identifier(id self, SEL selector, id identifier)
+{
+    static const char *const models[] = { "N104", "D22", "D52p", "D53g", "D53p", "D54p", "D63", "D64", "D73", "D74", "D79", "D93", "D94" };
+    static __thread bool inside;
+    char hardware[64] = "";
+    size_t size = sizeof(hardware) - 1;
+    const char *text = string_text(identifier);
+    id bundle = original_bundle_with_identifier(self, selector, identifier), ours;
+
+    if (inside || strcmp(text, "com.apple.CMCapture") != 0) {
+        return bundle;
+    }
+    inside = true;
+    mkdir("/private/var/tmp/hakios-camera", 0755);
+    if (sysctlbyname("hw.model", hardware, &size, NULL, 0) == 0) {
+        char *ap = strstr(hardware, "AP");
+
+        if (ap != NULL) {
+            *ap = 0;
+        }
+    } else {
+        hardware[0] = 0;
+    }
+    if (hardware[0] != 0) {
+        camera_directory(hardware);
+    }
+    for (unsigned i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        camera_directory(models[i]);
+    }
+    ours = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSBundle"), sel_registerName("bundleWithPath:"),
+        (id)CFSTR("/private/var/tmp/hakios-camera"));
+    if (ours == NULL) {
+        say("hakios: cameracaptured: no bundle at /private/var/tmp/hakios-camera: CMCapture keeps its own\n");
+    } else {
+        say("hakios: cameracaptured: CMCapture's bundle given as /private/var/tmp/hakios-camera (hw.model %s)\n",
+            hardware[0] != 0 ? hardware : "?");
+        bundle = ours;
+    }
+    inside = false;
+    return bundle;
+}
+
 typedef id (*bundle_url2_fn)(id, SEL, id, id);
 typedef id (*bundle_url3_fn)(id, SEL, id, id, id);
 typedef id (*url_read_fn)(id, SEL, id);
@@ -950,6 +1066,15 @@ camera_init(void)
 		}
 		say("hakios: cameracaptured: the camera plist hooks: bundle %d %d, flat %d, dictionary %d\n", b2, b3, flat, dict);
 	}
+{
+        bool bid = replace_class_now("NSBundle", "bundleWithIdentifier:", "@@:@", (IMP)bundle_with_identifier,
+            (IMP *)&original_bundle_with_identifier);
+        char model[64] = "";
+        size_t size = sizeof(model) - 1;
+
+        (void)sysctlbyname("hw.model", model, &size, NULL, 0);
+        say("hakios: cameracaptured: the camera bundle hook %d; hw.model %s\n", bid, model[0] != 0 ? model : "?");
+    }
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
 	 * makes of them: logged now (names and types), so the next hook knows what to replace.
