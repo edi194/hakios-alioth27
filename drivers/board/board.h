@@ -360,6 +360,8 @@ struct hakios_board {
 		uint8_t sda, scl, reset;        /* the I2C lines and the reset both chips share */
 		uint8_t address[2];             /* each one's I2C address; the first plays the sound's slot 0 */
 		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
+		uint8_t enable_count;            /* speaker enable lines, only read */
+		uint8_t enables[2];
 	} cs35l41;
 
 	/*

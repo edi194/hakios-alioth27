@@ -97,6 +97,7 @@
 		reset = <114>;
 		addresses = <0x40 0x41>;
 		interrupts = <113 112>;
+		enables = <26 127>;            // the tree's spkr_*_sd_n lines: read, not driven
 	};
 
 	// The PM8150's real-time clock (rtc@6000 on SID 0), as on munch

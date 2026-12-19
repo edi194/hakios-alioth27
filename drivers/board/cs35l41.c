@@ -138,5 +138,11 @@ hakios_cs35l41_init(void)
 		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
 		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
 	}
+	for (unsigned i = 0; i < board->cs35l41.enable_count; i++) {
+		uint8_t pin = board->cs35l41.enables[i];
+
+		say("cs35l41: speaker enable gpio%u as the boot chain left it: config %#x, level %#x\n", pin, rd(GPIO_CFG(pin)),
+		    rd(GPIO_IO(pin)));
+	}
 	reset_restore();
 }

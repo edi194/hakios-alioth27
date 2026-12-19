@@ -163,7 +163,7 @@ BOARD_SCHEMA = {
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
     'cs35l41': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'addresses': ([int], True),
-                'interrupts': ([int], True)},
+                'interrupts': ([int], True), 'enables': ([int], False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
@@ -1223,7 +1223,9 @@ def table_text(socs, boards):
         if cs35l41:
             out.append(f'\t\t.cs35l41 = {{ .sda = {cs35l41["sda"]}, .scl = {cs35l41["scl"]}, .reset = {cs35l41["reset"]}, '
                        f'.address = {{ {cs35l41["addresses"][0]:#04x}, {cs35l41["addresses"][1]:#04x} }}, '
-                       f'.interrupt = {{ {cs35l41["interrupts"][0]}, {cs35l41["interrupts"][1]} }} }},')
+                       f'.interrupt = {{ {cs35l41["interrupts"][0]}, {cs35l41["interrupts"][1]} }}, '
+                       f'.enable_count = {len(cs35l41.get("enables", []))}, '
+                       f'.enables = {{ {", ".join(str(v) for v in cs35l41.get("enables", [0, 0]))} }} }},')
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
