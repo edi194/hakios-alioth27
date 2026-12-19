@@ -2376,6 +2376,16 @@ static struct {
 	uint32_t service, instance, node, port;
 	bool there;
 } qrtr_servers[64];
+/*
+ * What we offer on this DSP's router: the service registry's locator (service 64), which the DSP's
+ * protection domains ask where a service is (servreg_start below).  The modem's router has the same
+ * (board/mpss.c, from the phone's *.jsn).
+ */
+static struct {
+	uint32_t service, instance, port;       /* port 0: not offered */
+} qrtr_our_servers[2];
+static void qrtr_announce(uint32_t node, unsigned server, bool end);
+static void qrtr_announce_all(uint32_t node);
 static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
 static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) whose hello has been answered; 0: none */
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT;
@@ -2440,6 +2450,32 @@ qrtr_tell(uint32_t service, uint32_t instance, uint32_t node, uint32_t port, boo
 	}
 }
 
+/* Tell NODE of one of our servers (or, END, that there are no more): the name service's announcement. */
+static void
+qrtr_announce(uint32_t node, unsigned server, bool end)
+{
+	struct qrtr_control packet = { .command = QRTR_NEW_SERVER };
+
+	if (!end) {
+		packet.words[0] = qrtr_our_servers[server].service;
+		packet.words[1] = qrtr_our_servers[server].instance;
+		packet.words[2] = QRTR_US;
+		packet.words[3] = qrtr_our_servers[server].port;
+	}
+	qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &packet, sizeof(packet));
+}
+
+static void
+qrtr_announce_all(uint32_t node)
+{
+	for (unsigned i = 0; i < sizeof(qrtr_our_servers) / sizeof(qrtr_our_servers[0]); i++) {
+		if (qrtr_our_servers[i].port != 0) {
+			qrtr_announce(node, i, false);
+		}
+	}
+	qrtr_announce(node, 0, true);
+}
+
 static void
 qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
 {
@@ -2464,6 +2500,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		qrtr_hello_answered = opening;
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
+		qrtr_announce_all(header->from_node);
 		break;
 	case QRTR_NEW_SERVER:
 		lck_mtx_lock(&qrtr_lock);
@@ -2508,13 +2545,24 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			}
 		}
 		break;
-	case QRTR_NEW_LOOKUP:
-		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none */
+	case QRTR_NEW_LOOKUP: {
+		/* the DSP looks for a service: ours that match, then the empty "new server" that ends the answer */
+		unsigned matches = 0;
+
+		for (unsigned i = 0; i < sizeof(qrtr_our_servers) / sizeof(qrtr_our_servers[0]); i++) {
+			if (qrtr_our_servers[i].port != 0 && (control->words[0] == 0 || qrtr_our_servers[i].service == control->words[0]) &&
+			    (control->words[1] == 0 || qrtr_our_servers[i].instance == control->words[1])) {
+				qrtr_announce(header->from_node, i, false);
+				matches++;
+			}
+		}
+		qrtr_announce(header->from_node, 0, true);
 		if (qrtr_lookups++ < 16) {
-			tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
-			    control->words[0], control->words[1]);
+			tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: %u of ours\n", control->words[0],
+			    control->words[0], control->words[1], matches);
 		}
 		break;
+	}
 	default:
 		break;
 	}
@@ -2678,6 +2726,159 @@ qrtr_close(struct hakios_qrtr_port *port)
 }
 
 static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
+
+/* ---- the service registry's locator on this DSP's router ------------------------------------------- */
+
+/*
+ * The audio DSP's protection domains ask a locator (QMI service 64) where a service is: board/mpss.c is the
+ * modem's side of the same, and says how the answer is made.  Here it is for this DSP: its own domains are
+ * root_pd and audio_pd (fw/mdm/adspr.jsn and adspua.jsn, instance 74), and charger_pd, the protection domain the
+ * charger's PMIC GLINK service runs in (Android's pmic_glink looks it up as "msm/adsp/charger_pd", and another
+ * Xiaomi phone's device tree names it too); the battery manager, PMIC_RTR_ADSP_APPS, is the charger's own.
+ * adsp_servreg=1 offers the locator (the default: nothing offered, as before), and every request is said.
+ */
+#define SERVREG_SERVICE         64
+#define SERVREG_INSTANCE        0x101           /* version 1, instance 1 */
+#define SERVREG_GET_DOMAIN_LIST 0x21
+#define SERVREG_PFR             0x24
+#define SERVREG_QMI_REQUEST     0
+#define SERVREG_QMI_RESPONSE    2
+#define SERVREG_DOMAIN_INSTANCE 74              /* the audio DSP's QMI instance (adspr.jsn) */
+static const struct {
+	const char *service, *domain;
+} servreg_domains[] = {
+	{ "tms/servreg", "msm/adsp/root_pd" },
+	{ "tms/servreg", "msm/adsp/audio_pd" },
+	{ "tms/servreg", "msm/adsp/charger_pd" },
+};
+static struct hakios_qrtr_port *servreg_port;
+
+static const uint8_t *
+servreg_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
+{
+	size_t at = 7;
+
+	while (at + 3 <= length) {
+		uint16_t len = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+		if (at + 3 + len > length) {
+			return NULL;
+		}
+		if (m[at] == type) {
+			*size = len;
+			return m + at + 3;
+		}
+		at += 3 + len;
+	}
+	return NULL;
+}
+
+/* A question to the locator, answered. From the link's thread. */
+static void
+servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data, *value;
+	uint8_t answer[512];
+	uint16_t message, size = 0;
+	unsigned at = 7 + 7, found = 0;
+	char wanted[64] = "";
+
+	if (length < 7 || m[0] != SERVREG_QMI_REQUEST) {
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	bzero(answer, sizeof(answer));
+	answer[0] = SERVREG_QMI_RESPONSE;
+	answer[1] = m[1];
+	answer[2] = m[2];
+	answer[3] = m[3];
+	answer[4] = m[4];
+	answer[7] = 2;                          /* result: success */
+	answer[8] = 4;
+	if (message == SERVREG_GET_DOMAIN_LIST) {
+		value = servreg_tlv(m, length, 1, &size);
+		if (value != NULL) {
+			snprintf(wanted, sizeof(wanted), "%.*s", (int)(size < 63 ? size : 63), (const char *)value);
+		}
+		for (unsigned i = 0; i < sizeof(servreg_domains) / sizeof(servreg_domains[0]); i++) {
+			found += strcmp(servreg_domains[i].service, wanted) == 0;
+		}
+		/* TLV 0x10: how many domains in all; 0x11: the table's revision; 0x12: the list, each a string with a
+		 * byte of length, the instance (4 bytes), and the service data (a byte of validity, 4 bytes) */
+		answer[at++] = 0x10;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = (uint8_t)found;
+		answer[at++] = (uint8_t)(found >> 8);
+		answer[at++] = 0x11;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = 1;
+		answer[at++] = 0;
+		if (found != 0) {
+			unsigned list = at;
+
+			answer[at++] = 0x12;
+			at += 2;                /* the length, filled in below */
+			answer[at++] = (uint8_t)found;
+			for (unsigned i = 0; i < sizeof(servreg_domains) / sizeof(servreg_domains[0]) && at + 64 < sizeof(answer); i++) {
+				size_t len;
+
+				if (strcmp(servreg_domains[i].service, wanted) != 0) {
+					continue;
+				}
+				len = strlen(servreg_domains[i].domain);
+				answer[at++] = (uint8_t)len;
+				memcpy(answer + at, servreg_domains[i].domain, len);
+				at += (unsigned)len;
+				for (unsigned b = 0; b < 4; b++) {
+					answer[at++] = (uint8_t)(SERVREG_DOMAIN_INSTANCE >> (8 * b));
+				}
+				answer[at++] = 0;       /* no service data */
+				at += 4;
+			}
+			answer[list + 1] = (uint8_t)(at - list - 3);
+			answer[list + 2] = (uint8_t)((at - list - 3) >> 8);
+		}
+		tell("adsp: servreg: the DSP asks where \"%s\" is: %u domain%s\n", wanted, found, found == 1 ? "" : "s");
+	} else if (message == SERVREG_PFR) {
+		value = servreg_tlv(m, length, 1, &size);
+		tell("adsp: servreg: the DSP reports a failure of \"%.*s\"\n", value != NULL ? (int)size : 0,
+		    value != NULL ? (const char *)value : "");
+	} else {
+		tell("adsp: servreg: a request this does not know (%#x): left unanswered\n", message);
+		return;
+	}
+	answer[5] = (uint8_t)(at - 7);
+	answer[6] = (uint8_t)((at - 7) >> 8);
+	(void)qrtr_send(servreg_port, node, port, answer, at);
+}
+
+/* adsp_servreg=1: the locator offered (the comment above says why); from the DSP's own thread, once it is up. */
+static void
+servreg_start(void)
+{
+	uint32_t on = 0;
+
+	PE_parse_boot_argn("adsp_servreg", &on, sizeof(on));
+	if (!on || servreg_port != NULL) {
+		return;
+	}
+	servreg_port = qrtr_open(servreg_receive, NULL, NULL);
+	if (servreg_port == NULL) {
+		tell("adsp: servreg: no QRTR port is free for the locator\n");
+		return;
+	}
+	qrtr_our_servers[0].service = SERVREG_SERVICE;
+	qrtr_our_servers[0].instance = SERVREG_INSTANCE;
+	qrtr_our_servers[0].port = servreg_port->number;
+	tell("adsp: servreg: the locator is offered on port %u, %u domain%s (adsp_servreg=1)\n", servreg_port->number,
+	    (unsigned)(sizeof(servreg_domains) / sizeof(servreg_domains[0])),
+	    sizeof(servreg_domains) / sizeof(servreg_domains[0]) == 1 ? "" : "s");
+	if (qrtr_peer != 0) {
+		qrtr_announce_all(qrtr_peer);
+	}
+}
 
 /* The audio DSP's QRTR for the rest of the kernel: NULL until the link is up (sys/board/qrtr.h). */
 const struct hakios_qrtr_ops *
@@ -3789,6 +3990,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+		servreg_start();                /* (adsp_servreg=1: the locator the protection domains ask) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
