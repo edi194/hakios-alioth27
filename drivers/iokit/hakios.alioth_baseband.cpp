@@ -198,6 +198,9 @@ static uint8_t bb_out[BB_FRAME_MAX];     // answers built under bb_lock
 static struct cbp_client bb_pdp_clients[CBQ_MAX_CLIENTS];
 static uint32_t bb_pdp_owners[CBQ_MAX_CLIENTS];
 static enum wds_binding bb_wds_bindings[CBQ_MAX_CLIENTS];
+// The subscription each NAS client bound to (NAS Bind Subscription 0x45): NAS indications are copied per
+// wire port, so clients of the two SIMs must not share one or each line hears the other's registration.
+static uint8_t bb_nas_sub[CBQ_MAX_CLIENTS];
 static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Network was sent (bb_lock)
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
 // client of the second line must not be forced to the first.
@@ -738,6 +741,14 @@ static void bb_answer_error(uint32_t qmux, uint32_t service, uint32_t cid, uint3
 
 #include "../../bsd/dev/board/umi_cellinfo.inc"
 
+// The wire port of a NAS client: four ports per subscription (the X55 NAS source ports are few).
+static uint32_t bb_nas_wire_index(uint32_t slot)
+{
+  const uint32_t sub = slot < CBQ_MAX_CLIENTS && bb_nas_sub[slot] ? bb_nas_sub[slot] : 1u;
+
+  return ((sub - 1u) % 2u) * 4u + slot % 4u;
+}
+
 // A request for the X55: remembered until it answers, or answered here when it cannot be sent.
 static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
@@ -748,7 +759,7 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
   static uint32_t nas_mux_logged;
   if (r.service == CBD_SVC_NAS && r.channel < CBQ_CHANNELS && r.local_port >= CBQ_PORT_BASE &&
       r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS) {
-    const uint32_t idx = (r.local_port - CBQ_PORT_BASE) % BB_NAS_MUX_PORTS;
+    const uint32_t idx = bb_nas_wire_index(r.local_port - CBQ_PORT_BASE);
     wire_port = BB_NAS_MUX_BASE + idx;
     uint16_t wt = nas_wire_txn[idx];
     do {
@@ -766,8 +777,8 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
     bb_out[2] = (uint8_t)(wire_txn >> 8);
     wire_sdu = bb_out;
     if (nas_mux_logged++ == 0)
-      BB_LOG("NAS QMI clients multiplexed onto QRTR ports 0x%x..0x%x (logical 0x%x -> 0x%x, txn %u -> %u)\n", BB_NAS_MUX_BASE,
-             BB_NAS_MUX_BASE + BB_NAS_MUX_PORTS - 1u, r.local_port, wire_port, txn, wire_txn);
+      BB_LOG("NAS QMI clients multiplexed onto QRTR ports 0x%x..0x%x (logical 0x%x -> 0x%x, subscription %u, txn %u -> %u)\n", BB_NAS_MUX_BASE,
+             BB_NAS_MUX_BASE + BB_NAS_MUX_PORTS - 1u, r.local_port, wire_port, bb_nas_sub[r.local_port - CBQ_PORT_BASE] ? bb_nas_sub[r.local_port - CBQ_PORT_BASE] : 1u, txn, wire_txn);
   }
   if (!ubp_add(&bb_pending, wire_port, r.local_port, r.channel, r.cid, r.service, txn, wire_txn, message, bb_now_ms())) {
     bb_answer_error(r.channel, r.service, r.cid, txn, message, UBP_ERR_INTERNAL, "too many requests in flight");
@@ -1364,6 +1375,17 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (apn_local_said++ < 8)
         BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
       break;
+    }
+    if (r.service == CBD_SVC_NAS && cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST && cbd_rd16(sdu + 3) == 0x0045u) {
+      uint32_t blen = 0;
+      const uint8_t *bv = cbd_find(sdu, n, 0x01, &blen);
+      if (bv && blen >= 1) {
+        const uint32_t sub = blen >= 4 ? (uint32_t)(bv[0] | bv[1] << 8 | bv[2] << 16 | bv[3] << 24) : bv[0];
+        const uint32_t nslot = r.local_port - CBQ_PORT_BASE;
+        if (nslot < CBQ_MAX_CLIENTS) bb_nas_sub[nslot] = sub <= 0xff ? (uint8_t)sub : 1u;
+        BB_LOG("NAS host bind subscription %u for port 0x%x (wire 0x%x)\n", sub, r.local_port,
+               BB_NAS_MUX_BASE + bb_nas_wire_index(nslot));
+      }
     }
     if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, n);
     if (r.service == BB_SVC_WDA) bb_wda_request(sdu, n);
@@ -3150,9 +3172,14 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
       voice_note("rx", rr, bb_out + CBQ_HDR, size);
       bb_push(bb_qmux_channel(e.channel), bb_out, CBQ_HDR + size);
     } else if (sdu[0] == CBQ_QMI_INDICATION && CBQ_HDR + size <= sizeof bb_out) {
+      if (cbd_rd16(sdu + 3) == 0x24u) {
+        static uint32_t said;
+        if (said++ < 16)
+          BB_LOG("NAS serving system indication on wire port 0x%x: subscription %u\n", dst_port, pidx / 4u + 1u);
+      }
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
         const struct cbq_client &c = bb_qmux.client[i];
-        if (!c.used || c.channel >= CBQ_CHANNELS || c.service != CBD_SVC_NAS || (i % BB_NAS_MUX_PORTS) != pidx) continue;
+        if (!c.used || c.channel >= CBQ_CHANNELS || c.service != CBD_SVC_NAS || bb_nas_wire_index(i) != pidx) continue;
         cbq_frame_header(bb_out, size, c.service, c.cid);
         memcpy(bb_out + CBQ_HDR, sdu, size);
         struct cbq_result rr = { CBQ_TO_HOST, size, 0, 0, CBQ_PORT_BASE + i, c.channel, c.service, c.cid };
