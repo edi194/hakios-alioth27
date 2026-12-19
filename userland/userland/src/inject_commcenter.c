@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -441,6 +442,81 @@ cap_make_writable(uintptr_t addr)
 	}
 }
 
+/* CommCenter's needToLaunchSetUpeSIMWithCompletion handler asks the plan controller, and that
+ * call waits for the baseband's answer; in a RAM boot with no answer it never comes, so
+ * CommCenter sends no reply and the synchronous caller in Settings hangs on it. The waiting
+ * call in the handler (CommCenter+0x960420) is made to answer NO itself: the handler then sends
+ * its own reply ("result=0") through the reply block it already holds. The instruction there is
+ * blraa in the shipped binary and blr in the port's stripped system image, so both are taken. */
+static uintptr_t
+main_executable_base(const char **name_out, unsigned *count_out)
+{
+	uint32_t count = _dyld_image_count();
+	uint32_t i;
+	const char *name0 = count > 0 ? _dyld_get_image_name(0) : NULL;
+
+	*count_out = count;
+	*name_out = name0 != NULL ? name0 : "(none)";
+	for (i = 0; i < count; i++) {
+		const char *name = _dyld_get_image_name(i);
+
+		if (name != NULL && strstr(name, "CommCenter") != NULL) {
+			*name_out = name;
+			return (uintptr_t)_dyld_get_image_header(i);
+		}
+	}
+	for (i = 0; i < count; i++) {
+		const struct mach_header *hdr = _dyld_get_image_header(i);
+
+		if (hdr != NULL && hdr->filetype == MH_EXECUTE) {
+			const char *name = _dyld_get_image_name(i);
+
+			if (name != NULL) {
+				*name_out = name;
+			}
+			return (uintptr_t)hdr;
+		}
+	}
+	return (uintptr_t)_dyld_get_image_header(0);
+}
+
+static void
+patch_need_to_launch(void)
+{
+	const char *name;
+	unsigned count;
+	uintptr_t base = main_executable_base(&name, &count);
+	uint32_t magic = base != 0 ? *(const uint32_t *)base : 0;
+	uint32_t *insn = (uint32_t *)(base + 0x960420UL);
+	char b[256];
+
+	snprintf(b, sizeof(b), "hakios.commcenter: base=%p (%s) images=%u magic=%08x\n",
+	    (void *)base, name, count, magic);
+	say_raw(b);
+	if (magic != 0xfeedfacfU) {
+		return;
+	}
+	{
+		uint32_t was = *insn;
+
+		snprintf(b, sizeof(b), "hakios.commcenter: at %p: %08x %08x %08x %08x\n",
+		    (void *)(insn - 2), insn[-2], insn[-1], insn[0], insn[1]);
+		say_raw(b);
+		if (was != 0xd73f0910U && was != 0xd63f0100U) {  /* blraa x8, x16; blr x8 */
+			snprintf(b, sizeof(b), "hakios.commcenter: needToLaunch call is %08x; left alone\n", was);
+			say_raw(b);
+			return;
+		}
+	}
+	cap_make_writable((uintptr_t)insn);
+	*insn = 0xd2800000U;            /* mov x0, #0 */
+	__sync_synchronize();
+	/* (not __builtin___clear_cache: on arm64e it is a call to ___clear_cache, which libSystem does not export) */
+	sys_icache_invalidate(insn, sizeof(*insn));
+	snprintf(b, sizeof(b), "hakios.commcenter: needToLaunchSetUpeSIM call -> NO (%p)\n", (void *)insn);
+	say_raw(b);
+}
+
 static void
 cap_spoof_bool(const char *sym, size_t res_off, size_t flag_off, const char *name, int enable)
 {
@@ -489,6 +565,7 @@ hook_personality_create(void)
 {
 	patch_should_boot();
 	cpms_install_fallback();
+	patch_need_to_launch();
 	if (dualsim_level() < 1) {
 		say_raw("hakios.commcenter: off (dualsim=1 with mdm_cc=1 turns it on)\n");
 		return;
