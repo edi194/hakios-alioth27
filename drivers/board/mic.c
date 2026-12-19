@@ -1130,6 +1130,7 @@ static uint32_t smic_input = 1;         /* boot-arg mic_input=N: the TX SMIC MUX
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
 static uint32_t adc4;                   /* boot-arg mic_adc4=1 (a test): ADC4 (the top microphone, MIC BIAS4, DP2) up, for decimator 0 */
+static uint32_t hdr12;                  /* boot-arg mic_hdr12=1 (a test): AMIC1 through the HDR12 mux (0x3127 bit 4), the other input route */
 static uint32_t both;                   /* boot-arg mic_both=1 (a test): both decimators up -- DEC1 from ADC1, DEC0 from ADC4 -- as Android's two-microphone path */
 static uint32_t trace;                  /* boot-arg mic_trace=N (a test): every period's peak and mean said, the first 120 (N 1) or all (N 2) */
 static uint32_t bias_test;              /* boot-arg mic_bias_test=1 (a test): MIC BIAS1 off and on again at 2 s and 3 s, ADC1's volume 20 and 6 at 4 s and 5 s */
@@ -1413,7 +1414,7 @@ adc1_on(void)
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, adc_mode & 0xf) &&
 	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x10, 0x10) && codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00) &&
-	       (!adc2 || adc2_on()) && (!adc4 || adc4_on());
+	       (!hdr12 || codec_bits(WCD_TX_NEW_AMIC_MUX_CFG, 0x10, 0x10)) && (!adc2 || adc2_on()) && (!adc4 || adc4_on());
 }
 
 /*
@@ -2723,6 +2724,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_scan", &scan, sizeof(scan));
 	PE_parse_boot_argn("mic_adc2", &adc2, sizeof(adc2));
 	PE_parse_boot_argn("mic_adc4", &adc4, sizeof(adc4));
+	PE_parse_boot_argn("mic_hdr12", &hdr12, sizeof(hdr12));
 	PE_parse_boot_argn("mic_adc_vol", &adc_volume, sizeof(adc_volume));
 	adc_volume = adc_volume > 20 ? 20 : adc_volume;
 	PE_parse_boot_argn("mic_adc_mode", &adc_mode, sizeof(adc_mode));

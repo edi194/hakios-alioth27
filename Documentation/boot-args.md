@@ -342,6 +342,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `mic_both` | mic_both=1 (a test): both decimators up, DEC1 from ADC1 and DEC0 from ADC4, as Android's two-microphone handset path |
 | `mic_channels` | The AFE port's channels: 1 (the default) or 2, as Android's handset-mic path has `TX_CDC_DMA_TX_3` (the AFE mask is `1 << 1` for one, `3` for two; the SoundWire port's channels follow: `1` or `3`) |
 | `mic_dec` | The TX decimator the codec DMA port is fed by: 1 (the default: the mixer paths' "TX DEC1 MUX" from "TX SMIC MUX1") or 0 (a test: "TX DEC0 MUX" from "TX SMIC MUX0") |
+| `mic_hdr12` | mic_hdr12=1 (a test): AMIC1 taken through the HDR12 mux (`0x3127` bit 4) instead of straight to ADC1 |
 | `mic_input` | mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) |
 | `mic_main` | clipped tone at about the bus clock / 560, whatever the microphone hears (mic_main=1 shows it). |
 | `mic_scan` | mic_scan=1 (a test): TX SMIC MUX1's input changes every second, SWR_MIC0 to SWR_MIC7; mic_scan=2: the SoundWire master's DP1 sample interval changes every second, 0 to 15; mic_scan=3: TX_MODE_DBG_EN on and LOOP_BACK_MODE/LB_IN_SEL_CTL 0 to 15 -- each second's level and the debug registers said, and put back at the end |
