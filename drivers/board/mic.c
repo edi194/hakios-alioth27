@@ -1234,12 +1234,19 @@ adc1_on(void)
 #define TX_SWR_MIC0_CTL                 0x0d0
 #define TX_SWR_MIC1_CTL                 0x0d4
 #define TX_SWR_MIC2_CTL                 0x0c0
-#define TX_ADC_MUX1_CFG0                0x108
-#define TX_ADC_MUX1_CFG1                0x10c
-#define TX1_PATH_CTL                    0x480
-#define TX1_PATH_CFG0                   0x484
-#define TX1_VOL_CTL                     0x48c
-#define TX1_PATH_SEC2                   0x498
+/*
+ * The decimator the codec DMA port is fed by: 1 by default (the mixer paths' "TX DEC1 MUX" fed from
+ * "TX SMIC MUX1"), 0 with mic_dec=0 (a test). Its path block is 0x80 further on for each decimator
+ * (TX0 at 0x400, TX1 at 0x480) and its ADC mux 8 further on (MUX0 at 0x100, MUX1 at 0x108).
+ */
+static uint32_t decimator = 1;          /* boot-arg mic_dec=N */
+#define TX_DEC_STRIDE                   0x80
+#define TX_DEC_MUX_CFG0                 (0x100 + 8 * decimator)
+#define TX_DEC_MUX_CFG1                 (0x104 + 8 * decimator)
+#define TX_DEC_PATH_CTL                 (0x400 + TX_DEC_STRIDE * decimator)
+#define TX_DEC_PATH_CFG0                (0x404 + TX_DEC_STRIDE * decimator)
+#define TX_DEC_VOL_CTL                  (0x40c + TX_DEC_STRIDE * decimator)
+#define TX_DEC_PATH_SEC2                (0x418 + TX_DEC_STRIDE * decimator)
 
 #define VA_CORE_ID_0                    0x0c0
 #define VA_CORE_ID_1                    0x0c4
@@ -1256,17 +1263,29 @@ static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as i
  * (CFG0 and SEC2 among them: a recording that ends before the filter has settled leaves it at 150 Hz,
  * which the next would otherwise find and keep as the decimator's own)
  */
-static const uint32_t dec_regs[] = {
-	TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4, TX_SWR_MIC2_CTL + 8,
-	TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CFG0, TX1_PATH_SEC2, TX1_PATH_CTL,
-};
-static uint32_t found_dec[sizeof(dec_regs) / sizeof(dec_regs[0])], found_va_mic[3];
-/*
- * Decimator 0's registers, read only and never written: with decimator 1's above they tell which path
- * the codec's ADC really comes out of (0x108/0x480 are MUX1's and TX DEC1's; 0x100/0x104 and
- * 0x400/0x404/0x40c/0x418/0x42c are MUX0's and TX DEC0's).
- */
-static const uint32_t dec0_regs[] = { 0x100, 0x104, 0x400, 0x404, 0x40c, 0x418, 0x42c };
+static uint32_t dec_regs[16];
+static size_t dec_reg_count;
+static uint32_t found_dec[16], found_va_mic[3];
+
+static void
+dec_regs_make(void)
+{
+	static const uint32_t fixed[] = {
+		TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4,
+		TX_SWR_MIC2_CTL + 8, TX_SWR_MIC2_CTL + 12,
+	};
+
+	dec_reg_count = 0;
+	for (size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+		dec_regs[dec_reg_count++] = fixed[i];
+	}
+	dec_regs[dec_reg_count++] = TX_DEC_MUX_CFG0;
+	dec_regs[dec_reg_count++] = TX_DEC_MUX_CFG1;
+	dec_regs[dec_reg_count++] = TX_DEC_PATH_CFG0;
+	dec_regs[dec_reg_count++] = TX_DEC_PATH_SEC2;
+	dec_regs[dec_reg_count++] = TX_DEC_PATH_CTL;
+	dec_regs[dec_reg_count++] = TX_DEC_VOL_CTL;
+}
 
 /*
  * Which bolero this is: its core ID, as bolero_soc_codec_probe() reads it (01 0F: 2.0, 02 0E: 2.1),
@@ -1303,44 +1322,57 @@ dec1_on(void)
 	uint32_t cfg0;
 
 	step("the decimator's registers as found");
-	for (size_t i = 0; i < sizeof(dec_regs) / sizeof(dec_regs[0]); i++) {
+	dec_regs_make();
+	for (size_t i = 0; i < dec_reg_count; i++) {
 		found_dec[i] = get(&tx_macro, "(as found)", dec_regs[i]);
 	}
-	for (size_t i = 0; i < sizeof(dec0_regs) / sizeof(dec0_regs[0]); i++) {
-		(void)get(&tx_macro, "decimator 0's (read only)", dec0_regs[i]);
+	/*
+	 * The other decimator's registers, read only and never written: with the chosen one's they tell
+	 * which path the codec's ADC really comes out of (MUX0/TX0 at 0x100/0x104 and 0x400..., MUX1/TX1
+	 * at 0x108/0x10c and 0x480...).
+	 */
+	{
+		uint32_t other = decimator ? 0 : 1;
+		uint32_t regs[] = { 0x100 + 8 * other, 0x104 + 8 * other, 0x400 + TX_DEC_STRIDE * other,
+			            0x404 + TX_DEC_STRIDE * other, 0x40c + TX_DEC_STRIDE * other,
+			            0x418 + TX_DEC_STRIDE * other, 0x42c + TX_DEC_STRIDE * other };
+
+		for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+			(void)get(&tx_macro, "the other decimator's (read only)", regs[i]);
+		}
 	}
 	dec_taken = true;
 	step("the mixer controls and the decimator's PMU");
-	if (!put_bits(&tx_macro, "TX1_TX_PATH_CFG0: an analog mic", TX1_PATH_CFG0, 0x80, 0x00) ||
-	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX1_CFG0: SWR_MIC0" : "ADC_MUX1_CFG0: ANOTHER INPUT (mic_input)", TX_ADC_MUX1_CFG0,
+	if (!put_bits(&tx_macro, "TX_PATH_CFG0: an analog mic", TX_DEC_PATH_CFG0, 0x80, 0x00) ||
+	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX_CFG0: SWR_MIC0" : "ADC_MUX_CFG0: ANOTHER INPUT (mic_input)", TX_DEC_MUX_CFG0,
 	    0x0f, smic_input & 0x0f) ||
-	    !put_bits(&tx_macro, "ADC_MUX1_CFG1: SWR_MIC", TX_ADC_MUX1_CFG1, 0x03, 0x01) ||
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CTL: 48 kHz", TX1_PATH_CTL, 0x0f, 0x04) ||
+	    !put_bits(&tx_macro, "ADC_MUX_CFG1: SWR_MIC", TX_DEC_MUX_CFG1, 0x03, 0x01) ||
+	    !put_bits(&tx_macro, "TX_PATH_CTL: 48 kHz", TX_DEC_PATH_CTL, 0x0f, 0x04) ||
 	    /* PRE_PMU: the decimator's mode (0), its PGA muted */
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CFG0: mode 0", TX1_PATH_CFG0, 0x06, 0x00) ||
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CTL: muted", TX1_PATH_CTL, 0x10, 0x10) ||
+	    !put_bits(&tx_macro, "TX_PATH_CFG0: mode 0", TX_DEC_PATH_CFG0, 0x06, 0x00) ||
+	    !put_bits(&tx_macro, "TX_PATH_CTL: muted", TX_DEC_PATH_CTL, 0x10, 0x10) ||
 	    /* POST_PMU: on; the high-pass filter at 150 Hz while it settles */
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CTL: on", TX1_PATH_CTL, 0x20, 0x20)) {
+	    !put_bits(&tx_macro, "TX_PATH_CTL: on", TX_DEC_PATH_CTL, 0x20, 0x20)) {
 		return false;
 	}
-	cfg0 = get(&tx_macro, "TX1_TX_PATH_CFG0", TX1_PATH_CFG0);
+	cfg0 = get(&tx_macro, "TX_PATH_CFG0", TX_DEC_PATH_CFG0);
 	step("the decimator's high-pass");
 	hpf_cut_off = (cfg0 & 0x60) >> 5;
-	if (hpf_cut_off != 2 && !put_bits(&tx_macro, "TX1_TX_PATH_CFG0: high-pass 150 Hz", TX1_PATH_CFG0, 0x60, 2u << 5)) {
+	if (hpf_cut_off != 2 && !put_bits(&tx_macro, "TX_PATH_CFG0: high-pass 150 Hz", TX_DEC_PATH_CFG0, 0x60, 2u << 5)) {
 		return false;
 	}
 	if (hpf_cut_off != 2) {
-		if (!put_bits(&tx_macro, "TX1_TX_PATH_SEC2: filter gate", TX1_PATH_SEC2, 0x03, 0x02)) {
+		if (!put_bits(&tx_macro, "TX_PATH_SEC2: filter gate", TX_DEC_PATH_SEC2, 0x03, 0x02)) {
 			return false;
 		}
 		sleep_ms(6);
-		if (!put_bits(&tx_macro, "TX1_TX_PATH_SEC2", TX1_PATH_SEC2, 0x02, 0x00)) {
+		if (!put_bits(&tx_macro, "TX_PATH_SEC2", TX_DEC_PATH_SEC2, 0x02, 0x00)) {
 			return false;
 		}
 	}
-	/* the gain, written again after the decimator is on ("TX_DEC1 Volume" 84: 0 dB) */
+	/* the gain, written again after the decimator is on ("TX DEC Volume" 84: 0 dB) */
 	step("the decimator's gain");
-	if (!put(&tx_macro, "TX1_TX_VOL_CTL: 0 dB", TX1_VOL_CTL, get(&tx_macro, "TX1_TX_VOL_CTL", TX1_VOL_CTL), 0xff)) {
+	if (!put(&tx_macro, "TX_VOL_CTL: 0 dB", TX_DEC_VOL_CTL, get(&tx_macro, "TX_VOL_CTL", TX_DEC_VOL_CTL), 0xff)) {
 		return false;
 	}
 	if (bolero_version != 20) {
@@ -1361,7 +1393,7 @@ dec1_on(void)
 static bool
 dec1_unmute(void)
 {
-	return put_bits(&tx_macro, "TX1_TX_PATH_CTL: unmuted", TX1_PATH_CTL, 0x10, 0x00);
+	return put_bits(&tx_macro, "TX_PATH_CTL: unmuted", TX_DEC_PATH_CTL, 0x10, 0x00);
 }
 
 /* after TX_MACRO_AMIC_HPF_DELAY_MS: the codec's hold on ADC1 let go, the filter back to where it was */
@@ -1369,9 +1401,9 @@ static bool
 dec1_settled(void)
 {
 	return codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00) &&
-	       put_bits(&tx_macro, "TX1_TX_PATH_CFG0: high-pass as it was", TX1_PATH_CFG0, 0x60, (uint32_t)hpf_cut_off << 5) &&
-	       put_bits(&tx_macro, "TX1_TX_PATH_SEC2: filter gate", TX1_PATH_SEC2, 0x03, 0x02) &&
-	       (spin_us(21), put_bits(&tx_macro, "TX1_TX_PATH_SEC2", TX1_PATH_SEC2, 0x03, 0x01));
+	       put_bits(&tx_macro, "TX_PATH_CFG0: high-pass as it was", TX_DEC_PATH_CFG0, 0x60, (uint32_t)hpf_cut_off << 5) &&
+	       put_bits(&tx_macro, "TX_PATH_SEC2: filter gate", TX_DEC_PATH_SEC2, 0x03, 0x02) &&
+	       (spin_us(21), put_bits(&tx_macro, "TX_PATH_SEC2", TX_DEC_PATH_SEC2, 0x03, 0x01));
 }
 
 static void
@@ -1381,9 +1413,9 @@ dec1_off(void)
 		return;
 	}
 	broken = false;
-	(void)put_bits(&tx_macro, "TX1_TX_PATH_CTL: muted", TX1_PATH_CTL, 0x10, 0x10);
-	(void)put_bits(&tx_macro, "TX1_TX_PATH_CTL: off", TX1_PATH_CTL, 0x20, 0x00);
-	for (size_t i = 0; i < sizeof(dec_regs) / sizeof(dec_regs[0]); i++) {
+	(void)put_bits(&tx_macro, "TX_PATH_CTL: muted", TX_DEC_PATH_CTL, 0x10, 0x10);
+	(void)put_bits(&tx_macro, "TX_PATH_CTL: off", TX_DEC_PATH_CTL, 0x20, 0x00);
+	for (size_t i = 0; i < dec_reg_count; i++) {
 		(void)put(&tx_macro, "(put back as found)", dec_regs[i], found_dec[i], 0);
 	}
 	dec_taken = false;
@@ -1608,19 +1640,19 @@ static bool
 dsp_port_on(void)
 {
 	/*
-	 * The port's one channel is channel 0: ADC1 comes out of the codec on DP1 channel 0 (BIT(0) of
-	 * wcd938x's TX port map) and the SoundWire port is enabled on channel 0 at both ends, so the AFE's
-	 * channel is the same 0 -- a mask of 1 << 1 would read a channel nothing is sent on.
+	 * The AFE port's one channel is channel 1: with that mask the DSP gave periods (with 1 << 0 it gave
+	 * none at all). Which decimator feeds it is what mic_dec asks.
 	 */
 	struct {
 		uint32_t version, rate;
 		uint16_t bits, format, channels, mask;
-	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, 1u << 0 };
+	} __attribute__((packed)) config = { 1, MIC_RATE, 16, 0, 1, 1u << 1 };
 	uint16_t start[2] = { MIC_PORT, 0 };
+	char what[120];
 
+	snprintf(what, sizeof(what), "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator %u", decimator);
 	step("the port's format (TX_CDC_DMA_TX_3)");
-	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config),
-	    "the port TX_CDC_DMA_TX_3 (0xb037): 1 channel of 16 bits at 48 kHz, decimator 1")) {
+	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config), what)) {
 		return false;
 	}
 	/* (on before it is asked for: a start the DSP did not answer may have been done, and is stopped) */
@@ -1997,7 +2029,7 @@ path_up(void)
 	if (!dsp_port_on()) {
 		return false;
 	}
-	step("the TX macro's decimator 1");
+	step(decimator ? "the TX macro's decimator 1" : "the TX macro's decimator 0 (mic_dec=0)");
 	if (!dec1_on()) {
 		return false;
 	}
@@ -2140,6 +2172,8 @@ hakios_mic_dsp_up(void)
 	level = level > 4 ? 4 : level;
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));
+	PE_parse_boot_argn("mic_dec", &decimator, sizeof(decimator));
+	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
 	PE_parse_boot_argn("mic_test", &test_bits, sizeof(test_bits));
