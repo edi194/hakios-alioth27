@@ -527,6 +527,13 @@ struct stream {
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
+	/*
+	 * Outputs the graph names that this stream does not have (Depth, from the camera plist's format):
+	 * kept, so VideoOutputConfigurations can answer for them too -- a missing key there was
+	 * "Output can't be nil" in cameracaptured.
+	 */
+	CFStringRef     extra[4];
+	int             extra_count;
 	pthread_mutex_t lock;
 	pthread_t       worker;
 	/* (running and worker_started change only under run_lock, in the starts and stops: see stream_begin()) */
@@ -622,6 +629,18 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 			}
 			CFRelease(name);
 		}
+		for (int x = 0; x < s->extra_count; x++) {
+			if (configs) {
+				CFDictionaryRef one = s->out[2].config != NULL ? s->out[2].config :
+				    s->out[0].config != NULL ? s->out[0].config : NULL;
+
+				if (one != NULL) {
+					CFDictionarySetValue(d, s->extra[x], one);
+				}
+			} else {
+				CFDictionarySetValue(d, s->extra[x], kCFBooleanFalse);
+			}
+		}
 		pthread_mutex_unlock(&s->lock);
 		value = d;
 	} else if (key_is(key, "VideoOutputsColorInfo")) {
@@ -647,6 +666,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		for (int i = 0; i < OUTPUTS; i++) {
 			put(all, output_names[i], CFRetain(one));
+		}
+		for (int x = 0; x < s->extra_count; x++) {
+			CFDictionarySetValue(all, s->extra[x], one);
 		}
 		put(all, "IntermediateTap", CFRetain(one));
 		CFRelease(one);
@@ -826,7 +848,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			struct output *out;
 
 			if (k < 0) {
+				bool known = false;
+
 				say_once("stream: an output not here:", keys[i], NULL);
+				for (int x = 0; x < s->extra_count; x++) {
+					known |= CFEqual(s->extra[x], keys[i]);
+				}
+				if (!known && s->extra_count < (int)(sizeof(s->extra) / sizeof(s->extra[0])) &&
+				    CFGetTypeID(keys[i]) == CFStringGetTypeID()) {
+					s->extra[s->extra_count++] = (CFStringRef)CFRetain(keys[i]);
+					say_value("stream: kept for the configurations", keys[i], NULL);
+				}
 				continue;
 			}
 			out = &s->out[k];
@@ -2048,6 +2080,10 @@ static void
 stream_finalize(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
+
+	for (int x = 0; x < s->extra_count; x++) {
+		CFRelease(s->extra[x]);
+	}
 
 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
 	pthread_mutex_lock(&run_lock);
