@@ -1,0 +1,12 @@
+# com.hakios.demo runs this (RC_JOBS=darwin/userland/rc.jobs.modem-dualsim-ui; see root26-darwin.sh).
+# The dual-SIM UI check, with the UI branch's settings3g timing: the lock screen needs about a minute
+# before a swipe takes, then Settings is opened by bundle id and left in front for the screenshot.
+# Nothing is tapped after it (the Wallet alert, if it shows, does not block the screenshot, and a tap
+# could hit Cellular, which is known to hang Settings). The status bar has one signal group per line.
+# Wi-Fi is joined by the kernel from the private firmware file.
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 20
+/bin/ps -A
