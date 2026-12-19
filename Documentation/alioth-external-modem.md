@@ -114,7 +114,7 @@ Boot arguments (all opt-in; plain boots do not touch the modem):
 | `mdm_dma_cached=1` | Use cacheable SMMU PTEs for the modem's DMA window and clean in `mdm_sync`. |
 | `mdm_idle=N` | Listen loop nap option (1..100 ms after idle seconds). |
 | `mdm_listen=S` | Diagnostic listen duration in seconds (default 60; 240 with `mdm_loc=1`). |
-| `mdm_loc=1` | Start a QMI LOC GNSS session over QRTR; exposes `kern.hakios.gnss`, `gnss_seed`, `gnss_time`, `gnss_xtra`. |
+| `mdm_loc=1` | Start a QMI LOC GNSS session over QRTR (also with `mdm_cc=1`); exposes `kern.hakios.gnss`, `gnss_seed`, `gnss_time`, `gnss_xtra`. With `mdm_cc=1` the DMS operating mode is left to CommCenter (online); the GNSS-only path sets low power unless `mdm_opmode` says otherwise. |
 | `mdm_xtra=0`, `mdm_time=0`, `mdm_xtra_part=N` | LOC assistance switches. |
 | `mdm_bhi_probe=N`, `mdm_bhi_corrupt=N`, `mdm_bhi_corrupt_at=N`, `mdm_ats=1`, `mdm_gen=N`, `mdm_pon_type=N` | Low-level diagnostic probes from the 16.5 port (see `alioth_mdm.c`); leave at defaults for normal runs. |
 | `mdm_dma_reuse=0` | Turn off the restart's reuse of the last bring-up's DMA memory: by default a restarted X55 gets that same physical memory at new modem addresses instead of another `kmem_alloc_contig` (after a few bring-ups there is no 4 MB piece left for it). |
