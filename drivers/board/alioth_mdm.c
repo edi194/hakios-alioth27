@@ -232,7 +232,7 @@ static uint32_t mdm_step, mdm_keep = 1, bar_size;
 static bool mdm_cc;
 static volatile int mdm_link_state;
 static volatile uint32_t mdm_wake_seq, mdm_restart_req, mdm_restart_count;
-static uint32_t mdm_auto_restart_ms;
+static uint32_t mdm_auto_restart_ms = 1000;    /* (mdm_auto_restart_ms=N overrides: 4000 was the old test value) */
 static uint32_t mdm_modem_node = 2;
 static bool mdm_hello_heard, mcfg_dig_done;
 static volatile bool mdm_quiescing;
