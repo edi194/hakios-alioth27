@@ -29,6 +29,8 @@ HAKIOS_DEFINE_SAY(true)
 #include "spmi.h"
 #include "cmd_db.h"                    /* the RPMh resources of the amplifiers' supplies, by name */
 #include "rpmh.h"                      /* ... and the request that switches them */
+#include "qcom_cc.h"                   /* the GCC votes for the serial engine's clocks */
+#include "geni_i2c.h"                  /* ... and the I2C engine itself, when the bit-bang is not believed */
 
 #define wait_ms(ms)             hakios_wait_ms((ms), false)
 
@@ -418,6 +420,131 @@ boost_on(void)
 	}
 }
 
+/* ---- the serial engine (GENI I2C) ------------------------------------------------------------- */
+
+/*
+ * The engine's clock and its group's, voted for in GCC (soc: clocks { gcc }; the offsets and vote bits are
+ * the board's: cs35l41 { } clocks, vote-register, votes, from tools/qupclocks.py gcc-sm8250.c 0 3).
+ */
+#define GCC_SIZE                0x100000UL
+#define CLOCK_OFF               (1u << 31)
+
+static vm_offset_t gcc;
+static struct hakios_cc gcc_cc = { .name = "gcc" };
+static struct hakios_cc_journal gcc_journal;
+static struct hakios_geni_i2c geni;
+
+static bool
+se_clocks_on(void)
+{
+	const struct hakios_board *board = hakios_board();
+	const struct hakios_cc_rcg xo = { .source = 0, .halves = 2 };   /* the crystal, undivided */
+	uint32_t group = 0, engine;
+
+	if (board->clocks.gcc == 0 || board->cs35l41.serial_engine == 0 || board->cs35l41.se_clock == 0) {
+		say("cs35l41: the board names no serial engine or clocks: the I2C engine is not used\n");
+		return false;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		group |= 1u << board->cs35l41.vote[i];
+	}
+	engine = 1u << board->cs35l41.vote[4];
+	if (gcc == 0) {
+		gcc = ml_io_map(board->clocks.gcc, GCC_SIZE);
+	}
+	if (gcc == 0) {
+		say("cs35l41: the clock controller at %#x cannot be mapped\n", board->clocks.gcc);
+		return false;
+	}
+	gcc_cc.base = gcc;
+	(void)hakios_cc_votes_on(&gcc_journal, &gcc_cc, board->cs35l41.vote_register, group, "qup wrapper");
+	/* the engine's rate from us, not its preset table, and the crystal undivided: 19.2 MHz */
+	wr(gcc + board->cs35l41.se_clock + 0x18, rd(gcc + board->cs35l41.se_clock + 0x18) & ~1u);
+	if (!hakios_cc_rcg_set(&gcc_journal, &gcc_cc, board->cs35l41.se_clock + 0x04, &xo, 8, "se")) {
+		say("cs35l41: the serial engine's rate generator does not take its configuration\n");
+		return false;
+	}
+	(void)hakios_cc_votes_on(&gcc_journal, &gcc_cc, board->cs35l41.vote_register, engine, "se");
+	for (unsigned i = 0; i < 1000; i++) {
+		if (hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.m_ahb_clock)) &&
+		    hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.s_ahb_clock)) &&
+		    !(rd(gcc + board->cs35l41.se_clock) & CLOCK_OFF)) {
+			say("cs35l41: the serial engine's clocks are on: %#x %#x %#x\n", rd(gcc + board->cs35l41.m_ahb_clock),
+			    rd(gcc + board->cs35l41.s_ahb_clock), rd(gcc + board->cs35l41.se_clock));
+			return true;
+		}
+		spin_us(10);
+	}
+	say("cs35l41: the serial engine's clocks stay off: %#x %#x %#x\n", rd(gcc + board->cs35l41.m_ahb_clock),
+	    rd(gcc + board->cs35l41.s_ahb_clock), rd(gcc + board->cs35l41.se_clock));
+	return false;
+}
+
+/* the engine set up for I2C at 100 kHz; false, and said, if it is not */
+static bool
+geni_setup(void)
+{
+	const struct hakios_board *board = hakios_board();
+	const char *wrong;
+
+	geni.se.name = "the amplifiers' I2C engine";
+	geni.se.base = ml_io_map(board->cs35l41.serial_engine, GENI_SE_SIZE);
+	geni.source_hz = 19200000;      /* the rate se_clocks_on() set */
+	geni.clock_select = 0;
+	if (geni.se.base == 0) {
+		say("cs35l41: the serial engine at %#x cannot be mapped\n", board->cs35l41.serial_engine);
+		return false;
+	}
+	wrong = hakios_geni_i2c_setup(&geni, 100000);
+	if (wrong != NULL) {
+		say("cs35l41: the I2C engine is not set up: %s\n", wrong);
+		return false;
+	}
+	return true;
+}
+
+/* one 32-bit register of one amplifier, read through the I2C engine (4 bytes of address, then 4 of data) */
+static bool
+geni_read32(uint8_t address, uint32_t reg, uint32_t *value)
+{
+	uint8_t reg_bytes[4] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg };
+	uint8_t data[4] = { 0 };
+	struct hakios_geni_i2c_msg msgs[2] = { { address, false, reg_bytes, 4 }, { address, true, data, 4 } };
+
+	if (hakios_geni_i2c_transfer(&geni, msgs, 2) != NULL) {
+		return false;
+	}
+	*value = (uint32_t)data[0] << 24 | (uint32_t)data[1] << 16 | (uint32_t)data[2] << 8 | data[3];
+	return true;
+}
+
+/* each amplifier's chip ID and revision, read through the I2C engine; true if one answered */
+static bool
+probe_amps_geni(const char *when)
+{
+	const struct hakios_board *board = hakios_board();
+	bool any = false;
+
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = board->cs35l41.address[i];
+		uint32_t id = 0, revision = 0;
+
+		if (!geni_read32(address, CS35L41_DEVID_REG, &id)) {
+			say("cs35l41: %sthe amplifier %#x did not answer\n", when, address);
+			continue;
+		}
+		any = true;
+		if (!geni_read32(address, CS35L41_REVID_REG, &revision)) {
+			say("cs35l41: %sthe amplifier %#x answered with ID %#x, but not its revision\n", when, address, id);
+			continue;
+		}
+		say("cs35l41: %sthe amplifier %#x: chip ID %#x%s, revision %#x%s\n", when, address, id,
+		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
+		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
+	}
+	return any;
+}
+
 /*
  * The amplifiers again, once the sound's MI2S port runs (sound.c calls this after afe_on()): their bit
  * clock is what they lock to, and without it they do not answer on I2C. The reset is released and left
@@ -471,4 +598,21 @@ hakios_cs35l41_probe(void)
 		bus.half_bit_us = 0;
 	}
 	addresses_and_interrupts();
+	/* and the real engine, if the bit-bang was not believed: its clocks, the pins to its function, I2C set up */
+	if (se_clocks_on()) {
+		gpio_configure(bus.sda, 1, PULL_NONE, 2, false);       /* the serial engine's function on the two pins */
+		gpio_configure(bus.scl, 1, PULL_NONE, 2, false);
+		say("cs35l41: gpio%u/%u given to the serial engine (function 1)\n", bus.sda, bus.scl);
+		if (geni_setup()) {
+			(void)probe_amps_geni("through the I2C engine, ");
+			for (uint8_t address = 0x40; address <= 0x43; address++) {
+				uint32_t id = 0;
+
+				if (geni_read32(address, CS35L41_DEVID_REG, &id)) {
+					say("cs35l41: through the I2C engine, address %#x answers: chip ID %#x\n", address, id);
+				}
+			}
+			hakios_geni_i2c_release(&geni);
+		}
+	}
 }

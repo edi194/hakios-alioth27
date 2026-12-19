@@ -365,6 +365,10 @@ struct hakios_board {
 		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
 		uint8_t enable_count;            /* speaker enable lines, only read */
 		uint8_t enables[2];
+		uint32_t serial_engine;         /* the QUP serial engine's registers (i2c@98c000: SE3); 0: not given */
+		uint32_t m_ahb_clock, s_ahb_clock, se_clock;   /* its GCC branches, by their register offsets */
+		uint32_t vote_register;         /* where the application processor votes for them in GCC */
+		uint8_t vote[5];                /* ... the bit of each: qup core 2x, core, m_ahb, s_ahb, the engine */
 	} cs35l41;
 
 	/*

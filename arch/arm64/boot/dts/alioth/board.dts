@@ -100,6 +100,10 @@
 		addresses = <0x40 0x41>;
 		interrupts = <113 112>;
 		enables = <26 127>;            // the tree's spkr_*_sd_n lines: read, not driven
+		serial-engine = <0x0098c000>;  // qupv3_se3_i2c: i2c@98c000
+		clocks = <0x17004 0x17008 0x1739c>; // gcc_qupv3_wrap_0_m_ahb_clk, _s_ahb_clk, gcc_qupv3_wrap0_s3_clk
+		vote-register = <0x52008>;     // the application processor's clock votes in GCC
+		votes = <9 8 6 7 13>;          // wrap 0's core 2x, core, m_ahb, s_ahb, and serial engine 3's
 	};
 
 	// The sound path to the two Cirrus CS35L41 amplifiers: I2C SE3 (GPIO119 data, GPIO120 clock),
