@@ -1057,6 +1057,7 @@ static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic
 static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
 static uint32_t adc4;                   /* boot-arg mic_adc4=1 (a test): ADC4 (the top microphone, MIC BIAS4, DP2) up, for decimator 0 */
 static uint32_t both;                   /* boot-arg mic_both=1 (a test): both decimators up -- DEC1 from ADC1, DEC0 from ADC4 -- as Android's two-microphone path */
+static uint32_t trace;                  /* boot-arg mic_trace=1 (a test): every period's peak and mean said, the first 120 of them */
 static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's analog gain, 0 to 20 (Xiaomi's path: 6; 20, the most, a test) */
 /*
  * The ADC's mode, ADC_MODE_VAL (wcd938x.c): 1 HIFI, 2 LO_HIF, 3 NORMAL, 5 LP, 9 ULP1, 0xB ULP2. The mixer
@@ -2157,17 +2158,29 @@ listen(bool for_darwin)
 			if (got > 0) {
 				heard_ms = elapsed_ms;
 			}
+			{
+				uint32_t period_peak = 0;
+				int64_t period_sum = 0;
+
 			for (uint32_t i = 0; i < got; i++) {
 				int32_t v = samples[i];
 				uint32_t a = (uint32_t)(v < 0 ? -v : v);
 
 				sum += v;
+				period_sum += v;
 				squares += (uint64_t)((int64_t)v * v);
 				if (MIC_CHANNELS == 2) {
 					ch_squares[i & 1] += (uint64_t)((int64_t)v * v);
 					ch_samples[i & 1]++;
 				}
 				peak = a > peak ? a : peak;
+				period_peak = a > period_peak ? a : period_peak;
+			}
+			if (trace && periods < 120) {
+				say("mic: period %u: %u samples, peak %u, mean %lld, first %d %d %d %d\n", periods, got, period_peak,
+				    got ? period_sum / (int64_t)got : 0, got > 0 ? samples[0] : 0, got > 1 ? samples[1] : 0,
+				    got > 2 ? samples[2] : 0, got > 3 ? samples[3] : 0);
+			}
 			}
 			frames += got / MIC_CHANNELS;
 			samples_got += got;
@@ -2548,6 +2561,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_channels", &mic_channels, sizeof(mic_channels));
 	PE_parse_boot_argn("mic_afe_ch", &afe_channel, sizeof(afe_channel));
 	PE_parse_boot_argn("mic_both", &both, sizeof(both));
+	PE_parse_boot_argn("mic_trace", &trace, sizeof(trace));
 	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));

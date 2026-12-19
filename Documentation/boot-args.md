@@ -328,6 +328,7 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `mic` | here happens unless boot-arg mic=N asks for it, with adsp=1 (board/adsp.c), which calls hakios_mic_dsp_up() once the DSP's audio services are up. |
+| `mic_trace` | mic_trace=1 (a test): every period's peak, mean and first four samples said, the first 120 periods (2.4 s) |
 | `mic_adc` | mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held), |
 | `mic_adc2` | mic_adc2=1 (a test): ADC2 and MIC BIAS2 set up as ADC1's are, its data on SWR_MIC1 (with `mic_input=2`) |
 | `mic_adc4` | mic_adc4=1 (a test): ADC4 (the top microphone), MIC BIAS4 and SoundWire DP2 up, for decimator 0 (`mic_dec=0 mic_input=4`) |
