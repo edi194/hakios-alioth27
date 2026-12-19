@@ -200,5 +200,30 @@ hakios_cs35l41_init(void)
 			}
 		}
 	}
+	/* the amplifiers again, now that their boost enable is high */
+	wait_ms(10);
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = board->cs35l41.address[i];
+		uint32_t id = 0, revision = 0;
+		bool answered = false;
+
+		for (unsigned attempt = 0; attempt < 3 && !answered; attempt++) {
+			answered = read32(address, CS35L41_DEVID_REG, &id);
+			if (!answered) {
+				wait_ms(20);
+			}
+		}
+		if (!answered) {
+			say("cs35l41: after the boost enable, the amplifier %#x did not answer (three tries)\n", address);
+			continue;
+		}
+		if (!read32(address, CS35L41_REVID_REG, &revision)) {
+			say("cs35l41: after the boost enable, %#x answered ID %#x but no revision\n", address, id);
+			continue;
+		}
+		say("cs35l41: after the boost enable, the amplifier %#x: chip ID %#x%s, revision %#x%s\n", address, id,
+		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
+		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
+	}
 	reset_restore();
 }
