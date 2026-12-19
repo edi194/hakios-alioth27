@@ -150,6 +150,7 @@ hakios_cs35l41_init(void)
 		/* read only: which SPMI channels are SID 2's, and their GPIO register block's first words */
 		struct hakios_spmi arb;
 		unsigned seen = 0;
+		int boost = -1;
 
 		if (!hakios_spmi_map(&arb)) {
 			say("cs35l41: no SPMI arbiter to look at (spmi { })\n");
@@ -163,6 +164,9 @@ hakios_cs35l41_init(void)
 				if (map == 0 || (SPMI_ID_OF(map) >> 8) != 2) {
 					continue;
 				}
+				if (SPMI_ID_OF(map) == 0x2c5) {
+					boost = (int)n;
+				}
 				hakios_spmi_lock();
 				p40 = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x40, &v40, 1);
 				p44 = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x44, &v44, 1);
@@ -173,6 +177,27 @@ hakios_cs35l41_init(void)
 				seen++;
 			}
 			say("cs35l41: %u channels of slave 2 looked at\n", seen);
+			if (boost >= 0) {
+				/* PM8150B GPIO5, the vdd_boost_vreg enable: output, high (the SPMI GPIO block of camera.c) */
+				vm_offset_t obs = hakios_spmi_observer(&arb, (uint32_t)boost), write = hakios_spmi_map_write(&arb, (uint32_t)boost);
+				uint8_t b40 = 0, b44 = 0, b46 = 0, a40 = 0, a44 = 0, a46 = 0;
+				const char *w40 = "no write channel", *w44 = "no write channel";
+
+				if (write != 0) {
+					hakios_spmi_lock();
+					(void)hakios_spmi_read(obs, 0x40, &b40, 1);
+					(void)hakios_spmi_read(obs, 0x44, &b44, 1);
+					(void)hakios_spmi_read(obs, 0x46, &b46, 1);
+					w40 = hakios_spmi_write(write, 0x40, 0x1);
+					w44 = hakios_spmi_write(write, 0x44, 0x80);
+					(void)hakios_spmi_read(obs, 0x40, &a40, 1);
+					(void)hakios_spmi_read(obs, 0x44, &a44, 1);
+					(void)hakios_spmi_read(obs, 0x46, &a46, 1);
+					hakios_spmi_unlock();
+				}
+				say("cs35l41: PM8150B GPIO5 (channel %d): before 0x40 %#x 0x44 %#x 0x46 %#x; writes %s/%s; after 0x40 %#x 0x44 %#x 0x46 %#x\n",
+				    boost, b40, b44, b46, w40 ? w40 : "ok", w44 ? w44 : "ok", a40, a44, a46);
+			}
 		}
 	}
 	reset_restore();
