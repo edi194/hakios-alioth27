@@ -118,6 +118,7 @@ Boot arguments (all opt-in; plain boots do not touch the modem):
 | `mdm_xtra=0`, `mdm_time=0`, `mdm_xtra_part=N` | LOC assistance switches. |
 | `mdm_bhi_probe=N`, `mdm_bhi_corrupt=N`, `mdm_bhi_corrupt_at=N`, `mdm_ats=1`, `mdm_gen=N`, `mdm_pon_type=N` | Low-level diagnostic probes from the 16.5 port (see `alioth_mdm.c`); leave at defaults for normal runs. |
 | `mdm_dma_reuse=0` | Turn off the restart's reuse of the last bring-up's DMA memory: by default a restarted X55 gets that same physical memory at new modem addresses instead of another `kmem_alloc_contig` (after a few bring-ups there is no 4 MB piece left for it). |
+| `mdm_timing=0` | Turn off the `mdm: timing: <stage> at N ms` lines of a CommCenter bring-up (on by default). |
 | `wds_serial=0` | Turn off the WDS start gate: by default the bridge keeps one WDS Start Network in flight to the X55 and holds the others in order (the X55's WDS blocks on the first and answers the ones behind it "device not ready"); after 30 s without an answer the waiting ones are answered by the bridge, not sent. |
 | `wds_restart_delay_ms=N` | Milliseconds to wait after a Stop answer before the next Start of that client (default 1500); 0 sends it at once. |
 

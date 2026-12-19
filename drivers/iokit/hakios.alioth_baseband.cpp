@@ -199,6 +199,13 @@ static struct cbp_client bb_pdp_clients[CBQ_MAX_CLIENTS];
 static uint32_t bb_pdp_owners[CBQ_MAX_CLIENTS];
 static enum wds_binding bb_wds_bindings[CBQ_MAX_CLIENTS];
 static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Network was sent (bb_lock)
+// The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
+// client of the second line must not be forced to the first.
+static uint8_t bb_wds_bind_sub[14] = {
+  0x00, 0xaf, 0xfe, 0xaf, 0x00, 0x07, 0x00,
+  0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00
+};
+static uint32_t bb_last_host_sub = 1;
 // One WDS Start Network to the X55 at a time: its WDS blocks on the first start (no answer at all) and answers the ones
 // behind it "device not ready" (0x1a); several in flight ended with the modem resetting. Starts of other clients wait
 // here, in order, until the one in flight is answered (or a Stop on its port is). After 30 s without an answer the
@@ -1384,10 +1391,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     // the modem's EFS default data subscription may still point to subscription 2, causing
     // CM_ACL_FAILURE (verbose 3/1042) on every single-SIM CommCenter WDS Start Network unless
     // each WDS client binds Subscription 1 (PRIMARY) via WDS Bind Subscription (0x00af).
-    static const uint8_t wds_bind_sub1[14] = {
-      0x00, 0xaf, 0xfe, 0xaf, 0x00, 0x07, 0x00,
-      0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00
-    };
     const uint32_t slot = r.local_port - CBQ_PORT_BASE;
     if (r.service == BB_SVC_WDA && slot < CBQ_MAX_CLIENTS && sdu[0] == CBQ_QMI_REQUEST && cbd_sdu_ok(sdu, n) &&
         cbd_rd16(sdu + 3) == CBD_WDA_SET_DATA_FORMAT && n <= sizeof bb_wda_req) {
@@ -1413,9 +1416,17 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (msg == WDS_BIND_SUBSCRIPTION) {
       uint32_t len = 0;
       const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
+      if (v && len >= 1) {
+        bb_last_host_sub = len >= 4 ? (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24) : v[0];
+        bb_wds_bind_sub[10] = (uint8_t)bb_last_host_sub;
+        bb_wds_bind_sub[11] = (uint8_t)(bb_last_host_sub >> 8);
+        bb_wds_bind_sub[12] = (uint8_t)(bb_last_host_sub >> 16);
+        bb_wds_bind_sub[13] = (uint8_t)(bb_last_host_sub >> 24);
+      }
       static uint32_t said;
       if (said++ < 8)
-        BB_LOG("WDS host bind subscription %u (TLV %u bytes) cid %u\n", v && len ? v[0] : 0xffffu, len, r.cid);
+        BB_LOG("WDS host bind subscription %u (TLV %u bytes) cid %u: the fallback bind now %u\n", v && len ? v[0] : 0xffffu, len,
+               r.cid, bb_last_host_sub);
     }
     if (msg == CBP_START) {
       uint32_t len = 0;
@@ -1449,7 +1460,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       break;
     }
     const enum wds_bind_action action = wds_bind_action_for(binding, msg);
-    if (action == WDS_BIND_BEFORE && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
+    if (action == WDS_BIND_BEFORE && bb_queue_tx(r.local_port, r.node, r.port, bb_wds_bind_sub, sizeof bb_wds_bind_sub))
       binding = WDS_FALLBACK;
     // A Start right after the Stop answered waits: the X55 was seen never answering that one.
     if (msg == CBP_START && bb_wds_serial && bb_now_ms() < bb_wds_start_not_before && bb_wds_start_hold(r, sdu, n))
@@ -1475,7 +1486,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (bb_forward(r, sdu, n)) {
       if (action == WDS_RECORD_EXPLICIT)
         binding = WDS_EXPLICIT;
-      else if (action == WDS_BIND_AFTER_MUX && bb_queue_tx(r.local_port, r.node, r.port, wds_bind_sub1, sizeof wds_bind_sub1))
+      else if (action == WDS_BIND_AFTER_MUX && bb_queue_tx(r.local_port, r.node, r.port, bb_wds_bind_sub, sizeof bb_wds_bind_sub))
         binding = WDS_FALLBACK;
     } else if (msg == CBP_START) {
       bb_wds_start_release(r.local_port, cbd_rd16(sdu + 1), "not sent");
@@ -3176,7 +3187,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     if (r.service == CBD_SVC_WDS && message == 0x00afu && txn == 0xfeafu) {
       static uint32_t bound_logs;
       if (bound_logs++ < 24)
-        BB_LOG("WDS auto bind sub 1 port 0x%x cid %u err 0x%x\n", dst_port, r.cid,
+        BB_LOG("WDS auto bind sub %u port 0x%x cid %u err 0x%x\n", bb_last_host_sub, dst_port, r.cid,
                cbd_sdu_ok(sdu, size) ? cbd_error(sdu, size) : 0xfffeu);
       IOLockUnlock(bb_lock);
       return 1;
