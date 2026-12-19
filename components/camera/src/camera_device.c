@@ -453,8 +453,12 @@ struct output {
 
 static void let_go(struct output *out);
 
-#define OUTPUTS 3
-static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
+/*
+ * Depth is an output of its own: the camera plist's formats name it and the source node asks for it, and
+ * a name left out here (its handler dropped) was "Output can't be nil" in cameracaptured.
+ */
+#define OUTPUTS 4
+static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage", "Depth" };
 
 #define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
 
