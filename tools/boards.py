@@ -1219,6 +1219,11 @@ def table_text(socs, boards):
                        f'.interrupt = {{ {amps["interrupts"][0]}, {amps["interrupts"][1]} }},\n\t\t\t'
                        f'.sound_pin = {{ {", ".join(str(pin) for pin in amps["sound_pins"])} }}, '
                        f'.sound_function = {amps["sound_function"]}, .tdm = {amps.get("tdm", 0)} }},')
+        cs35l41 = board.get('cs35l41')
+        if cs35l41:
+            out.append(f'\t\t.cs35l41 = {{ .sda = {cs35l41["sda"]}, .scl = {cs35l41["scl"]}, .reset = {cs35l41["reset"]}, '
+                       f'.address = {{ {cs35l41["addresses"][0]:#04x}, {cs35l41["addresses"][1]:#04x} }}, '
+                       f'.interrupt = {{ {cs35l41["interrupts"][0]}, {cs35l41["interrupts"][1]} }} }},')
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')
