@@ -4664,6 +4664,7 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 			return err;
 		}
 		if (!iphw_tx_open) {
+			alioth_mhi_report_state(&mhi);
 			err = alioth_mhi_open(&mhi, IPHW_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPHW_TX_ER, IPHW_ELEMENTS,
 			    IPHW_PACKET, NULL, NULL);
 			if (err != 0) {
@@ -4673,6 +4674,7 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 			iphw_tx_open = true;
 		}
 		if (!iphw_rx_open) {
+			alioth_mhi_report_state(&mhi);
 			err = alioth_mhi_open(&mhi, IPHW_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPHW_RX_ER, IPHW_ELEMENTS,
 			    IPHW_PACKET, iphw_received, NULL);
 			if (err != 0) {
@@ -5004,6 +5006,19 @@ step_cc(void)
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 		umi_bb_modem_lost();
 		return false;
+	}
+	{
+		/* mdm_iphw_delay_ms=N (diagnosis): the X55 can be given more time before IP_HW0 is started,
+		 * if the first open fails because its data path is not up yet. 0: straight on. */
+		uint32_t delay_ms = 0;
+
+		if (PE_parse_boot_argn("mdm_iphw_delay_ms", &delay_ms, sizeof(delay_ms)) && delay_ms != 0) {
+			say("mdm: cc: waiting %u ms before IP_HW0 (mdm_iphw_delay_ms)\n", delay_ms);
+			for (uint32_t waited = 0; waited < delay_ms; waited += 100) {
+				(void)cc_service_drain(NULL);
+				delay_for_interval(100, NSEC_PER_MSEC);
+			}
+		}
 	}
 	if (cc_find_service(0x1au, &wda_node, &wda_port)) {
 		uint32_t dl_max = 0;

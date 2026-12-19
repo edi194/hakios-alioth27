@@ -119,6 +119,8 @@ int alioth_mhi_poll(struct alioth_mhi *);
 int alioth_mhi_wait_ee(struct alioth_mhi *, uint32_t ee, unsigned timeout_ms);
 /* Diagnosis at a fault: each open channel's ring and completion counts, one line each. */
 void alioth_mhi_report_channels(struct alioth_mhi *);
+/* Diagnosis before a channel is opened: MHI state and the event rings' contexts. */
+void alioth_mhi_report_state(struct alioth_mhi *);
 /* Offload channel/event helpers for ADSP mhi_sat (generic context + START/STOP/RESET channel commands). */
 #define ALIOTH_MHI_CMD_RESET    0x10u
 #define ALIOTH_MHI_CMD_STOP     0x11u

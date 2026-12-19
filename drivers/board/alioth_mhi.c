@@ -829,6 +829,22 @@ command(struct alioth_mhi *host, unsigned type, unsigned number)
 	return ETIMEDOUT;
 }
 
+/* Diagnosis before a channel is opened: the MHI state and every event ring's context, one line each. */
+void
+alioth_mhi_report_state(struct alioth_mhi *host)
+{
+	if (host == NULL || host->io == NULL) {
+		return;
+	}
+	say(host, "MHI: report: state, ee, status", host->state, host->ee, rd(host, MHISTATUS));
+	say(host, "MHI: report: control, config, hw events", rd(host, MHICTRL), rd(host, MHICFG), host->hw_events_ready ? 1u : 0u);
+	for (unsigned i = 0; i < event_ring_count(host); i++) {
+		volatile uint32_t *c = context_of(&host->event_contexts, i);
+
+		say(host, "MHI: report: event base, len, wp", i, (uint32_t)mhi_get64(c, 3), (uint32_t)mhi_get64(c, 9));
+	}
+}
+
 int
 alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, unsigned event_ring, unsigned elements,
     uint32_t slot, alioth_mhi_receive receive, void *receive_context)
@@ -897,6 +913,8 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 		channel_doorbell(host, c);
 	}
 	say(host, "MHI: channel open: number, direction, elements", number, direction, elements);
+	say(host, "MHI:   ring, buffers, slot", (uint32_t)c->ring.dma.address, (uint32_t)c->buffers.address, slot);
+	say(host, "MHI:   event, burst, start code", event_ring, c->burst ? 1u : 0u, (uint32_t)host->command_code);
 	return 0;
 }
 
