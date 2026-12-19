@@ -1044,7 +1044,7 @@ static uint8_t bank_now;
 static uint32_t adc_on = 1;             /* boot-arg mic_adc=0 (a test): ADC1 and its mic bias left off, the port alone */
 static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus and ports of Android's one-microphone tables */
 static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
-static uint32_t scan;                   /* boot-arg mic_scan=1 (a test): SMIC MUX1's input changes every second, SWR_MIC0 to SWR_MIC7 */
+static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC MUX1's input changes every second (SWR_MIC0..7), 2 the master's DP1 sample interval (0..15) */
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 
 /*
@@ -1201,6 +1201,35 @@ datapath_on(void)
 		}
 	}
 	return true;
+}
+
+/*
+ * What the codec's TX side is left with, said: for a run where the data is silent, which register is
+ * not as wanted (a mute, a clock, the mode) is then in the log.
+ */
+static void
+codec_state(void)
+{
+	static const struct { const char *name; uint16_t reg; } regs[] = {
+		{ "ANA_BIAS", 0x3001 }, { "ANA_TX_CH1 (ADC1)", 0x300e }, { "ANA_TX_CH2", 0x300f },
+		{ "ANA_MICB1", 0x3022 }, { "SWR_TX_CLK_RATE", 0x3405 }, { "CDC_ANA_CLK_CTL", 0x3408 },
+		{ "CDC_DIG_CLK_CTL", 0x3409 }, { "TX_ANA_MODE_0_1", 0x3410 }, { "CDC_ANA_TX_CLK_CTL", 0x3417 },
+		{ "CDC_REQ_CTL", 0x3457 }, { "TX_MODE_DBG_EN", 0x347f }, { "TX_MODE_DBG_0_1", 0x3480 },
+		{ "TX_MODE_DBG_2_3", 0x3481 }, { "LB_IN_SEL_CTL", 0x3482 }, { "LOOP_BACK_MODE", 0x3483 },
+		{ "SWR_HM_TEST_TX_0", 0x3486 }, { "TX_DATA_EDGE_CTL", 0x349f }, { "DP1 INT", 0x100 },
+		{ "DP1 INTMASK", 0x101 }, { "DP1 PORTCTRL", 0x102 }, { "DP1 BLOCKCTRL1", 0x103 },
+		{ "DP1 PREPARESTATUS", 0x104 }, { "DP1 SAMPLECTRL1", 0x122 }, { "DP1 OFFSETCTRL1", 0x124 },
+		{ "DP1 LANECTRL", 0x128 },
+	};
+
+	step("the codec's TX registers, as they are left");
+	for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+		uint8_t value = 0;
+
+		if (swr_read(codec_device, regs[i].reg, &value)) {
+			say("mic: the codec's %s (%#04x) = %#x\n", regs[i].name, regs[i].reg, value);
+		}
+	}
 }
 
 /* "MIC BIAS1" (wcd938x_micbias_control(MICB_ENABLE)), then ADC1's request (wcd938x_enable_req()) in "low power" mode */
@@ -1827,11 +1856,17 @@ listen(bool for_darwin)
 		say("mic: LISTENING: %u reads of 20 ms given to the DSP; for %u s\n", MIC_PERIODS, mic_secs);
 	}
 	step(NULL);             /* (listening is long by design: the watchdog is not for it) */
-	if (scan) {
+	if (scan == 1) {
 		if (!put_bits(&tx_macro, "SMIC MUX1: the scan starts at SWR_MIC0", TX_DEC_MUX_CFG0, 0x0f, 1)) {
 			return false;
 		}
 		say("mic: the scan: SMIC MUX1 is SWR_MIC0 for the first second, then SWR_MIC1 ... SWR_MIC7, one a second\n");
+	} else if (scan == 2) {
+		if (!put_bits(&tx_swr, "DP_PORT_CTRL (port 1): the scan starts at sample interval 0", SWRM_DP_PORT_CTRL_BANK(1, bank_now),
+		    0xff, 0)) {
+			return false;
+		}
+		say("mic: the scan: the master's DP1 sample interval is 0 for the first second, then 1 ... 15, one a second\n");
 	}
 	for (;;) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now);
@@ -1941,7 +1976,7 @@ listen(bool for_darwin)
 				    rms, peak, sum / (int64_t)frames, reads_done, read_errors, unmuted ? "" : " (muted)",
 				    settled ? "" : " (settling)");
 			}
-			if (scan) {
+			if (scan == 1) {
 				uint32_t was = seconds % 8 ? seconds % 8 : 8;   /* (1..8: SWR_MIC0..7) */
 				uint32_t now_input = was == 8 ? 1 : was + 1;
 
@@ -1949,6 +1984,15 @@ listen(bool for_darwin)
 					return false;
 				}
 				say("mic: the scan: second %u was SWR_MIC%u; SMIC MUX1 is SWR_MIC%u now\n", seconds, was - 1, now_input - 1);
+			} else if (scan == 2) {
+				uint32_t next_si = seconds % 16;
+
+				if (!put_bits(&tx_swr, "DP_PORT_CTRL (port 1): the scan's sample interval",
+				    SWRM_DP_PORT_CTRL_BANK(1, bank_now), 0xff, next_si)) {
+					return false;
+				}
+				say("mic: the scan: second %u was the master's DP1 sample interval %u; it is %u now\n", seconds,
+				    (next_si + 15) % 16, next_si);
 			}
 			frames = periods = empty = peak = 0;
 			sum = 0;
@@ -2054,7 +2098,13 @@ path_up(void)
 		return false;
 	}
 	step("the SoundWire data path");
-	return datapath_on();
+	if (!datapath_on()) {
+		return false;
+	}
+	if (!quiet) {
+		codec_state();
+	}
+	return true;
 }
 
 /*
