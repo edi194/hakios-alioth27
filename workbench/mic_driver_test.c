@@ -780,6 +780,10 @@ the_ring_darwin_reads(void)
 
 #define VA_AT   0x3370000u              /* (the VA and TX macros of the model: memory, wherever they are) */
 #define TX_AT   0x3220000u
+/* decimator 1's registers, which these scenarios test (the driver's are chosen at run time, mic_dec) */
+#define TX_ADC_MUX1_CFG0        0x108
+#define TX1_PATH_CFG0           0x484
+#define TX1_PATH_SEC2          0x498
 
 static void
 macros(uint32_t id0, uint32_t id1, uint32_t cfg0)
