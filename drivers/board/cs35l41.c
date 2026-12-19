@@ -38,6 +38,7 @@ static struct i2c_gpio bus;
 #include "i2c_gpio.h"
 
 static uint32_t reset_cfg, reset_io;
+static bool quiet;                     /* a retry's NACKs are not each said */
 
 /* the two chips' shared reset: low, then high, as the phone's own driver leaves it */
 static void
@@ -104,13 +105,15 @@ read32(uint8_t address, uint32_t reg, uint32_t *value)
 	}
 	i2c_gpio_stop(&bus);
 	i2c_gpio_give_back(&bus);
-	if (!answered) {
+	if (!answered && !quiet) {
 		say("cs35l41: %#x: no answer to %s (gpio%u reads %u, gpio%u reads %u)\n", address, phase, bus.sda,
 		    i2c_gpio_level(bus.sda), bus.scl, i2c_gpio_level(bus.scl));
 	}
 	*value = got;
 	return answered;
 }
+
+#define CS35L41_OTP_STATUS     0x0001001cu     /* bit 1: the OTP boot is done (the 16.5 driver waits on it) */
 
 /* each amplifier's chip ID and revision, said; `when` goes before it ("after the boost enable, ").
  * True if at least one amplifier answered. */
@@ -122,21 +125,35 @@ probe_amps(const char *when)
 
 	for (unsigned i = 0; i < 2; i++) {
 		uint8_t address = board->cs35l41.address[i];
-		uint32_t id = 0, revision = 0;
+		uint32_t id = 0, revision = 0, status = 0;
+		unsigned waited;
 		bool answered = false;
 
-		for (unsigned attempt = 0; attempt < 3 && !answered; attempt++) {
+		/* A chip just out of reset NACKs while its OTP boots (about 100 ms): ask again for 300 ms */
+		for (waited = 0; waited < 300 && !answered; waited += 10) {
+			quiet = true;
 			answered = read32(address, CS35L41_DEVID_REG, &id);
+			quiet = false;
 			if (!answered) {
-				wait_ms(20);
+				wait_ms(10);
 			}
 		}
 		if (!answered) {
-			say("cs35l41: %sthe amplifier %#x did not answer (three tries): it may be unpowered, or held in reset\n", when,
+			say("cs35l41: %sthe amplifier %#x did not answer in 300 ms: it may be unpowered, or held in reset\n", when,
 			    address);
 			continue;
 		}
 		any = true;
+		say("cs35l41: %sthe amplifier %#x answered after %u ms\n", when, address, waited);
+		/* the OTP boot done, before the first real register: what Linux and the 16.5 driver wait on */
+		for (waited = 0; waited < 100; waited++) {
+			if (read32(address, CS35L41_OTP_STATUS, &status) && (status & 2)) {
+				break;
+			}
+			wait_ms(1);
+		}
+		say("cs35l41: %sthe amplifier %#x: OTP/core ready %s (0x1001c %#x after %u ms)\n", when, address,
+		    (status & 2) ? "yes" : "NOT SAID", status, waited);
 		if (!read32(address, CS35L41_REVID_REG, &revision)) {
 			say("cs35l41: %sthe amplifier %#x answered with ID %#x, but not its revision\n", when, address, id);
 			continue;
@@ -271,7 +288,8 @@ hakios_cs35l41_init(void)
 			}
 			say("cs35l41: %u channels with a non-zero GPIO block, of all the SPMI channels\n", seen);
 			if (boost >= 0) {
-				/* PM8150B GPIO5, the vdd_boost_vreg enable: output, high (the SPMI GPIO block of camera.c) */
+				/* PM8150B GPIO5, vdd_boost_vreg: output, high (the SPMI GPIO block of camera.c). It is
+				 * the haptics' boost: the amplifiers' supplies are PM8150 S4A and VPH_PWR. */
 				vm_offset_t obs = hakios_spmi_observer(&arb, (uint32_t)boost), write = hakios_spmi_map_write(&arb, (uint32_t)boost);
 				uint8_t b40 = 0, b44 = 0, b46 = 0, a40 = 0, a44 = 0, a46 = 0;
 				const char *w40 = "no write channel", *w44 = "no write channel";
@@ -299,8 +317,9 @@ hakios_cs35l41_init(void)
 	reset_restore();
 }
 
-/* PM8150B GPIO5, the vdd_boost_vreg enable (SPMI slave 2, peripheral 0x2c5): output, high. The first probe
- * sets it; this asks again, in case the probe after the MI2S start ran first. */
+/* PM8150B GPIO5, vdd_boost_vreg in the tree (SPMI slave 2, peripheral 0x2c5): output, high. It is the
+ * haptics' boost, not the amplifiers': theirs are PM8150 S4A (1.8 V, VA) and VPH_PWR (VP), always-on rails
+ * the boot chain leaves on. Set as Android's always-on regulator leaves it. */
 static void
 boost_on(void)
 {
@@ -338,7 +357,7 @@ boost_on(void)
 		(void)hakios_spmi_read(obs, 0x40, &a40, 1);
 		(void)hakios_spmi_read(obs, 0x44, &a44, 1);
 		hakios_spmi_unlock();
-		say("cs35l41: PM8150B GPIO5 (channel %d): was 0x40 %#x 0x44 %#x; writes %s/%s; now 0x40 %#x 0x44 %#x\n",
+		say("cs35l41: PM8150B GPIO5 (channel %d, the haptics' boost, not the amplifiers' supply): was 0x40 %#x 0x44 %#x; writes %s/%s; now 0x40 %#x 0x44 %#x\n",
 		    boost, b40, b44, w40 ? w40 : "ok", w44 ? w44 : "ok", a40, a44);
 	}
 }

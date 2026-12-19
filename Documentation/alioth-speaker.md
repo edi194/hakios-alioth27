@@ -33,6 +33,12 @@ The register protocol is 32-bit big-endian address then data. Register 0 reads
 `0x00035a40` (chip ID), register 4 reads `0xb2` (rev B2). Digital volume is `0x6000`, an
 11-bit attenuation field in eighths of a dB, 0 dB at code 2048, at most 816 (-102 dB).
 
+The amplifiers' supplies are PM8150 S4A (1.8 V, VA) and VPH_PWR (VP), always-on rails of the
+phone; PM8150B GPIO5 (`vdd_boost_vreg`) is the haptics' boost, not theirs (mainline alioth's
+CS35L41 uses no GPIO for power). After a reset the chip NACKs for about 100 ms while its OTP
+boots: the probe keeps asking for 300 ms, then waits for bit 1 of `0x1001c` (OTP boot done), as
+Linux's `cs35l41` driver and the 16.5 port do, before it reads the chip ID.
+
 ## What the driver needs
 
 1. **A board schema.** `speaker-cs35l41 { }`: `sda`, `scl`, `reset`, `addresses` (slot 0
