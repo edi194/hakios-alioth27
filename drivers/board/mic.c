@@ -1222,8 +1222,9 @@ datapath_on(void)
 		uint8_t rate_now = 0;
 
 		if (swr_read(codec_device, WCD_SWR_TX_CLK_RATE, &rate_now)) {
-			say("mic: the codec's TX clock rate (0x%04x) is left %#x (4.8 MHz: the low bank's 1, the other's 0x10)\n",
-			    WCD_SWR_TX_CLK_RATE, rate_now);
+			say("mic: the codec's TX clock rate (0x%04x) is left %#x (mode %u: %s)\n", WCD_SWR_TX_CLK_RATE, rate_now,
+			    adc_mode, adc_rate == 0 ? "9.6 MHz" : adc_rate == 1 ? "4.8 MHz" : adc_rate == 5 ? "1.2 MHz" :
+			    adc_rate == 6 ? "0.6 MHz" : "2.4 MHz");
 		}
 	}
 	/* (what the codec's port says it is set to, both banks; its interrupts) */
@@ -2009,8 +2010,25 @@ listen(bool for_darwin)
 	} else {
 		say("mic: LISTENING: %u reads of 20 ms given to the DSP; for %u s\n", MIC_PERIODS, mic_secs);
 	}
+	uint8_t saved_lb[3] = { 0 };
+	bool saved_lb_taken = false;
+
 	step(NULL);             /* (listening is long by design: the watchdog is not for it) */
-	if (scan == 1) {
+	if (scan == 3) {
+		/*
+		 * The codec's loopback and TX mode debug registers, scanned: what each mode does is not
+		 * documented anywhere in the open drivers, so each value is tried for a second, and what
+		 * comes out (if anything) is the level line. They are put back at the end.
+		 */
+		if (swr_read(codec_device, 0x347f, &saved_lb[0]) && swr_read(codec_device, 0x3482, &saved_lb[1]) &&
+		    swr_read(codec_device, 0x3483, &saved_lb[2])) {
+			saved_lb_taken = true;
+			write_id = write_id < 14 ? write_id + 1 : 0;
+			swr_write(codec_device, 0x347f, 1, write_id);
+			say("mic: the scan: TX_MODE_DBG_EN on; LOOP_BACK_MODE and LB_IN_SEL_CTL 0 to 15, one a second (they were "
+			    "%#x %#x %#x)\n", saved_lb[0], saved_lb[1], saved_lb[2]);
+		}
+	} else if (scan == 1) {
 		if (!put_bits(&tx_macro, "SMIC MUX1: the scan starts at SWR_MIC0", TX_DEC_MUX_CFG0, 0x0f, 1)) {
 			return false;
 		}
@@ -2165,6 +2183,17 @@ listen(bool for_darwin)
 				}
 				say("mic: the scan: second %u was the master's DP1 sample interval %u; it is %u now\n", seconds,
 				    (next_si + 15) % 16, next_si);
+			} else if (scan == 3) {
+				uint8_t n = (uint8_t)(seconds % 16), dbg0 = 0, dbg1 = 0;
+
+				write_id = write_id < 14 ? write_id + 1 : 0;
+				swr_write(codec_device, 0x3483, n, write_id);
+				write_id = write_id < 14 ? write_id + 1 : 0;
+				swr_write(codec_device, 0x3482, n, write_id);
+				(void)swr_read(codec_device, 0x3480, &dbg0);
+				(void)swr_read(codec_device, 0x3481, &dbg1);
+				say("mic: the scan: LOOP_BACK_MODE and LB_IN_SEL_CTL %u; TX_MODE_DBG_0_1 %#x, _2_3 %#x\n", n, dbg0,
+				    dbg1);
 			}
 			frames = samples_got = periods = empty = untouched = peak = 0;
 			sum = 0;
@@ -2175,6 +2204,15 @@ listen(bool for_darwin)
 		/* (a recording that ended while the motor ran: it is not run again in the next) */
 		hakios_haptic_pretend(0);
 		tap = 2;
+	}
+	if (saved_lb_taken) {
+		write_id = write_id < 14 ? write_id + 1 : 0;
+		swr_write(codec_device, 0x3482, saved_lb[1], write_id);
+		write_id = write_id < 14 ? write_id + 1 : 0;
+		swr_write(codec_device, 0x3483, saved_lb[2], write_id);
+		write_id = write_id < 14 ? write_id + 1 : 0;
+		swr_write(codec_device, 0x347f, saved_lb[0], write_id);
+		say("mic: the scan: the loopback and TX mode debug registers are put back\n");
 	}
 	if (!for_darwin) {
 		uint32_t status = swr_rd(SWRM_INTERRUPT_STATUS);
