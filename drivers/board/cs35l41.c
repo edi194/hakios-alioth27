@@ -246,17 +246,26 @@ static void
 s4a_on(void)
 {
 	static const struct cmd_db_header *db;
+	static vm_offset_t rsc;                /* the sequencer, mapped (it is registers: a physical address faults) */
 	uint16_t levels[16];
 	unsigned count = 0;
 	uint32_t base, addresses[3], values[3];
 	const char *problem;
 
-	if (hakios_board()->rpmh.cmd_db == 0 || hakios_board()->rpmh.cmd_db_size == 0) {
-		say("cs35l41: the SoC file has no RPMh command database: SMPS4 is not asked for\n");
+	if (hakios_board()->rpmh.cmd_db == 0 || hakios_board()->rpmh.cmd_db_size == 0 ||
+	    hakios_board()->rpmh.rsc == 0) {
+		say("cs35l41: the SoC file has no RPMh command database or sequencer: SMPS4 is not asked for\n");
 		return;
 	}
 	if (db == NULL) {
 		db = (const struct cmd_db_header *)ml_io_map_wcomb(hakios_board()->rpmh.cmd_db, hakios_board()->rpmh.cmd_db_size);
+	}
+	if (rsc == 0) {
+		rsc = ml_io_map(hakios_board()->rpmh.rsc, 0x10000);
+	}
+	if (rsc == 0) {
+		say("cs35l41: the RPMh sequencer at %#x cannot be mapped\n", hakios_board()->rpmh.rsc);
+		return;
 	}
 	base = hakios_cmd_db_levels(db, hakios_board()->rpmh.cmd_db_size, "smpa4", levels, 16, &count);
 	if (base == 0) {
@@ -266,7 +275,7 @@ s4a_on(void)
 	addresses[0] = base + 0x0; values[0] = 1800;      /* VRM_VOLTAGE */
 	addresses[1] = base + 0x4; values[1] = 1;         /* VRM_ENABLE */
 	addresses[2] = base + 0x8; values[2] = 6;         /* VRM_MODE: PMIC5_SMPS_MODE_AUTO */
-	problem = hakios_rpmh_send_shared(hakios_board()->rpmh.rsc, hakios_board()->rpmh.tcs_offset, addresses, values, 3, false);
+	problem = hakios_rpmh_send_shared(rsc, hakios_board()->rpmh.tcs_offset, addresses, values, 3, false);
 	say("cs35l41: PM8150 SMPS4 (smpa4 at %#x) asked for 1800 mV, on, auto: %s\n", base, problem ? problem : "RPMh said done");
 }
 
