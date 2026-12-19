@@ -20,6 +20,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -501,10 +502,80 @@ run_plan(void)
 	});
 }
 
+/* ---- NSXPCConnection, named ---------------------------------------------------------------
+ * The main thread hung in a synchronous XPC reply wait (Foundation -> libxpc ->
+ * xpc_connection_send_message_with_reply_sync) and neither the service nor the message is in the
+ * stack. Every connection made in this process says its service, so the one the hang follows is
+ * named. */
+static id (*xpc_orig_mach)(id, SEL, NSString *, NSUInteger);
+static id (*xpc_orig_service)(id, SEL, NSString *);
+static id (*xpc_orig_service_options)(id, SEL, NSString *, NSUInteger);
+static id (*xpc_orig_sync)(id, SEL, id);
+
+static NSString *
+xpc_name(id connection)
+{
+	if ([connection respondsToSelector:sel_registerName("serviceName")]) {
+		return ((id (*)(id, SEL))objc_msgSend)(connection, sel_registerName("serviceName"));
+	}
+	return nil;
+}
+
+static id
+xpc_mach(id self, SEL cmd, NSString *name, NSUInteger options)
+{
+	say("ui-xpc: mach service %s options %lu\n", name.UTF8String ?: "?", (unsigned long)options);
+	return xpc_orig_mach(self, cmd, name, options);
+}
+
+static id
+xpc_service(id self, SEL cmd, NSString *name)
+{
+	say("ui-xpc: service %s\n", name.UTF8String ?: "?");
+	return xpc_orig_service(self, cmd, name);
+}
+
+static id
+xpc_service_options(id self, SEL cmd, NSString *name, NSUInteger options)
+{
+	say("ui-xpc: service %s options %lu\n", name.UTF8String ?: "?", (unsigned long)options);
+	return xpc_orig_service_options(self, cmd, name, options);
+}
+
+static id
+xpc_sync(id self, SEL cmd, id handler)
+{
+	NSString *name = xpc_name(self);
+
+	say("ui-xpc: synchronous reply wait on %s\n", name.UTF8String ?: "?");
+	return xpc_orig_sync(self, cmd, handler);
+}
+
+static void
+ui_xpc_hooks(void)
+{
+	Class cls = objc_getClass("NSXPCConnection");
+	struct { const char *sel; IMP hook; IMP *orig; } table[] = {
+		{ "initWithMachServiceName:options:", (IMP)xpc_mach, (IMP *)&xpc_orig_mach },
+		{ "initWithServiceName:", (IMP)xpc_service, (IMP *)&xpc_orig_service },
+		{ "initWithServiceName:options:", (IMP)xpc_service_options, (IMP *)&xpc_orig_service_options },
+		{ "synchronousRemoteObjectProxyWithErrorHandler:", (IMP)xpc_sync, (IMP *)&xpc_orig_sync },
+	};
+
+	for (unsigned i = 0; cls != Nil && i < sizeof(table) / sizeof(table[0]); i++) {
+		Method m = class_getInstanceMethod(cls, sel_registerName(table[i].sel));
+
+		if (m != NULL) {
+			*table[i].orig = (IMP)method_setImplementation(m, table[i].hook);
+		}
+	}
+}
+
 __attribute__((constructor)) static void
 ui_init(void)
 {
 	main_thread = pthread_self();
+	ui_xpc_hooks();
 	prof_us = (unsigned)boot_arg("main_prof", 0);
 	if (prof_us >= 10000) {
 		pthread_t thread;
