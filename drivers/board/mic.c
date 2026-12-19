@@ -1152,9 +1152,15 @@ port_config(uint8_t bank, bool first)
 		    0x02u << 24 | 0u << 16 | 0u << 8 | 1u, 0xffffffff) ||
 		    !put(&tx_swr, "DP_SAMPLECTRL2 (port 2)", SWRM_DP_SAMPLECTRL2_BANK(2, bank), 0, 0xff) ||
 		    !put(&tx_swr, "DP_PORT_CTRL_2 (port 2): lane 1", SWRM_DP_PORT_CTRL_2_BANK(2, bank), 1, 0xff) ||
-		    !put(&tx_swr, "DP_PORT_HCTRL (port 2): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(2, bank), 0xf0, 0) ||
-		    (first && !put_bits(&tx_swr, "DP_BLOCK_CTRL_1 (port 2): 16-bit words", SWRM_DP_BLOCK_CTRL_1(2), 0x3f, 16 - 1))) {
+		    !put(&tx_swr, "DP_PORT_HCTRL (port 2): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(2, bank), 0xf0, 0)) {
 			return false;
+		}
+		if (first) {
+			/*
+			 * TX2's word length is not set (kona-port-config.h has wd_len 0xFF for it), and port 2
+			 * does not take it anyway (it reads 0 back): read and said, not written, and no stop.
+			 */
+			(void)get(&tx_swr, "DP_BLOCK_CTRL_1 (port 2), read only", SWRM_DP_BLOCK_CTRL_1(2));
 		}
 	}
 	return true;
