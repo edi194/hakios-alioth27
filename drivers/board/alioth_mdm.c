@@ -3056,6 +3056,20 @@ loc_tick(void)
 	uint8_t t[64];
 	uint16_t n = 0;
 
+	/* With CommCenter the modem's operating mode is its own: the X55 refuses our DMS read and write
+	 * (result 1, error 17 and 1) while CommCenter keeps the modem online, so LOC goes straight to its
+	 * session. Without it, low power (airplane) is the default for a GNSS-only listen. */
+	if (mdm_cc && loc.step < 2) {
+		static bool said;
+
+		if (!said && loc.wanted) {
+			said = true;
+			say("mdm: 7: loc: DMS operating mode left to CommCenter (online): the LOC session next\n");
+		}
+		loc.step = 2;
+		loc.opmode = 0;
+		loc.waiting = 0;
+	}
 	/* (kern.hakios.gnss's counts and state, kept up with the session) */
 	gnss.state = !loc.wanted ? 0 : !loc.found ? 1 : loc.step < 7 ? 2 : 3;
 	gnss.opmode = loc.opmode;
@@ -3165,6 +3179,22 @@ gnss_update(uint16_t message, const uint8_t *tlv, const uint8_t *end, uint32_t s
 		return;
 	}
 	if (message == LOC_SV_INFO) {
+		static bool said_tlvs;
+		if (!said_tlvs) {
+			char desc[160];
+			uint32_t used = 0;
+
+			said_tlvs = true;
+			desc[0] = 0;
+			for (const uint8_t *p = tlv; p + 3 <= end && used + 10 < sizeof desc; ) {
+				uint16_t n = (uint16_t)(p[1] | p[2] << 8);
+
+				if (p + 3 + n > end) break;
+				used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x:%u", used ? " " : "", p[0], n);
+				p += 3 + n;
+			}
+			say("mdm: 7: loc: first SV info's TLVs [%s]\n", desc);
+		}
 		while (tlv + 3 <= end) {
 			uint8_t type = tlv[0];
 			uint16_t n = (uint16_t)(tlv[1] | tlv[2] << 8);
