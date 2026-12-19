@@ -2,27 +2,27 @@
  * libhakios-ui.dylib: what Settings needs that no Metal of ours gives it.
  *
  *   main_prof=US   every US microseconds the threads of this process are looked at, and the main
- *                  thread's stack (the program counter, the link register, the frame chain) is
- *                  printed when it repeats: "ui-prof: main thread N x: image+0xoff ...". A page that
- *                  hangs is the main thread; this says where.
+ *                  thread's stack printed when it repeats: "ui-prof: main thread N x: image+off".
  *
- *   ui_plan=NAME   the lines of /hakios/etc/NAME are run, in order, by a background thread, the UI ones
- *                  on the main queue:
+ *   ui_plan=NAME   the lines of /hakios/etc/NAME run in order on a background thread, UI ones on the
+ *                  main queue:
  *                     wait SECONDS     pause
- *                     dump             every labelled view on screen: class, frame, label
+ *                     dump             windows, then labelled or list-like views: class, frame, label
  *                     tap TEXT         the biggest on-screen element whose label contains TEXT is
- *                                      activated through accessibilityActivate (as a tap's action)
+ *                                      activated (accessibilityActivate), or touched at its centre
+ *                     tapx X Y         a touch at the fraction X, Y of the screen (through /dev/hakios-touch)
  *                     scroll PAGES     the first scroll view's content offset, a page at a time
- *                  /hakios/etc/ui-plan-cellular and -about are the two Settings tests.
+ *                  /hakios/etc/ui-plan-cellular and -about are the Settings tests.
  *
- * Injected into Preferences (darwin/userland/root26-darwin.sh), which has no Metal device of its own:
- * CoreAnimation draws it in the window server.
+ * Injected into Preferences (darwin/userland/root26-darwin.sh): Settings has no Metal device of its
+ * own, CoreAnimation draws it in the window server.
  */
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -59,7 +59,6 @@ boot_arg(const char *name, long otherwise)
 {
 	static char args[1024];
 	size_t size = sizeof(args) - 1, n = strlen(name);
-	const char *at;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		return otherwise;
@@ -73,7 +72,7 @@ boot_arg(const char *name, long otherwise)
 	return otherwise;
 }
 
-/* the boot-arg's value as a string, "" when not given */
+/* The boot-arg's value as a string, "" when not given. */
 static const char *
 boot_arg_str(const char *name)
 {
@@ -81,6 +80,7 @@ boot_arg_str(const char *name)
 	static char args[1024];
 	size_t size = sizeof(args) - 1, n = strlen(name);
 	const char *at;
+	size_t len;
 
 	value[0] = '\0';
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
@@ -91,7 +91,7 @@ boot_arg_str(const char *name)
 	if (at == NULL || (at != args && at[-1] != ' ') || at[n] != '=') {
 		return value;
 	}
-	size_t len = strcspn(at + n + 1, " ");
+	len = strcspn(at + n + 1, " ");
 	if (len >= sizeof(value)) {
 		len = sizeof(value) - 1;
 	}
@@ -195,139 +195,231 @@ prof_main(void *argument)
  * the Settings list, by what it says
  * ================================================================================================================= */
 
-static UIWindow *
-key_window(void)
-{
-	UIApplication *app = [UIApplication sharedApplication];
-
-	for (UIScene *scene in [app connectedScenes]) {
-		if (![scene isKindOfClass:[UIWindowScene class]]) {
-			continue;
-		}
-		for (UIWindow *window in ((UIWindowScene *)scene).windows) {
-			if ([window isKeyWindow]) {
-				return window;
-			}
-		}
-	}
-	return [[app windows] firstObject];
-}
+/* as include/board/input.h has it: 24 bytes, positions in 1/65535 of the display */
+struct ui_touch {
+	uint64_t time;
+	uint32_t type, finger, x, y;
+};
 
 static void
-walk(UIView *view, void (^visit)(UIView *))
+tap_at(double fx, double fy)
 {
-	visit(view);
-	for (UIView *sub in [view subviews]) {
-		walk(sub, visit);
+	struct ui_touch touch = { 0, 1 /* down */, 0, 0, 0 };
+	int fd = open("/dev/hakios-touch", O_WRONLY);
+
+	if (fd < 0) {
+		say("ui-ax: no touch device: %s\n", strerror(errno));
+		return;
 	}
+	touch.x = (uint32_t)(fx * 65535.0 + 0.5);
+	touch.y = (uint32_t)(fy * 65535.0 + 0.5);
+	if (write(fd, &touch, sizeof(touch)) != sizeof(touch)) {
+		say("ui-ax: touch write failed: %s\n", strerror(errno));
+		close(fd);
+		return;
+	}
+	usleep(80000);
+	touch.type = 3;   /* up */
+	(void)write(fd, &touch, sizeof(touch));
+	close(fd);
+	say("ui-ax: tapped %.3f,%.3f\n", fx, fy);
+}
+
+static NSArray<UIWindow *> *
+all_windows(void)
+{
+	NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+
+	for (UIScene *scene in [[UIApplication sharedApplication] connectedScenes]) {
+		if ([scene isKindOfClass:[UIWindowScene class]]) {
+			[windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+		}
+	}
+	if ([windows count] == 0) {
+		[windows addObjectsFromArray:[[UIApplication sharedApplication] windows]];
+	}
+	return windows;
 }
 
 static NSString *
-label_of(UIView *view)
+label_of(id node)
 {
-	if ([view isKindOfClass:[UILabel class]]) {
-		return ((UILabel *)view).text;
+	if ([node isKindOfClass:[UILabel class]]) {
+		return ((UILabel *)node).text;
 	}
-	if ([view isKindOfClass:[UITextView class]]) {
-		return ((UITextView *)view).text;
+	if ([node isKindOfClass:[UITextView class]]) {
+		return ((UITextView *)node).text;
 	}
-	return [view accessibilityLabel];
+	if ([node isKindOfClass:[UITextField class]]) {
+		return ((UITextField *)node).text;
+	}
+	if ([node respondsToSelector:@selector(accessibilityLabel)]) {
+		return [node accessibilityLabel];
+	}
+	return nil;
+}
+
+/* The screen rectangle, in points, of a view (its window's) or of an accessibility element. */
+static CGRect
+screen_rect(id node, UIWindow *window)
+{
+	if ([node isKindOfClass:[UIView class]] && window != nil) {
+		return [(UIView *)node convertRect:[(UIView *)node bounds] toView:window];
+	}
+	if ([node respondsToSelector:@selector(accessibilityFrame)]) {
+		return [node accessibilityFrame];
+	}
+	return CGRectZero;
+}
+
+#define SCAN_LIMIT 40000
+
+/* Every view and accessibility element below NODE, once each: VISIT gets the object, its label and its
+ * screen rectangle. SwiftUI keeps its elements out of the view tree (accessibilityElements), so those are
+ * followed too. */
+static void
+scan(id node, UIWindow *window, NSMutableSet *seen, unsigned *count, void (^visit)(id, NSString *, CGRect))
+{
+	NSString *label;
+	CGRect rect;
+
+	if (node == nil || *count >= SCAN_LIMIT || [seen containsObject:[NSValue valueWithPointer:(__bridge const void *)node]]) {
+		return;
+	}
+	[seen addObject:[NSValue valueWithPointer:(__bridge const void *)node]];
+	(*count)++;
+	label = label_of(node);
+	rect = screen_rect(node, window);
+	visit(node, label, rect);
+	if ([node isKindOfClass:[UIView class]]) {
+		for (UIView *sub in [(UIView *)node subviews]) {
+			scan(sub, window, seen, count, visit);
+		}
+	}
+	if ([node respondsToSelector:@selector(accessibilityElements)]) {
+		for (id element in [node accessibilityElements]) {
+			scan(element, window, seen, count, visit);
+		}
+	}
 }
 
 static void
 dump_tree(void)
 {
-	UIWindow *window = key_window();
-	__block unsigned shown = 0;
+	unsigned total = 0;
 
-	if (window == nil) {
-		say("ui-ax: no window\n");
-		return;
+	for (UIWindow *window in all_windows()) {
+		__block unsigned shown = 0;
+		unsigned count = 0;
+		NSMutableSet *seen = [NSMutableSet set];
+
+		say("ui-ax: window %s %.0fx%.0f key=%d\n", class_getName([window class]), [window bounds].size.width,
+		    [window bounds].size.height, [window isKeyWindow]);
+		scan(window, window, seen, &count, ^(id node, NSString *label, CGRect rect) {
+			const char *name = class_getName([node class]);
+			const bool listy = strstr(name, "Cell") || strstr(name, "Table") || strstr(name, "Collection") ||
+			                   strstr(name, "Button") || strstr(name, "Scroll") || strstr(name, "Text") ||
+			                   strstr(name, "Label") || strstr(name, "Switch") || strstr(name, "Navigation");
+
+			if ((label.length == 0 && !listy) || shown >= 200 || !CGRectIntersectsRect(rect, [window bounds]) ||
+			    rect.size.width < 4 || rect.size.height < 4) {
+				return;
+			}
+			say("ui-ax: %-30s %5.0f,%5.0f %5.0fx%-5.0f %s\n", name, rect.origin.x, rect.origin.y, rect.size.width,
+			    rect.size.height, label.length != 0 ? [label UTF8String] : "");
+			shown++;
+		});
+		total += shown;
 	}
-	walk(window, ^(UIView *view) {
-		NSString *label = label_of(view);
-		CGRect rect;
-
-		if ([label length] == 0 || shown >= 140) {
-			return;
-		}
-		rect = [view convertRect:[view bounds] toView:window];
-		if (!CGRectIntersectsRect(rect, [window bounds]) || rect.size.width < 8 || rect.size.height < 8) {
-			return;
-		}
-		say("ui-ax: %-28s %4.0f,%4.0f %4.0fx%-4.0f %s\n", class_getName([view class]), rect.origin.x, rect.origin.y,
-		    rect.size.width, rect.size.height, [label UTF8String]);
-		shown++;
-	});
-	say("ui-ax: %u elements\n", shown);
+	say("ui-ax: %u elements\n", total);
 }
 
 static void
 tap_text(NSString *want)
 {
-	UIWindow *window = key_window();
-	__block UIView *best = nil;
+	__block id best = nil;
+	__block CGRect bestRect = CGRectZero;
 	__block CGFloat bestArea = 0;
+	unsigned total = 0;
 
-	if (window == nil) {
-		return;
+	for (UIWindow *window in all_windows()) {
+		unsigned count = 0;
+		NSMutableSet *seen = [NSMutableSet set];
+
+		scan(window, window, seen, &count, ^(id node, NSString *label, CGRect rect) {
+			CGFloat area;
+
+			if ([label length] == 0 || [label rangeOfString:want options:NSCaseInsensitiveSearch].location == NSNotFound ||
+			    !CGRectIntersectsRect(rect, [window bounds])) {
+				return;
+			}
+			area = rect.size.width * rect.size.height;
+			if (area > bestArea) {
+				best = node;
+				bestRect = rect;
+				bestArea = area;
+			}
+		});
+		total += count;
 	}
-	walk(window, ^(UIView *view) {
-		NSString *label = label_of(view);
-		CGRect rect;
-		CGFloat area;
-
-		if ([label length] == 0 || [label rangeOfString:want options:NSCaseInsensitiveSearch].location == NSNotFound) {
-			return;
-		}
-		rect = [view convertRect:[view bounds] toView:window];
-		if (!CGRectIntersectsRect(rect, [window bounds])) {
-			return;
-		}
-		area = rect.size.width * rect.size.height;
-		if (area > bestArea) {
-			best = view;
-			bestArea = area;
-		}
-	});
 	if (best == nil) {
-		say("ui-ax: no %s\n", [want UTF8String]);
+		say("ui-ax: no %s (of %u elements)\n", [want UTF8String], total);
 		return;
 	}
-	for (UIView *view = best; view != nil; view = [view superview]) {
-		if ([view respondsToSelector:@selector(accessibilityActivate)] && [view accessibilityActivate]) {
-			say("ui-ax: %s activated by %s\n", [want UTF8String], class_getName([view class]));
-			return;
+	if ([best respondsToSelector:@selector(accessibilityActivate)] && [best accessibilityActivate]) {
+		say("ui-ax: %s activated by %s\n", [want UTF8String], class_getName([best class]));
+		return;
+	}
+	if ([best isKindOfClass:[UIView class]]) {
+		for (UIView *view = [(UIView *)best superview]; view != nil; view = [view superview]) {
+			if ([view accessibilityActivate]) {
+				say("ui-ax: %s activated by %s (a parent)\n", [want UTF8String], class_getName([view class]));
+				return;
+			}
 		}
 	}
-	say("ui-ax: %s found (%s) but not activated\n", [want UTF8String], class_getName([best class]));
+	{
+		CGRect screen = [[UIScreen mainScreen] bounds];
+
+		say("ui-ax: %s found (%s) but not activated; touching it\n", [want UTF8String], class_getName([best class]));
+		tap_at((bestRect.origin.x + bestRect.size.width / 2) / screen.size.width,
+		       (bestRect.origin.y + bestRect.size.height / 2) / screen.size.height);
+	}
 }
 
 static void
 scroll_pages(double pages)
 {
-	UIWindow *window = key_window();
 	__block UIScrollView *found = nil;
 
-	if (window == nil) {
-		return;
-	}
-	walk(window, ^(UIView *view) {
-		if (found == nil && [view isKindOfClass:[UIScrollView class]] && ![view isHidden]) {
-			found = (UIScrollView *)view;
-		}
-	});
-	if (found == nil) {
-		say("ui-ax: no scroll view\n");
-		return;
-	}
-	CGPoint offset = [found contentOffset];
-	CGFloat most = MAX(0, [found contentSize].height - [found bounds].size.height);
-	CGFloat to = MIN(most, MAX(0, offset.y + pages * [found bounds].size.height));
+	for (UIWindow *window in all_windows()) {
+		unsigned count = 0;
+		NSMutableSet *seen = [NSMutableSet set];
 
-	[found setContentOffset:CGPointMake(offset.x, to) animated:NO];
-	[found layoutIfNeeded];
-	say("ui-ax: scroll %.0f -> %.0f of %.0f\n", offset.y, to, most);
+		scan(window, window, seen, &count, ^(id node, NSString *label, CGRect rect) {
+			if (found == nil && [node isKindOfClass:[UIScrollView class]] && ![node isHidden] && rect.size.height > 100) {
+				found = (UIScrollView *)node;
+			}
+		});
+		if (found != nil) {
+			break;
+		}
+	}
+	{
+		CGPoint offset;
+		CGFloat most, to;
+
+		if (found == nil) {
+			say("ui-ax: no scroll view\n");
+			return;
+		}
+		offset = [found contentOffset];
+		most = MAX(0, [found contentSize].height - [found bounds].size.height);
+		to = MIN(most, MAX(0, offset.y + pages * [found bounds].size.height));
+		[found setContentOffset:CGPointMake(offset.x, to) animated:NO];
+		[found layoutIfNeeded];
+		say("ui-ax: scroll %.0f -> %.0f of %.0f\n", offset.y, to, most);
+	}
 }
 
 static void
@@ -366,6 +458,8 @@ run_plan(void)
 					dump_tree();
 				} else if ([command isEqualToString:@"tap"] && [words count] > 1) {
 					tap_text([[words subarrayWithRange:NSMakeRange(1, [words count] - 1)] componentsJoinedByString:@" "]);
+				} else if ([command isEqualToString:@"tapx"] && [words count] > 2) {
+					tap_at(atof([words[1] UTF8String]), atof([words[2] UTF8String]));
 				} else if ([command isEqualToString:@"scroll"]) {
 					scroll_pages([words count] > 1 ? atof([words[1] UTF8String]) : 1);
 				}

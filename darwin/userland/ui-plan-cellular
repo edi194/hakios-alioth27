@@ -1,5 +1,7 @@
-# Cellular alone: one tap, then nothing (a hung pane is inspected, not tapped past).
-wait 50
+# Wallet's notification alert first (Don't Allow), then Cellular alone.
+wait 40
+tapx 0.31 0.587
+wait 3
 dump
 tap Cellular
 wait 60
