@@ -102,19 +102,30 @@ guessed: the stores change between iOS releases.
 
 ## Installing the DSU with room
 
-The install script pipes the image to `gsi_tool install --gsi-size=SIZE`.
-`SIZE` may be larger than the image: the image is written at the start of the
-logical partition and the room after it is the store.  A sparse file of the
-image's size plus the room (2 GiB is enough for two ~1 GiB slots) is installed
-as it is:
+`gsi_tool install` reads exactly `--gsi-size` bytes of its standard input:
+the image, then the room, as zeros.  `--gsi-size` may be larger than the
+image; the image is written at the start of the logical partition and the room
+after it is the store (2 GiB is enough for two ~1 GiB slots).
 
-    IMG=/data/local/tmp/system27-modem.apfs
-    SZ=$(( $(wc -c < "$IMG") + 2147483648 ))
-    cp --sparse=always "$IMG" /data/local/tmp/system27-room.apfs
-    truncate -s $SZ /data/local/tmp/system27-room.apfs
-    cat /data/local/tmp/system27-room.apfs | gsi_tool install --install-dir=/data/gsi/dsu/alioth27 --gsi-size=$SZ --no-reboot
+Keep the image that is installed before installing it again: the install makes
+a new backing image, and the old one is what a copy of the data volume could be
+moved from.  `gsi_tool` makes the DSU's own userdata image again; nothing of it
+is kept.
 
-(The same file, more or less room, no other change.)
+Add the size up in 64 bits.  Some Android shells do arithmetic in 32 bits,
+where 4 986 109 952 + 2 147 483 648 wraps to -1 456 340 992 and `gsi_tool`
+answers "Could not parse image size" -- after the old DSU has been deleted.
+`awk` (floating point, exact below 2^53) or a literal does:
+
+    IMG=/data/local/tmp/current-dsu.img          # cp /data/gsi/dsu/alioth27/system_gsi.img.0000 $IMG
+    ROOM=2147483648
+    SZ=$(awk -v a=$(wc -c < "$IMG") -v b=$ROOM 'BEGIN { printf "%.0f", a + b }')
+    # or, for the 4 986 109 952-byte image with 2 GiB of room: SZ=7133593600
+    { cat "$IMG"; dd if=/dev/zero bs=1048576 count=$((ROOM / 1048576)) 2>/dev/null; } | \
+      gsi_tool install --install-dir=/data/gsi/dsu/alioth27 --gsi-size=$SZ --no-reboot
+
+(The same image, more or less room, no other change.  Installing again is the
+store's reset.)
 
 ## Test
 
