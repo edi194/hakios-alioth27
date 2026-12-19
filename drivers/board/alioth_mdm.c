@@ -4654,30 +4654,45 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 	int err;
 
 	if (!iphw_open) {
+		/* mdm_iphw_rx_first=1 and mdm_iphw_elements=N (diagnosis): the order and the ring size of the
+		 * IP_HW0 channels, the two other things that could make the first RX START fail. */
+		uint32_t rx_first = 0, elements = IPHW_ELEMENTS;
+
+		(void)PE_parse_boot_argn("mdm_iphw_rx_first", &rx_first, sizeof(rx_first));
+		if (PE_parse_boot_argn("mdm_iphw_elements", &elements, sizeof(elements))) {
+			elements = elements < 2 ? 2 : elements > 1024 ? 1024 : elements;
+		}
+		if (rx_first || elements != IPHW_ELEMENTS) {
+			say("mdm: cc: IP_HW0: %s first, %u elements (mdm_iphw_rx_first/mdm_iphw_elements)\n",
+			    rx_first ? "RX 101" : "TX 100", elements);
+		}
 		err = alioth_mhi_enable_hw_events(&mhi);
 		if (err != 0) {
 			say("mdm: cc: IP_HW0 enable_hw_events failed (%d)\n", err);
 			return err;
 		}
-		if (!iphw_tx_open) {
-			alioth_mhi_report_state(&mhi);
-			err = alioth_mhi_open(&mhi, IPHW_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPHW_TX_ER, IPHW_ELEMENTS,
-			    IPHW_PACKET, NULL, NULL);
-			if (err != 0) {
-				say("mdm: cc: IP_HW0 ch 100 failed (%d)\n", err);
-				return err;
+		for (unsigned pass = 0; pass < 2; pass++) {
+			const bool rx = (pass == 0) == (rx_first != 0);
+
+			if (rx && !iphw_rx_open) {
+				alioth_mhi_report_state(&mhi);
+				err = alioth_mhi_open(&mhi, IPHW_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPHW_RX_ER, elements,
+				    IPHW_PACKET, iphw_received, NULL);
+				if (err != 0) {
+					say("mdm: cc: IP_HW0 ch 101 failed (%d)\n", err);
+					return err;
+				}
+				iphw_rx_open = true;
+			} else if (!rx && !iphw_tx_open) {
+				alioth_mhi_report_state(&mhi);
+				err = alioth_mhi_open(&mhi, IPHW_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPHW_TX_ER, elements,
+				    IPHW_PACKET, NULL, NULL);
+				if (err != 0) {
+					say("mdm: cc: IP_HW0 ch 100 failed (%d)\n", err);
+					return err;
+				}
+				iphw_tx_open = true;
 			}
-			iphw_tx_open = true;
-		}
-		if (!iphw_rx_open) {
-			alioth_mhi_report_state(&mhi);
-			err = alioth_mhi_open(&mhi, IPHW_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPHW_RX_ER, IPHW_ELEMENTS,
-			    IPHW_PACKET, iphw_received, NULL);
-			if (err != 0) {
-				say("mdm: cc: IP_HW0 ch 101 failed (%d)\n", err);
-				return err;
-			}
-			iphw_rx_open = true;
 		}
 		iphw_open = true;
 	}
