@@ -5469,7 +5469,16 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 	for (;;) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 		if (ok && mdm_step >= 2) {
+			uint32_t twice = 0;
+
 			ok = step_power();
+			/* mdm_double_reset=1 (diagnosis): the first bring-up's IP_HW0 RX START failed and
+			 * worked after another reset; a second power-on sequence here tries that without
+			 * the whole bring-up in between. Only the first bring-up of a boot. */
+			if (ok && mdm_restart_count == 0 && PE_parse_boot_argn("mdm_double_reset", &twice, sizeof(twice)) && twice) {
+				say("mdm: 2: a second power-on sequence (mdm_double_reset)\n");
+				ok = step_power();
+			}
 		}
 		if (ok && mdm_step >= 3) {
 			ok = step_pcie2();
