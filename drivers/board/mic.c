@@ -1125,6 +1125,7 @@ static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC 
 static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
 static uint32_t bit_width = 16;         /* boot-arg mic_bits=N: 16 (the default) or 32 -- the ADC's low bits are below a 16-bit stream's */
 static uint32_t afe_channel = 1;        /* boot-arg mic_afe_ch=N: the AFE port's channel (1, which gave periods; 0 a test with decimator 0) */
+static uint32_t master_port = 1;        /* boot-arg mic_master_port=N: the SoundWire master port the codec's DP1 is on (Android's mapping: <2 3 4 5>, port 2) */
 static uint32_t smic_input = 1;         /* boot-arg mic_input=N: the TX SMIC MUX's input (1 SWR_MIC0, Android's; 2 SWR_MIC1, ADC2's; 0 ZERO, a test) */
 #define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
@@ -1179,7 +1180,9 @@ port_config(uint8_t bank, bool first)
 	uint32_t offset1 = main_timing ? 0 : 1, offset2 = 0, lane = main_timing ? 1 : 0;
 	/* as many SoundWire channels as the AFE port has (Android's handset-mic has two: ADC1 and ADC4's) */
 	uint8_t codec_channels = smic_input == 2 ? 0x02 : 0x01;   /* (SWR_MIC1 is ADC2's channel) */
-	uint32_t master_channels = MIC_CHANNELS == 2 ? 0x03 : 0x01;
+	uint32_t master_channels = codec_channels;
+	uint32_t second_port = master_port + 1 <= 7 ? master_port + 1 : 7;   /* the codec's DP2 */
+
 
 	/* the codec's side (swrm_apply_port_config() first: the devices' clock halved in that bank) */
 	if (first) {
@@ -1230,22 +1233,24 @@ port_config(uint8_t bank, bool first)
 		note("mic: the codec's data port 2, bank %u: channel 2 on (ADC4), interval 1, offsets 0 0, lane 1\n", bank);
 	}
 	/* the master's port 1 */
-	if (!put(&tx_swr, "DP_PORT_CTRL (port 1): channels, offsets, interval", SWRM_DP_PORT_CTRL_BANK(1, bank),
+	if (!put(&tx_swr, "DP_PORT_CTRL (port 1): channels, offsets, interval", SWRM_DP_PORT_CTRL_BANK(master_port, bank),
 	    master_channels << 24 | offset2 << 16 | offset1 << 8 | master_interval, 0xffffffff) ||
-	    !put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(1, bank), master_interval >> 8, 0xff) ||
-	    !put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane", SWRM_DP_PORT_CTRL_2_BANK(1, bank), lane, 0xff) ||
+	    !put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(master_port, bank), master_interval >> 8, 0xff) ||
+	    !put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane", SWRM_DP_PORT_CTRL_2_BANK(master_port, bank), lane, 0xff) ||
 	    /* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
-	    !put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(1, bank), 0xf0, 0) ||
+	    !put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(master_port, bank), 0xf0, 0) ||
 	    /* the master's word length too: 16 bits (the field is bits - 1; not banked, so once) */
-	    (first && !put_bits(&tx_swr, "DP_BLOCK_CTRL_1 (port 1): 16-bit words", SWRM_DP_BLOCK_CTRL_1(1), 0x3f, 16 - 1))) {
+	    /* (only the first master port takes a word length: port 2 reads 0 back whatever is written) */
+	    (first && master_port == 1 && !put_bits(&tx_swr, "DP_BLOCK_CTRL_1 (the master port): 16-bit words",
+	        SWRM_DP_BLOCK_CTRL_1(master_port), 0x3f, 16 - 1))) {
 		return false;
 	}
 	if (adc4) {
-		if (!put(&tx_swr, "DP_PORT_CTRL (port 2): channel 2, offsets 0 0, interval 1", SWRM_DP_PORT_CTRL_BANK(2, bank),
+		if (!put(&tx_swr, "DP_PORT_CTRL (port 2): channel 2, offsets 0 0, interval 1", SWRM_DP_PORT_CTRL_BANK(second_port, bank),
 		    0x02u << 24 | 0u << 16 | 0u << 8 | 1u, 0xffffffff) ||
-		    !put(&tx_swr, "DP_SAMPLECTRL2 (port 2)", SWRM_DP_SAMPLECTRL2_BANK(2, bank), 0, 0xff) ||
-		    !put(&tx_swr, "DP_PORT_CTRL_2 (port 2): lane 1", SWRM_DP_PORT_CTRL_2_BANK(2, bank), 1, 0xff) ||
-		    !put(&tx_swr, "DP_PORT_HCTRL (port 2): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(2, bank), 0xf0, 0)) {
+		    !put(&tx_swr, "DP_SAMPLECTRL2 (port 2)", SWRM_DP_SAMPLECTRL2_BANK(second_port, bank), 0, 0xff) ||
+		    !put(&tx_swr, "DP_PORT_CTRL_2 (port 2): lane 1", SWRM_DP_PORT_CTRL_2_BANK(second_port, bank), 1, 0xff) ||
+		    !put(&tx_swr, "DP_PORT_HCTRL (port 2): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(second_port, bank), 0xf0, 0)) {
 			return false;
 		}
 		if (first) {
@@ -1512,6 +1517,9 @@ dec_regs_make(void)
 	dec_regs[dec_reg_count++] = TX_DEC_PATH_SEC2;
 	dec_regs[dec_reg_count++] = TX_DEC_PATH_CTL;
 	dec_regs[dec_reg_count++] = TX_DEC_VOL_CTL;
+	if (decimator == 0) {
+		dec_regs[dec_reg_count++] = 0x42c;      /* TX0_TX_PATH_SEC7 (tx_macro_component_probe(): [5:0] 0x0A) */
+	}
 }
 
 /*
@@ -1570,7 +1578,8 @@ dec1_on(void)
 	}
 	dec_taken = true;
 	step("the mixer controls and the decimator's PMU");
-	if (!put_bits(&tx_macro, "TX_PATH_CFG0: an analog mic", TX_DEC_PATH_CFG0, 0x80, 0x00) ||
+	if ((decimator == 0 && !put_bits(&tx_macro, "TX0_TX_PATH_SEC7: 0xa (tx_macro_component_probe())", 0x42c, 0x3f, 0x0a)) ||
+	    !put_bits(&tx_macro, "TX_PATH_CFG0: an analog mic", TX_DEC_PATH_CFG0, 0x80, 0x00) ||
 	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX_CFG0: SWR_MIC0" : "ADC_MUX_CFG0: ANOTHER INPUT (mic_input)", TX_DEC_MUX_CFG0,
 	    0x0f, smic_input & 0x0f) ||
 	    !put_bits(&tx_macro, "ADC_MUX_CFG1: SWR_MIC", TX_DEC_MUX_CFG1, 0x03, 0x01) ||
@@ -2711,6 +2720,8 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_bits", &bit_width, sizeof(bit_width));
 	bit_width = bit_width == 32 ? 32 : bit_width == 24 ? 24 : 16;
 	PE_parse_boot_argn("mic_afe_ch", &afe_channel, sizeof(afe_channel));
+	PE_parse_boot_argn("mic_master_port", &master_port, sizeof(master_port));
+	master_port = master_port < 1 ? 1 : master_port > 7 ? 7 : master_port;
 	PE_parse_boot_argn("mic_both", &both, sizeof(both));
 	PE_parse_boot_argn("mic_trace", &trace, sizeof(trace));
 	PE_parse_boot_argn("mic_bias_test", &bias_test, sizeof(bias_test));

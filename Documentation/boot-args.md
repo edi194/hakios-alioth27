@@ -341,6 +341,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `mic_bits` | The stream's bits: 16 (the default), 24 (packed in 3 bytes or in 32-bit words: the size read says which) or 32 -- a 24-bit ADC's low bits are below a 16-bit stream (wider words are taken at 16-bit scale for the level) |
 | `mic_both` | mic_both=1 (a test): both decimators up, DEC1 from ADC1 and DEC0 from ADC4, as Android's two-microphone handset path |
 | `mic_channels` | The AFE port's channels: 1 (the default) or 2, as Android's handset-mic path has `TX_CDC_DMA_TX_3` (the AFE mask is `1 << 1` for one, `3` for two; the SoundWire port's channels follow: `1` or `3`) |
+| `mic_master_port` | The SoundWire master port the codec's DP1 is on: 1 (the default) or 2 (Android's `qcom,tx-port-mapping` is `<2 3 4 5>`, so DP1 is port 2) |
 | `mic_dec` | The TX decimator the codec DMA port is fed by: 1 (the default: the mixer paths' "TX DEC1 MUX" from "TX SMIC MUX1") or 0 (a test: "TX DEC0 MUX" from "TX SMIC MUX0") |
 | `mic_hdr12` | mic_hdr12=1 (a test): AMIC1 taken through the HDR12 mux (`0x3127` bit 4) instead of straight to ADC1 |
 | `mic_input` | mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) |
