@@ -191,3 +191,31 @@ and last 1 MB).
   to a fresh QRTR port, or migrate the host client to one) instead of leaving it on the client whose call
   state wedged. Not tried: it needs a run that produces the Stop.
 - The first IP_HW0 RX START of a cold boot takes the endpoint away (`MHISTATUS` all ones) and the same open works after a modem restart. Ruled out as its cause on the phone (2026-12-19): the window's low addresses, a 2 s delay before IP_HW0, ring sizes of 32 or 128, RX 101 before TX 100 (that fails every time), a 500 ms gap between the two STARTs, arming the HW event rings after the channels (that fails every time), and a second power-on sequence. The restart after the fault is the recovery; `mdm_auto_restart_ms` is how long it waits before it (1000 by default since 2026-12-19, measured stable on the phone; 4000 is the old value).
+
+## 2026-12-19: the BSP activation accepted, and what is still open
+
+- The activation indication is sent in two phases (`86bf14ab`). The first, right after
+  ActivationRegister, carries only 0x01 (activated), 0x53/0x54, 0x56/0x57 (SIM accepted), 0x58/0x59
+  and 0x15. The second carries 0x4f=2, 0x50=3 for slot one and 0x51=3 for slot two (iOS 27's LUT maps
+  2 to kNotProvisioned and 3 to kProvisioned, not 2), plus ICCID/IMSI as 0x42/0x43 and 0x46/0x47. UIM
+  sessions map to slots as 0/1/4/6 -> one and 2/3/5/7 -> two (the secondary GW provisioning session is 2).
+- `124a710a`: the second phase never shares a batch with the first; it goes out at least 4 s after
+  the phase 1 indication (and 4 s after a slot's ICCID read), from the service poll. CommCenter's
+  0xb00c handler checks ActivationInfo before it moves the baseband to activated, and a card
+  provisioning queued before that carries the stale kUnknown ("Baseband activation result is
+  unexpected!", provisioned state back to kUnknown).
+- Verified on the phone 2026-12-19 (joint UI run, kernel `86bf14ab`, root r3w with the MAD fix,
+  130 s): activation accepted, carrier bundles matched (Orange_pl for kOne, Play_pl for kTwo), the
+  Cellular pane in Settings populated (Orange, My Number, Wi-Fi Calling, APN, SIM PIN),
+  MobileHelperImpl Started/CheckingIn 18 lines (644 in the earlier run), NAS
+  `Serving System: MCC: 260 MNC: 03 Registration Status: kRegisteredHome`, one IPv4 context
+  active and then stopped, and the next (IPv6) Start wedged: no answer in 5 s, the modem was
+  restarted (restart 3/4) and was still in Sahara at the end of the capture.
+- Not yet verified on the phone: `124a710a` (payload `run27-modem-savant-ui-cellular9-r3w.bin`,
+  `2aeed376dd862d2879fa07a4863a2e7c13140171ee0a64c5d53e37624d63a56d`).
+- Still open: BSP 0x6603 and 0x0008 (card provisioning) are forwarded to the X55 and answered
+  NOT_SUPPORTED; emulate them locally from the card state next. CommCenter was restarted during
+  the run ([41] -> [321]) after a synchronous XPC chain from Preferences
+  (getSIMToolkitMenuForContext and friends; the main thread stuck 30 s), with no explicit kill
+  reason in the log; the new instance did not register a BSP client again, so no fresh activation
+  indication was exchanged after the restart.

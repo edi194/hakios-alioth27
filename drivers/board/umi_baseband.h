@@ -41,6 +41,11 @@ void umi_modem_wake(void);
 /* umi_modem.c: the X55 transport itself. 0 = no service thread, 1 = a live link, 2 = the thread is alive but the link is
  * not (bring-up, fault, or between restarts). The bridge must never report a reset as harmless while this is not 1. */
 int umi_modem_state(void);
+/* 1 while the bring-up steps run, 0 while waiting for a restart request: a reset asked during a
+ * bring-up must not queue another restart. */
+int umi_modem_bringing_up(void);
+/* The AppleBaseband bootstage the driver sees (0 PBL, 1 SBL, 2 AMSS), published for ABM. */
+void umi_bb_bootstage(int32_t stage);
 /* Ask for a real bring-up after a fault (PERST cycle, PCIe retrain, MHI/Sahara, QRTR discovery). 1 when taken, 0 when
  * refused: kill switch off (kern.hakios.umi_mdm_restart), per-boot cap reached, link live, or no thread. */
 int umi_modem_restart(void);

@@ -231,6 +231,9 @@ static vm_offset_t gcc, tlmm, parf, phy, dbi, atu, conf, bar, arb_core, arb_cnfg
 static uint32_t mdm_step, mdm_keep = 1, bar_size;
 static bool mdm_cc;
 static volatile int mdm_link_state;
+/* 1 while the bring-up steps run (step_power .. step_cc), 0 while waiting for a restart request: an ABM
+ * reset asked during a bring-up must not queue another restart. */
+static volatile uint32_t mdm_bringing_up;
 static volatile uint32_t mdm_wake_seq, mdm_restart_req, mdm_restart_count;
 static uint32_t mdm_auto_restart_ms = 1000;    /* (mdm_auto_restart_ms=N overrides: 4000 was the old test value) */
 static uint32_t mdm_modem_node = 2;
@@ -1792,6 +1795,9 @@ step_mhi(void)
 	say("mdm: 4: %s (%d): execution environment %u, MHI state %u; MDM2AP_STATUS %d, MDM2AP_ERRFATAL %d\n",
 	    error ? "MHI STOPPED" : "THE SBL RUNS, MHI IN M0", error, mhi.ee, mhi.state, gpio_in(GPIO_MDM2AP_STATUS),
 	    gpio_in(GPIO_MDM2AP_ERRFATAL));
+	if (error == 0) {
+		umi_bb_bootstage(1);            /* SBL: ABM's stage between PBL (0) and AMSS (2) */
+	}
 	if (error != 0) {
 		/* the link and both ends' PCI status (bits 28/29: a target/master abort received, 27 signalled, 30 SERR):
 		 * did a request of the modem's, or of ours, fail on the way? */
@@ -3876,6 +3882,12 @@ umi_modem_state(void)
 }
 
 int
+umi_modem_bringing_up(void)
+{
+	return (int)__atomic_load_n(&mdm_bringing_up, __ATOMIC_ACQUIRE);
+}
+
+int
 umi_modem_restart(void)
 {
 	if (!mdm_cc || umi_modem_state() != 2 || mdm_restart_count >= 4 || mdm_quiescing) {
@@ -5468,6 +5480,7 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 	}
 	for (;;) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+		__atomic_store_n(&mdm_bringing_up, 1u, __ATOMIC_RELEASE);
 		if (ok && mdm_step >= 2) {
 			uint32_t twice = 0;
 
@@ -5495,6 +5508,7 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 		if (mdm_step >= 3 && (!ok || mdm_step < 5 || !mdm_keep || mdm_cc)) {
 			mdm_stop(false);
 		}
+		__atomic_store_n(&mdm_bringing_up, 0u, __ATOMIC_RELEASE);
 		if (!mdm_cc || mdm_quiescing || mdm_restart_count >= 4) {
 			break;
 		}

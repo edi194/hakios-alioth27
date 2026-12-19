@@ -989,18 +989,58 @@ static bool bb_wda_dap(uint8_t *sdu, uint32_t n, uint32_t ul, uint32_t dl)
 // ------------------------------------------------------------------ activation and SIM identity (bb_lock held)
 // The activation indication (coachz_bb_data.h) to the BSP client that registered, with slot one's ICCID and IMSI once read.
 static uint8_t bb_iccid[2][CBD_ICCID_BYTES], bb_imsi[2][CBD_IMSI_BYTES], bb_iccid_known[2], bb_imsi_known[2], bb_act_known, bb_act_channel, bb_act_cid;
-static void bb_activation_indicate(void)
+// Phase 2 (0x4f/0x50/0x51 and the SIM identity) goes out only once a slot's provisioning may be released: its ICCID is
+// known and 4 s have passed since it was read (or it registered); see the comment in coachz_bb_data.h. It also never
+// shares a batch with the activation itself: 4 s after the phase 1 indication at the earliest.
+static uint8_t bb_slot_prov_ready[2];
+static uint32_t bb_iccid_time[2];
+static uint32_t bb_act_phase1_ms;   // when the last phase 1 indication was sent
+static uint8_t bb_act_dirty;        // phase 2 owes an update (phase 1 sent, or an ICCID read since the last one)
+// UIM session to physical slot (1, 4, 6 and 0 are slot one; 2, 3, 5, 7 slot two): the provisioning session of the
+// secondary GW is 2, so 0 and 2 alone are not enough.
+static const uint8_t bb_uim_session_slot[8] = { 0, 0, 1, 1, 0, 1, 0, 1 };
+
+// Phase 1 (include_sim_identity false): base activation and capability TLVs only. Phase 2: with 0x4f/0x50/0x51 and
+// the ICCID/IMSI of the slots whose provisioning is ready.
+static void bb_activation_indicate(bool include_sim_identity)
 {
   if (!bb_act_known) return;
   uint8_t tlvs[CBD_ACTIVATION_SIM_TLVS];
-  const uint32_t t = cbd_activation_state(tlvs, sizeof tlvs,
-    bb_iccid_known[0] ? bb_iccid[0] : nullptr, bb_imsi_known[0] ? bb_imsi[0] : nullptr,
-    bb_iccid_known[1] ? bb_iccid[1] : nullptr, bb_imsi_known[1] ? bb_imsi[1] : nullptr);
+  const bool s0 = include_sim_identity && bb_slot_prov_ready[0] && bb_iccid_known[0];
+  const bool s1 = include_sim_identity && bb_slot_prov_ready[1] && bb_iccid_known[1];
+  const uint32_t t = cbd_activation_state(tlvs, sizeof tlvs, include_sim_identity,
+    s0 ? bb_iccid[0] : nullptr, s0 && bb_imsi_known[0] ? bb_imsi[0] : nullptr,
+    s1 ? bb_iccid[1] : nullptr, s1 && bb_imsi_known[1] ? bb_imsi[1] : nullptr);
   const uint32_t n = cbq_private_indication(CBD_BSP_ACTIVATION_REGISTER, CBD_SVC_BSP, bb_act_cid, tlvs, t, bb_out, sizeof bb_out);
   if (!n) return;
   bb_push(bb_act_channel, bb_out, n);
+  const uint32_t now = bb_now_ms();
+  if (include_sim_identity) bb_act_dirty = 0;
+  else { bb_act_phase1_ms = now ? now : 1u; bb_act_dirty = 1; }
   static uint32_t sent;
-  if (sent++ < 8) BB_LOG("activation mode disabled (0x15=1) sent\n");
+  if (sent++ < 8) {
+    if (include_sim_identity)
+      BB_LOG("activation indication sent: phase 2 (%u ms after phase 1), slot1 %u slot2 %u (0x50/0x51 = 3)\n",
+             now - bb_act_phase1_ms, s0 ? 1u : 0u, s1 ? 1u : 0u);
+    else
+      BB_LOG("activation indication sent: phase 1 (base only), no 0x4f/0x50/0x51\n");
+  }
+}
+
+// Phase 2 for a slot whose ICCID was read 4 s ago, and only 4 s after phase 1: the activation must be
+// processed (baseband activated) before the card provisioning arrives, or CommCenter queues the stale
+// kUnknown and puts the provisioned state back.
+static void bb_activation_prov_poll(uint32_t now)
+{
+  for (unsigned s = 0; s < 2; s++) {
+    if (!bb_iccid_known[s] || bb_slot_prov_ready[s] || !bb_iccid_time[s] || now - bb_iccid_time[s] < 4000u) continue;
+    bb_slot_prov_ready[s] = 1;
+    bb_act_dirty = 1;
+    BB_LOG("slot %u activation provisioning released after %u ms\n", s + 1u, now - bb_iccid_time[s]);
+  }
+  if (!bb_act_dirty || !bb_act_phase1_ms || now - bb_act_phase1_ms < 4000u) return;
+  if (!bb_slot_prov_ready[0] && !bb_slot_prov_ready[1]) return;
+  bb_activation_indicate(true);
 }
 
 // CommCenter's own EF_ICCID and EF_IMSI reads: client, transaction and file, so the answer can be recognized. Never logged.
@@ -1053,16 +1093,17 @@ static void bb_sim_answer(const struct cbq_result &r, const uint8_t *sdu, uint32
     const uint32_t len = cbd_uim_read_content(sdu, n, ef, sizeof ef);
     const bool iccid = q.file == CBD_EF_ICCID;
     if (iccid ? !cbd_iccid_from_ef(ef, len, value) : !cbd_imsi_from_ef(ef, len, value)) return;
-    const int slot = q.session == 0 ? 0 : q.session == 2 ? 1 : -1;
+    const int slot = q.session < 8 ? (int)bb_uim_session_slot[q.session] : -1;
     if (slot < 0) return;
     uint8_t *have = iccid ? bb_iccid[slot] : bb_imsi[slot], *known = iccid ? &bb_iccid_known[slot] : &bb_imsi_known[slot];
     const uint32_t size = iccid ? CBD_ICCID_BYTES : CBD_IMSI_BYTES;
     if (*known && !memcmp(value, have, size)) return;
     memcpy(have, value, size); *known = 1;
-    BB_LOG("slot %d %s read session=%u first=%02x%02x%02x%02x, activation indication %s\n", slot + 1, iccid ? "ICCID" : "IMSI",
+    if (iccid) bb_iccid_time[slot] = bb_now_ms();
+    bb_act_dirty = 1;
+    BB_LOG("slot %d %s read session=%u first=%02x%02x%02x%02x, phase 2 %s\n", slot + 1, iccid ? "ICCID" : "IMSI",
            (unsigned)q.session, value[0], value[1], value[2], value[3],
-           bb_act_known ? "sent again with it" : "waits for registration");
-    bb_activation_indicate();
+           bb_slot_prov_ready[slot] ? "re-sent with it" : "after the 4 s delay");
     return;
   }
 }
@@ -1143,7 +1184,7 @@ static int bb_private_answer(uint32_t channel, const struct cbq_result &r, const
     const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
     if (n) bb_push(channel, bb_out, n);
     bb_act_known = 1; bb_act_channel = (uint8_t)channel; bb_act_cid = r.cid;
-    bb_activation_indicate();
+    bb_activation_indicate(false);
     if (bb_activations++ < 4)
       BB_LOG("activation register answered, state activated, slot1 ICCID %s IMSI %s, slot2 ICCID %s IMSI %s\n",
              bb_iccid_known[0] ? "included" : "not read", bb_imsi_known[0] ? "included" : "not read",
@@ -2087,7 +2128,8 @@ public:
       // restarts the X55 itself, so a reset ABM asks for while the transport is dead is what starts (or retries) that
       // bring-up. Refused: kill switch off, the per-boot cap used up, or no service thread left.
       const int transport = umi_modem_state();
-      const uint32_t restart = transport == 1 ? 0u : (uint32_t)umi_modem_restart();
+      const int bringing = umi_modem_bringing_up();
+      const uint32_t restart = transport == 1 || bringing ? 0u : (uint32_t)umi_modem_restart();
       if (transport != 1)
         bb_control.in_reset = 1;
       /* cell4d / guacamole 27.2: ABM ResetDetection expects 0xe3ff8000 10 ms after EVERY selector 0/1/6,
@@ -2099,7 +2141,7 @@ public:
                selector, freed, stopped, umi_modem_restarts());
       else
         BB_LOG("AppleBaseband selector %u (reset or power) recorded; the X55 is NOT running; full bring-up %s; %u QMI clients of ABM pooled, %u data calls stopped, %u restarts so far\n",
-               selector, restart ? "requested" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
+               selector, restart ? "requested" : bringing ? "already in progress" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
                freed, stopped, umi_modem_restarts());
     }
     IOLockUnlock(bb_lock);
@@ -2665,6 +2707,13 @@ static void bb_set_bootstage(int32_t stage, bool notify)
 static void bb_set_baseband_state(uint32_t state)
 {
   if (bb_state_on && bb_nub_service) bb_nub_service->setProperty("BasebandState", (unsigned long long)state, 64);
+}
+
+// The driver's view of the boot stage, for ABM: 0 PBL, 1 SBL, 2 AMSS (umi_baseband.h).
+extern "C" void
+umi_bb_bootstage(int32_t stage)
+{
+  bb_set_bootstage(stage, true);
 }
 
 static void
@@ -3396,6 +3445,7 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
       bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "X55 WDS busy");
     }
   }
+  bb_activation_prov_poll(bb_now_ms());
   if (bb_wds_held_count && !bb_wds_start_busy && !bb_wds_start_blocked && bb_now_ms() >= bb_wds_start_not_before)
     bb_wds_start_go = true;
   bb_wds_start_dispatch();
