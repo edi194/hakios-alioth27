@@ -66,3 +66,48 @@ ui_plan=ui-plan-cellular2.
 Expected in the cellular8 log: hakios: mad: getActivationState -> a dictionary ... answering
 "Activated" (no crash, no alert); baseband activation stories 0xb00c phases / 0x50=3; UIM
 sessions present; Settings Cellular page populated from the modem instead of "no SIMs".
+
+## Joint Cellular run (run27-modem-savant-ui-cellular8-r3w.bin, 2d7475aa...)
+
+130 s, plan ui-plan-cellular2, screenshots 60/90/115 s. The 60 s frame is black
+(the framebuffer is all zero); 90 s and 115 s are the same Cellular page (sampled
+pixels: mean absolute difference 14.5 of 255, 8% of samples differ), so the page
+was already drawn at 90 s.
+
+- MAD: hakios: mad: getActivationState -> a dictionary of 1, ActivationState
+  "Activated" (err 0x0); answering "Activated", eight times. No mobileactivationd
+  crash and no "iPhone is not Activated" alert from MAD.
+- Cellular is populated: Orange carrier bundle, My Number, Wi-Fi Calling Off,
+  Cellular Data Network, Carrier Services, SIM PIN, Cellular Data on, Call Time.
+- MobileHelperImpl loop: 18 lines (644 in cellular7); needToLaunchSetUpeSIM call
+  -> NO twice.
+- The plan: dump_tree has one caller (run_plan), and the log has one 69-element
+  dump of the Cellular page, so ui-plan-cellular2 ran at least to its dump. Its own
+  "running"/"done" markers are absent; plan_log now prints every line both to the
+  console and to oslog (timestamped), so the next run shows the plan's progress.
+- CommCenter[41] handled Preferences' synchronous calls until
+  getSIMToolkitMenuForContext at 21:43:05.166, which has no reply; CommCenter[321]
+  starts at 21:43:11.717. No crash, SIGKILL, jetsam or watchdog line in this log
+  names the end of 41, and the new process registers with watchdogd at
+  21:43:11.793. Preferences' main thread was in a synchronous XPC wait on CommCenter
+  at 21:43:05.163 (ui-prof). After the restart getSIMStatus is NotReady, then Ready
+  at 21:43:33.300, and the page fills in.
+- Of the twelve ui-prof stacks, seven are synchronous XPC waits (Foundation ->
+  libxpc), two are SwiftUI/AttributeGraph layout, one is SettingsHost Swift
+  concurrency, one is CoreFoundation allocation in SettingsCellularUI, one is
+  UIKit/QuartzCore compositing: only the XPC ones are blocked waits.
+- At the end WDS stops answering: "WDS has not answered since the Stop: taking the
+  link down for a restart", "waiting for restart request (restarts 3/4,
+  auto-restart armed)", "no ABM restart request after 1000 ms; requesting restart"
+  -> PMX55 HARD reset and Sahara re-download (the known X55 WDS wedge after Stop).
+
+## Second SIM
+
+The baseband has both cards: "UIM inventory: 2 reported slots, 2 cards present,
+2 ready SIMs", activation phase 2 "slot1 1 slot2 1", ICCIDs read in UIM sessions 0
+and 2. The Play_pl carrier bundle is resolved for MCC 260/MNC 06 (slot two) at
+21:42:28.805 and again after the restart. But every CTXPCServiceSubscriptionInfo in
+the log carries only slotID=CTSubscriptionSlotOne: the UI has no second line.
+libhakios-commcenter says "hakios.commcenter: off (dualsim=1 with mdm_cc=1 turns it
+on)" -- the joint cmdline did not have dualsim=1. That is a boot-arg/CommCenter
+matter, not a ui-savant change.
