@@ -1045,6 +1045,8 @@ static uint32_t adc_on = 1;             /* boot-arg mic_adc=0 (a test): ADC1 and
 static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus and ports of Android's one-microphone tables */
 static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
 static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC MUX1's input changes every second (SWR_MIC0..7), 2 the master's DP1 sample interval (0..15) */
+static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
+#define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 
 /*
@@ -1065,7 +1067,11 @@ codec_port_prepare_state(void)
 static bool
 port_config(uint8_t bank, bool first)
 {
-	uint8_t codec_interval = main_timing ? 7 : 3, master_interval = 7;
+	uint8_t codec_interval = main_timing ? 7 : 3;
+	uint32_t master_interval = 7;
+	/* as many SoundWire channels as the AFE port has (Android's handset-mic has two: ADC1 and ADC4's) */
+	uint8_t codec_channels = MIC_CHANNELS == 2 ? 0x03 : 0x01;
+	uint32_t master_channels = MIC_CHANNELS == 2 ? 0x03 : 0x01;
 
 	/* the codec's side (swrm_apply_port_config() first: the devices' clock halved in that bank) */
 	if (first) {
@@ -1086,7 +1092,7 @@ port_config(uint8_t bank, bool first)
 		note("mic: the codec's DP1 word length: 16 bits (it was %#x)\n", found);
 	}
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(0, bank), 0x01, write_id);
+	swr_write(codec_device, SWRS_DP_CHANNEL_ENABLE_BANK(0, bank), codec_channels, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_1_BANK(0, bank), codec_interval, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
@@ -1097,10 +1103,11 @@ port_config(uint8_t bank, bool first)
 	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_2_BANK(0, bank), 0, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), 1, write_id);
-	note("mic: the codec's data port 1, bank %u: channel 1 on, sample interval %u, offsets 0 0, lane 1\n", bank, codec_interval);
+	note("mic: the codec's data port 1, bank %u: channels %#x on, sample interval %u, offsets 0 0, lane 1\n", bank,
+	    codec_channels, codec_interval);
 	/* the master's port 1 */
-	return put(&tx_swr, "DP_PORT_CTRL (port 1): channel 1, offsets 0 0, interval 7", SWRM_DP_PORT_CTRL_BANK(1, bank),
-	           0x01u << 24 | 0u << 16 | 0u << 8 | master_interval, 0xffffffff) &&
+	return put(&tx_swr, "DP_PORT_CTRL (port 1): channels, offsets 0 0, interval 7", SWRM_DP_PORT_CTRL_BANK(1, bank),
+	           master_channels << 24 | 0u << 16 | 0u << 8 | master_interval, 0xffffffff) &&
 	       put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(1, bank), 0, 0xff) &&
 	       put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane 1", SWRM_DP_PORT_CTRL_2_BANK(1, bank), 1, 0xff) &&
 	       /* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
@@ -1285,8 +1292,6 @@ static uint32_t decimator = 1;          /* boot-arg mic_dec=N */
 #define VA_SWR_MIC_CTL2                 0x0d8
 
 static uint32_t smic_input = 1;         /* boot-arg mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) */
-static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
-#define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static bool dec_taken, va_mic_taken;
 static unsigned bolero_version;         /* 20, 21, or 10 for a 1.x: the digital codec's own core ID (bolero_soc_codec_probe()) */
 static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as it was found */
@@ -1419,6 +1424,19 @@ dec1_on(void)
 	       put_bits(&tx_macro, "SWR_MIC3_CTL", TX_SWR_MIC2_CTL + 4, 0x0e, 0x00) &&
 	       put_bits(&tx_macro, "SWR_MIC4_CTL", TX_SWR_MIC2_CTL + 8, 0x0e, 0x00) &&
 	       put_bits(&tx_macro, "SWR_MIC5_CTL", TX_SWR_MIC2_CTL + 12, 0x0e, 0x00);
+}
+
+/* the square root of the mean square, near enough: a level in 16-bit units */
+static uint32_t
+rms_of(uint64_t squares, uint32_t samples)
+{
+	uint32_t rms = 0;
+	uint64_t mean = samples ? squares / samples : 0;
+
+	while ((uint64_t)(rms + 1) * (rms + 1) <= mean) {
+		rms++;
+	}
+	return rms;
 }
 
 /* after TX_MACRO_AMIC_UNMUTE_DELAY_MS: the PGA unmuted */
@@ -1851,7 +1869,8 @@ listen(bool for_darwin)
 {
 	uint32_t run[3] = { 0, 0, 0 }, frames = 0, samples_got = 0, seconds = 0, peak = 0, periods = 0, empty = 0;
 	int64_t sum = 0;
-	uint64_t squares = 0;
+	uint64_t squares = 0, ch_squares[2] = { 0, 0 };
+	uint32_t ch_samples[2] = { 0, 0 };
 	unsigned next = 0;
 	bool unmuted = false, settled = false, tapping = false, heard_nothing = false;
 	uint64_t began = mach_absolute_time(), now, elapsed_ms, heard_ms = 0;   /* (heard_ms: the last period with samples) */
@@ -1947,6 +1966,10 @@ listen(bool for_darwin)
 
 				sum += v;
 				squares += (uint64_t)((int64_t)v * v);
+				if (MIC_CHANNELS == 2) {
+					ch_squares[i & 1] += (uint64_t)((int64_t)v * v);
+					ch_samples[i & 1]++;
+				}
 				peak = a > peak ? a : peak;
 			}
 			frames += got / MIC_CHANNELS;
@@ -1998,6 +2021,12 @@ listen(bool for_darwin)
 				    "reads %u, errors %u%s%s\n", seconds, frames, periods, empty, db10 / 10, db10 < 0 ? -db10 % 10 : db10 % 10,
 				    rms, peak, sum / (int64_t)samples_got, reads_done, read_errors, unmuted ? "" : " (muted)",
 				    settled ? "" : " (settling)");
+				if (MIC_CHANNELS == 2) {
+					say("mic:   channel 0: rms %u, channel 1: rms %u\n", rms_of(ch_squares[0], ch_samples[0]),
+					    rms_of(ch_squares[1], ch_samples[1]));
+					ch_squares[0] = ch_squares[1] = 0;
+					ch_samples[0] = ch_samples[1] = 0;
+				}
 			}
 			if (scan == 1) {
 				uint32_t was = seconds % 8 ? seconds % 8 : 8;   /* (1..8: SWR_MIC0..7) */
