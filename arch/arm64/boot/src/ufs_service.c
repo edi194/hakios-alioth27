@@ -237,13 +237,23 @@ block_start(void)
 				static uint8_t nxsb[4096] __attribute__((aligned(4096)));
 
 				dsu_data_first = bp->blocks;
-				if (dsu_read(data, 0, 4096, nxsb) == 0 && memcmp(nxsb + 32, "NXSB", 4) == 0) {
-					uint64_t container = *(uint64_t *)(void *)(nxsb + 40) * *(uint32_t *)(void *)(nxsb + 36);
+				if (dsu_read(data, 0, 4096, nxsb) == 0) {
+					uint32_t bs = *(uint32_t *)(void *)(nxsb + 36);
+					uint64_t container = *(uint64_t *)(void *)(nxsb + 40) * bs;
 
-					if (*(uint32_t *)(void *)(nxsb + 36) == 4096 && container % 4096 == 0 &&
+					/* what the firmware wrote is in memory: drop whatever this core held of the buffer */
+					flush_dcache((uint64_t)(uintptr_t)nxsb, (uint64_t)(uintptr_t)nxsb + 4096);
+					if (memcmp(nxsb + 32, "NXSB", 4) == 0 && bs == 4096 && container % 4096 == 0 &&
 					    container / 4096 <= bp->blocks) {
 						dsu_data_first = container / 4096;
+					} else {
+						print("ufs: dsu: block 0 is not a container of this size (%x %x %x %x at 0, "
+						    "%x %x %x %x at 32, %x blocks of %x)\n", nxsb[0], nxsb[1], nxsb[2], nxsb[3],
+						    nxsb[32], nxsb[33], nxsb[34], nxsb[35],
+						    *(uint64_t *)(void *)(nxsb + 40), bs);
 					}
+				} else {
+					print("ufs: dsu: block 0 does not read\n");
 				}
 				if (dsu_data_first < bp->blocks) {
 					print("ufs: dsu: the APFS container ends at block %d: %d blocks (%d MB) after it for the data volume\n",
