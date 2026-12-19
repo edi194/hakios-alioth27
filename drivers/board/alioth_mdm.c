@@ -574,6 +574,7 @@ step_pcie2(void)
 	update(dbi + 0x8bc, 0, BIT(0));
 	wr(dbi + 0x154, 0x55555555);
 	update(dbi + 0x8bc, BIT(0), 0);
+	uint32_t target_gen;
 	{
 		/* Gen2 to begin with (the SDX55 can do Gen3 x2; Android trains it at 8 GT/s): boot-arg mdm_gen=1..3 */
 		uint32_t gen = 2;
@@ -581,6 +582,7 @@ step_pcie2(void)
 		PE_parse_boot_argn("mdm_gen", &gen, sizeof(gen));
 		gen = gen < 1 ? 1 : gen > 3 ? 3 : gen;
 		update(dbi + 0xa0, 0xf, gen);
+		target_gen = gen;
 		say("mdm: 3: the link's target speed: Gen%u\n", gen);
 	}
 	wr(dbi + 0x78, (rd(dbi + 0x78) & 0xffff) & ~0x7000u);   /* (the control half only; the upper half is W1C) */
@@ -592,6 +594,17 @@ step_pcie2(void)
 	}
 	say("mdm: 3: THE LINK IS UP %llu ms after the reset: status %#x (Gen%u x%u)\n", since_reset_ms(), rd(dbi + 0x80),
 	    (rd(dbi + 0x80) >> 16) & 0xf, (rd(dbi + 0x80) >> 20) & 0x3f);
+	/* The link can report up at Gen1 and finish training to the target a moment later; MHI started in
+	 * between was seen to take the endpoint away (the first IP_HW0 open, MHISTATUS all ones). */
+	{
+		unsigned waited = 0;
+
+		while (((rd(dbi + 0x80) >> 16) & 0xf) < target_gen && waited < 1000) {
+			delay(1000);
+			waited++;
+		}
+		say("mdm: 3: link speed Gen%u after %u ms (target Gen%u)\n", (rd(dbi + 0x80) >> 16) & 0xf, waited, target_gen);
+	}
 	wr(dbi + 0x18, 0x00010100);                             /* buses 0, 1, 1 */
 	wr(dbi + 0x20, 0x64306430);                             /* a 1 MiB bridge window at 0x64300000 */
 	wr(dbi + 0xb40, 0x14);
@@ -4852,7 +4865,10 @@ step_cc(void)
 
 			(void)ipcr_send(lookup, llen);
 		}
-		while (quiet < 2 && heard < 240 && !mdm_quiescing && !mhi.poisoned) {
+		/* Two quiet rounds before anything is known; one once UIM and DMS are (their list comes in a burst,
+		 * and the NAS/WDS/WDA wait below covers a straggler). */
+		while ((quiet < 1 || (quiet < 2 && !(cc_find_service(0x0bu, &uim_node, &uim_port) &&
+		    cc_find_service(0x02u, &dms_node, &dms_port)))) && heard < 240 && !mdm_quiescing && !mhi.poisoned) {
 			unsigned n = 0;
 			int derr = cc_service_drain(&n);
 
