@@ -1183,6 +1183,23 @@ hook_output_getters(void)
     return hooked;
 }
 
+/*
+ * The source's port type, which FigCaptureSourceAttributes does not have
+ * (the log said "port ?"): the still image outputs are kept by port type,
+ * and without it there is nothing to keep them under. Back or front from
+ * the position (1 the back camera, 2 the front one).
+ */
+static id
+attributes_port_type(id self, SEL selector)
+{
+    int position = original_position != NULL ? original_position(self, sel_registerName("position")) : 0;
+    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : CFSTR("PortTypeBack");
+
+    say("hakios: cameracaptured: source attribute portType asked: position %d -> %s\n", position,
+        position == 2 ? "PortTypeFront" : "PortTypeBack");
+    return (id)type;
+}
+
 static void
 camera_init(void)
 {
@@ -1239,6 +1256,13 @@ camera_init(void)
 	}
 	hook_source_registration();
 	hook_source_manager();
+    {
+        Class attributes = objc_getClass("FigCaptureSourceAttributes");
+
+        if (attributes != NULL && class_addMethod(attributes, sel_registerName("portType"), (IMP)attributes_port_type, "@@:")) {
+            say("hakios: cameracaptured: FigCaptureSourceAttributes given -portType\n");
+        }
+    }
 	{
 		IMP was;
 
