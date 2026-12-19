@@ -1907,7 +1907,7 @@ dsp_path_on(void)
 		return false;
 	}
 	say("mic: the stream (session 2), opened for reading 16-bit linear PCM, no processing: done\n");
-	step("the stream's format (1 channel, 16 bits, 48 kHz)");
+	step("the stream's format");
 	answered = hakios_adsp_apr(APR_SVC_ASM, MIC_STREAM_PORT, 0, ASM_STREAM_CMD_SET_ENCDEC_PARAM, &encoder, sizeof(encoder),
 	    APR_WAIT_MS, &answer);
 	if (!answered || answer.opcode != APR_BASIC_RSP_RESULT || answer.words[1] != 0) {
@@ -1957,8 +1957,8 @@ dsp_port_on(void)
 	config.bits = (uint16_t)bit_width;
 	config.channels = (uint16_t)MIC_CHANNELS;
 	config.mask = MIC_CHANNELS == 2 ? 0x3 : 1u << (afe_channel & 7);
-	snprintf(what, sizeof(what), "the port TX_CDC_DMA_TX_3 (0xb037): %u channel%s of 16 bits at 48 kHz, decimator %u",
-	    MIC_CHANNELS, MIC_CHANNELS == 2 ? "s" : "", decimator);
+	snprintf(what, sizeof(what), "the port TX_CDC_DMA_TX_3 (0xb037): %u channel%s of %u bits at 48 kHz, decimator %u",
+	    MIC_CHANNELS, MIC_CHANNELS == 2 ? "s" : "", bit_width, decimator);
 	step("the port's format (TX_CDC_DMA_TX_3)");
 	if (!afe_port_param(AFE_MODULE_AUDIO_DEV_INTERFACE, AFE_PARAM_ID_CODEC_DMA_CONFIG, &config, sizeof(config), what)) {
 		return false;
@@ -2690,7 +2690,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_dec", &decimator, sizeof(decimator));
 	PE_parse_boot_argn("mic_channels", &mic_channels, sizeof(mic_channels));
 	PE_parse_boot_argn("mic_bits", &bit_width, sizeof(bit_width));
-	bit_width = bit_width == 32 ? 32 : 16;
+	bit_width = bit_width == 32 ? 32 : bit_width == 24 ? 24 : 16;
 	PE_parse_boot_argn("mic_afe_ch", &afe_channel, sizeof(afe_channel));
 	PE_parse_boot_argn("mic_both", &both, sizeof(both));
 	PE_parse_boot_argn("mic_trace", &trace, sizeof(trace));
