@@ -4768,6 +4768,16 @@ loc_args(void)
 	}
 }
 
+static bool cc_timing_on = true;
+/* mdm_timing=0 turns these off: how long each bring-up stage took, from the modem's reset. */
+static void
+cc_timing(const char *what)
+{
+	if (cc_timing_on) {
+		say("mdm: timing: %s at %llu ms\n", what, since_reset_ms());
+	}
+}
+
 static bool
 step_cc(void)
 {
@@ -4779,6 +4789,7 @@ step_cc(void)
 	int err;
 
 	loc_args();
+	cc_timing("bring-up start");
 	memset(&ipcr, 0, sizeof(ipcr));
 	memset(&efsq, 0, sizeof(efsq));
 	memset(&cc_wait, 0, sizeof(cc_wait));
@@ -4877,6 +4888,7 @@ step_cc(void)
 		}
 	}
 
+	cc_timing("QRTR services");
 	/* Wait for mbn_sw.dig TFTP window, switch UIM at dig, and move DMS ONLINE */
 	if (cc_find_service(0x02u, &dms_node, &dms_port)) {
 		uint8_t get_mode[7] = { 0x00, 0x50, 0x00, 0x2d, 0x00, 0x00, 0x00 };
@@ -4928,6 +4940,7 @@ step_cc(void)
 		}
 	}
 
+	cc_timing("DMS/dig");
 	/* Ensure UIM logical slot 1 & primary GW provisioning before handing off to CommCenter */
 	if (cc_find_service(0x0bu, &uim_node, &uim_port)) {
 		bool desc = cc_uim_ask_status(uim_node, uim_port, 0x40, 3, ans, sizeof(ans));
@@ -4951,6 +4964,7 @@ step_cc(void)
 		}
 	}
 
+	cc_timing("UIM provisioning");
 	/* Wait briefly for NAS (0x03), WDS (0x01), WDA (0x1a) */
 	for (unsigned w = 0; w < 20 && !mdm_quiescing && !mhi.poisoned && (!cc_find_service(0x03u, &tmp_n, &tmp_p) ||
 	    !cc_find_service(0x01u, &tmp_n, &tmp_p) || !cc_find_service(0x1au, &tmp_n, &tmp_p)); w++) {
@@ -4978,6 +4992,7 @@ step_cc(void)
 		umi_bb_modem_lost();
 		return false;
 	}
+	cc_timing("IP_HW0");
 	cc_dsd_settings_client(ans, sizeof(ans));
 	cc_dsd_arm(ans, sizeof(ans));
 
@@ -4987,6 +5002,7 @@ step_cc(void)
 	(void)cc_find_service(0x02u, &dms_node, &dms_port);
 	(void)cc_find_service(0x0bu, &uim_node, &uim_port);
 	(void)cc_find_service(0x1au, &wda_node, &wda_port);
+	cc_timing("bridge live");
 	say("mdm: cc: CommCenter bridge live (%u services, dms=%u uim=%u wda=%u dig=%u sim=%u gw=%#x, IP_HW0 %s)\n",
 	    server_count, dms_port, uim_port, wda_port, mcfg_dig_done ? 1u : 0u, cc_uim_state.card_present,
 	    cc_uim_state.primary_gw, iphw_open ? "up" : "deferred");
@@ -5436,6 +5452,11 @@ alioth_mdm_init(void)
 	}
 	PE_parse_boot_argn("mdm_keep", &mdm_keep, sizeof(mdm_keep));
 	PE_parse_boot_argn("mdm_auto_restart_ms", &mdm_auto_restart_ms, sizeof(mdm_auto_restart_ms));
+	{
+		uint32_t timing = 1;
+
+		cc_timing_on = !PE_parse_boot_argn("mdm_timing", &timing, sizeof(timing)) || timing != 0;
+	}
 	if (mdm_cc) {
 		umi_bb_publish();
 	}
