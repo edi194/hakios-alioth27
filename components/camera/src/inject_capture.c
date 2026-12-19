@@ -576,9 +576,9 @@ static attribute_getter original_device_type, original_position, original_source
 static const char *
 object_text(id object)
 {
-	static char buffers[4][128];
+	static char buffers[8][512];
 	static unsigned n;
-	char *buffer = buffers[n++ % 4];
+	char *buffer = buffers[n++ % 8];
 	const char *text = NULL;
 
 	if (object != NULL) {
@@ -586,6 +586,12 @@ object_text(id object)
 
 		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, utf8)) {
 			text = ((const char *(*)(id, SEL))objc_msgSend)(object, utf8);
+		} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, sel_registerName("description"))) {
+		id described = ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description"));
+
+			if (described != NULL) {
+				text = ((const char *(*)(id, SEL))objc_msgSend)(described, utf8);
+			}
 		}
 	}
 	if (text == NULL) {
@@ -1061,6 +1067,29 @@ container_dealloc(id self, SEL selector)
             count >= 0 ? " with entries" : "");
         if (count >= 0) {
             say("hakios: cameracaptured:     %s\n", object_text(value));
+            {
+                SEL responds = sel_registerName("respondsToSelector:");
+
+                if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, responds, sel_registerName("allKeys"))) {
+                    id keys = ((id (*)(id, SEL))objc_msgSend)(value, sel_registerName("allKeys"));
+                    long keys_n = ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
+
+                    for (long k = 0; k < keys_n && k < 12; k++) {
+                        id key = ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), k);
+                        id item = ((id (*)(id, SEL, id))objc_msgSend)(value, sel_registerName("objectForKey:"), key);
+
+                        say("hakios: cameracaptured:       %s -> %s %s\n", object_text(key),
+                            item != NULL ? object_getClassName(item) : "nil", object_text(item));
+                    }
+                } else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, responds, sel_registerName("objectAtIndex:"))) {
+                    for (long k = 0; k < count && k < 12; k++) {
+                        id item = ((id (*)(id, SEL, long))objc_msgSend)(value, sel_registerName("objectAtIndex:"), k);
+
+                        say("hakios: cameracaptured:       [%ld] %s %s\n", k, item != NULL ? object_getClassName(item) : "nil",
+                            object_text(item));
+                    }
+                }
+            }
         }
     }
     if (original_container_dealloc != NULL) {
