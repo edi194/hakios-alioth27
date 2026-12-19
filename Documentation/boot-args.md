@@ -329,6 +329,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `mic` | here happens unless boot-arg mic=N asks for it, with adsp=1 (board/adsp.c), which calls hakios_mic_dsp_up() once the DSP's audio services are up. |
 | `mic_adc` | mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held), |
+| `mic_channels` | The AFE port's channels: 1 (the default) or 2, as Android's handset-mic path has `TX_CDC_DMA_TX_3` (the mask is `1 << 1` for one, `3` for two) |
 | `mic_dec` | The TX decimator the codec DMA port is fed by: 1 (the default: the mixer paths' "TX DEC1 MUX" from "TX SMIC MUX1") or 0 (a test: "TX DEC0 MUX" from "TX SMIC MUX0") |
 | `mic_input` | mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) |
 | `mic_main` | clipped tone at about the bus clock / 560, whatever the microphone hears (mic_main=1 shows it). |
