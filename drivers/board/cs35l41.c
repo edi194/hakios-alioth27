@@ -13,6 +13,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/board/audio.h>
 #include <sys/board/cs35l41.h>
+#include <sys/board/input.h>            /* hakios_spmi_lock(): one transfer at a time with the other PMIC drivers */
 
 #include "kernel.h"
 #include "board.h"
