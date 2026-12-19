@@ -1048,7 +1048,7 @@ static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC 
 static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
 #define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
-static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
+static volatile uint32_t adc2;          /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
 
 /*
  * The codec's DP1 prepare status, read only: the WCD938x prepares its ports itself (simple_ch_prep_sm
