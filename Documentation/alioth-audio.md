@@ -4,12 +4,12 @@ Darwin 27.2 (iOS 27.2, 24B119) on alioth, SM8250-AC (Snapdragon 870). This docum
 research result on branch `audio-research`: what the hardware is, what the tree already has,
 what is missing, and the order in which the missing parts can be built and tested.
 
-## Implementation status on this branch (2026-12-18)
+## Implementation status on this branch (2026-12-19)
 
 | Milestone | State |
 | --- | --- |
 | M1 ADSP | **Works on the phone** (2026-12-18): `adsp=1` brought the DSP up and linked it -- our GLINK host queue made (16384 bytes), the descriptor and both queues found, 8 APR services, node 5, 5408 ms after the kernel began. The firmware is in the system image's `/fw`. |
-| M2 capture | On the phone (2026-12-18): `mic=1` read the LPASS blocks cleanly; `mic=2 mic_step=1` survived the codec reset (GPIO32 in its own TLMM tile); `mic=2 mic_step=3` brought the SoundWire link up and enumerated the codec's TX device `0xd01170223`. The full `mic=2` and `mic=3` are next. |
+| M2 capture | **Works on the phone** (2026-12-19): real samples through the DSP. The working configuration is the one of `xiongnemo/hakios-alioth`'s `patch-mic-alioth.py` -- ADC1 into TX SMIC MUX0 input 1 (ADC0), decimator 0 (`TX DEC0 MUX` SWR_MIC), `TX0_TX_PATH_SEC7` 0x0a, `ADC1 Volume` 20, ADC1 in NORMAL mode, the codec's DP1 on the SoundWire master's port 2 (`qcom,tx-port-mapping <2 3 4 5>`), port timing sample interval field 1, offset1 1, offset2 0, lane 0 -- with `mic=3 mic_dec=0 mic_afe_ch=0 mic_input=1 mic_master_port=2 mic_adc_vol=20 mic_adc_mode=3`. The 10 s run: 500 reads, 0 errors, rms 45..164, peaks 219..3567 (-57.5 to -46.3 dBFS); 485 non-zero periods. Earlier: `mic=1` read the LPASS blocks, `mic=2` reset the codec (GPIO32) and enumerated the TX device `0xd01170223`. |
 | M3 MI2S playback | `sound-port`, per-pin mux functions, the MI2S AFE path and a MI2S host scenario committed. No amplifiers yet. |
 | M4 CS35L41 | not started; the 16.5 reference and the port order are in section 7. |
 | M5/M6 Darwin and calls | depend on M4. |
@@ -411,7 +411,13 @@ flock /home/build/work/hakios-build.lock -c '
   cd /home/build/work/hakios-audio && BUILD=24B119 bash darwin/userland/inj26.sh'
 ```
 
-### Phone (to be done by the coordinating agent, not by this subagent)
+### Phone (run by the coordinating agent)
+
+**Capture result, 2026-12-19:** `run27-audio-research-mic3-k40.bin` (`72914243…`, commit `ab9d603e`) with
+`adsp=1 mic=3 mic_dec=0 mic_afe_ch=0 mic_input=1 mic_master_port=2 mic_adc_vol=20 mic_adc_mode=3` gave the
+microphone's samples (rms 45..164, peaks 219..3567, 0 errors over 10 s). The recipe is the Redmi K40
+reference's (xiongnemo/hakios-alioth, `tools/patch-mic-alioth.py`): decimator 0 from SMIC MUX0 input 1,
+master port 2, the port timing above.
 
 Prerequisites: a kernel built with the milestone's board features; a root26 (small image) with
 the CS35L41 firmware and the amplifier/microphone pieces; the ADSP firmware in the system image

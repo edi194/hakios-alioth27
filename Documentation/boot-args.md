@@ -328,13 +328,26 @@ beside the code, so the file named in each heading has the full explanation.
 | Argument | What the source says |
 | --- | --- |
 | `mic` | here happens unless boot-arg mic=N asks for it, with adsp=1 (board/adsp.c), which calls hakios_mic_dsp_up() once the DSP's audio services are up. |
+| `mic_supplies` | mic_supplies=1 (a test): the codec's supplies asked for from RPMh -- S4A (`smpa4`) at 1.8 V and BOB (`bobc1`) at 3.296 V, as Android's audio overlay switches them |
+| `mic_trace` | mic_trace=1 (a test): every period's peak, mean and first four samples said, the first 120 periods; 2: all of them |
+| `mic_bias_sweep` | mic_bias_sweep=1 (a test): MIC BIAS1's output 0, 10, 20, 35 (1.0 to 2.75 V) at 2..5 s, off at 6 s and on again at 7 s -- a capsule on AMIC1 gives a step at each change |
+| `mic_bias_test` | mic_bias_test=1 (a test): MIC BIAS1 off and on at 2 s and 3 s, ADC1's volume 20 and 6 at 4 s and 5 s -- a transient says the change reached the ADC |
 | `mic_adc` | mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held), |
 | `mic_adc2` | mic_adc2=1 (a test): ADC2 and MIC BIAS2 set up as ADC1's are, its data on SWR_MIC1 (with `mic_input=2`) |
+| `mic_adc4` | mic_adc4=1 (a test): ADC4 (the top microphone), MIC BIAS4 and SoundWire DP2 up, for decimator 0 (`mic_dec=0 mic_input=4`) |
+| `mic_adc_mode` | The ADC's mode, `ADC_MODE_VAL`: 3 NORMAL (what Android runs: no `ADC1 Mode` is set, and the driver's default is NORMAL) or 5 LP (this driver's, 4.8 MHz) -- and the SWR TX clock rate follows |
+| `mic_adc_vol` | The ADC's analog gain, 0 to 20 (Xiaomi's handset-mic path: 6; 20, the most, a test): ADC1's, or ADC2's too with `mic_adc2=1` |
+| `mic_afe_ch` | The AFE port's channel: 1 (the default, which gave periods); 0 is a test with `mic_dec=0` |
+| `mic_bits` | The stream's bits: 16 (the default), 24 (packed in 3 bytes or in 32-bit words: the size read says which) or 32 -- a 24-bit ADC's low bits are below a 16-bit stream (wider words are taken at 16-bit scale for the level) |
+| `mic_both` | mic_both=1 (a test): both decimators up, DEC1 from ADC1 and DEC0 from ADC4, as Android's two-microphone handset path |
 | `mic_channels` | The AFE port's channels: 1 (the default) or 2, as Android's handset-mic path has `TX_CDC_DMA_TX_3` (the AFE mask is `1 << 1` for one, `3` for two; the SoundWire port's channels follow: `1` or `3`) |
+| `mic_master_port` | The SoundWire master port the codec's DP1 is on: 1 (the default) or 2 (Android's `qcom,tx-port-mapping` is `<2 3 4 5>`, so DP1 is port 2) |
 | `mic_dec` | The TX decimator the codec DMA port is fed by: 1 (the default: the mixer paths' "TX DEC1 MUX" from "TX SMIC MUX1") or 0 (a test: "TX DEC0 MUX" from "TX SMIC MUX0") |
+| `mic_hdr12` | mic_hdr12=1 (a test): AMIC1 taken through the HDR12 mux (`0x3127` bit 4) instead of straight to ADC1 |
 | `mic_input` | mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) |
 | `mic_main` | clipped tone at about the bus clock / 560, whatever the microphone hears (mic_main=1 shows it). |
-| `mic_scan` | mic_scan=1 (a test): TX SMIC MUX1's input changes every second, SWR_MIC0 to SWR_MIC7; mic_scan=2: the SoundWire master's DP1 sample interval changes every second, 0 to 15 -- each second's level said, which one the codec's data is under |
+| `mic_scan` | mic_scan=1 (a test): TX SMIC MUX1's input changes every second, SWR_MIC0 to SWR_MIC7; mic_scan=2: the SoundWire master's DP1 sample interval changes every second, 0 to 15; mic_scan=3: TX_MODE_DBG_EN on and LOOP_BACK_MODE/LB_IN_SEL_CTL 0 to 15 -- each second's level and the debug registers said, and put back at the end |
+| `mic_top_clk` | TOP_CLK_CFG's bits 0x06, as the DSP's clock notification sets them: 4 for 9.6 or 19.2 MHz, 2 for 4.8; 0 (the default) leaves the register |
 | `mic_secs` | The main microphone listened to for mic_secs seconds (default 10, at most 600) the way Android records from it: the codec set up as wcd938x_bind() and wcd938x_init_reg() set it up (its interrupts as edges, the mic biases' 2750 mV, its bias and sleep registers); the DSP's side (a stream read through… |
 | `mic_tap` | mic_tap=1 with haptic=5 (the vibration motor from 2 s to 3 s of listening, once in a run: the motor's 175.5 Hz in the samples) |
 | `mic_test` | mic_adc=0 (ADC1 left off), mic_test=1 (no mic bias), mic_test=2 (ADC1's input held), |
