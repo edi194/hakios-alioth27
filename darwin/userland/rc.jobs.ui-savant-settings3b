@@ -1,0 +1,15 @@
+# Settings test 3b: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings3b
+# The same boot, for General > About instead of Cellular: unlock, Settings, tap General (0.30/0.916),
+# 15 s, tap About (first row, guessed 0.30/0.17), 45 s. ca_prof=50000 samples the main thread.
+# Screenshots: root ~105 s, General ~155 s, About ~175 s, 45 s later ~200 s; 220 s of sleep.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 35
+/hakios/bin/rwtouch tap 0.3 0.916 wait 15
+/hakios/bin/rwtouch tap 0.3 0.17 wait 45
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A
