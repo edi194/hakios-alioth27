@@ -1051,10 +1051,12 @@ static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibr
 static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC MUX1's input changes every second (SWR_MIC0..7), 2 the master's DP1 sample interval (0..15) */
 static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
 static uint32_t afe_channel = 1;        /* boot-arg mic_afe_ch=N: the AFE port's channel (1, which gave periods; 0 a test with decimator 0) */
+static uint32_t smic_input = 1;         /* boot-arg mic_input=N: the TX SMIC MUX's input (1 SWR_MIC0, Android's; 2 SWR_MIC1, ADC2's; 0 ZERO, a test) */
 #define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
 static uint32_t adc4;                   /* boot-arg mic_adc4=1 (a test): ADC4 (the top microphone, MIC BIAS4, DP2) up, for decimator 0 */
+static uint32_t both;                   /* boot-arg mic_both=1 (a test): both decimators up -- DEC1 from ADC1, DEC0 from ADC4 -- as Android's two-microphone path */
 static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's analog gain, 0 to 20 (Xiaomi's path: 6; 20, the most, a test) */
 /*
  * The ADC's mode, ADC_MODE_VAL (wcd938x.c): 1 HIFI, 2 LO_HIF, 3 NORMAL, 5 LP, 9 ULP1, 0xB ULP2. The mixer
@@ -1097,7 +1099,7 @@ port_config(uint8_t bank, bool first)
 	uint32_t master_interval = main_timing ? 7 : 1;
 	uint32_t offset1 = main_timing ? 0 : 1, offset2 = 0, lane = main_timing ? 1 : 0;
 	/* as many SoundWire channels as the AFE port has (Android's handset-mic has two: ADC1 and ADC4's) */
-	uint8_t codec_channels = MIC_CHANNELS == 2 ? 0x03 : 0x01;
+	uint8_t codec_channels = smic_input == 2 ? 0x02 : 0x01;   /* (SWR_MIC1 is ADC2's channel) */
 	uint32_t master_channels = MIC_CHANNELS == 2 ? 0x03 : 0x01;
 
 	/* the codec's side (swrm_apply_port_config() first: the devices' clock halved in that bank) */
@@ -1399,7 +1401,6 @@ static uint32_t decimator = 1;          /* boot-arg mic_dec=N */
 #define VA_SWR_MIC_CTL1                 0x0d4
 #define VA_SWR_MIC_CTL2                 0x0d8
 
-static uint32_t smic_input = 1;         /* boot-arg mic_input=N: TX SMIC MUX1's input (1 SWR_MIC0, Android's; 0 ZERO, a test) */
 static bool dec_taken, va_mic_taken;
 static unsigned bolero_version;         /* 20, 21, or 10 for a 1.x: the digital codec's own core ID (bolero_soc_codec_probe()) */
 static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as it was found */
@@ -1590,6 +1591,55 @@ va_mic_off(void)
 		(void)put(&va_macro, "SWR_MIC_CTL (put back as found)", VA_SWR_MIC_CTL0 + 4 * i, found_va_mic[i], 0);
 	}
 	va_mic_taken = false;
+}
+
+/*
+ * The second decimator, for mic_both: DEC0 takes TX SMIC MUX0's input 4 (the old names' ADC3, the
+ * fourth ADC -- ADC4, on SoundWire DP2), as Android's handset-mic path has it. Its registers are kept
+ * and put back as the first one's are.
+ */
+static uint32_t other_regs[8], other_found[8];
+static size_t other_count;
+static bool other_taken;
+
+static bool
+dec_other_on(void)
+{
+	uint32_t other = decimator ? 0 : 1;
+	uint32_t base = 0x400 + TX_DEC_STRIDE * other;
+	uint32_t mux0 = 0x100 + 8 * other;
+
+	other_regs[0] = mux0;
+	other_regs[1] = 0x104 + 8 * other;
+	other_regs[2] = base + 0x00;
+	other_regs[3] = base + 0x04;
+	other_regs[4] = base + 0x0c;
+	other_regs[5] = base + 0x18;
+	other_count = 6;
+	step("the other decimator (Android's second microphone)");
+	for (size_t i = 0; i < other_count; i++) {
+		other_found[i] = get(&tx_macro, "(as found)", other_regs[i]);
+	}
+	other_taken = true;
+	return put_bits(&tx_macro, "the other decimator: SMIC MUX <- ADC4's input", mux0, 0x0f, 4) &&
+	       put_bits(&tx_macro, "the other decimator: ADC MUX <- SWR_MIC", other_regs[1], 0x03, 0x01) &&
+	       put_bits(&tx_macro, "the other decimator: 48 kHz", base + 0x00, 0x0f, 0x04) &&
+	       put_bits(&tx_macro, "the other decimator: muted", base + 0x00, 0x10, 0x10) &&
+	       put_bits(&tx_macro, "the other decimator: on", base + 0x00, 0x20, 0x20) &&
+	       put_bits(&tx_macro, "the other decimator: unmuted", base + 0x00, 0x10, 0x00);
+}
+
+static void
+dec_other_off(void)
+{
+	if (!other_taken) {
+		return;
+	}
+	broken = false;
+	for (size_t i = 0; i < other_count; i++) {
+		(void)put(&tx_macro, "(the other decimator, put back)", other_regs[i], other_found[i], 0);
+	}
+	other_taken = false;
 }
 
 /* ---- the DSP: the codec DMA port, a device path for recording, a stream that is read ------------------ */
@@ -2242,6 +2292,7 @@ undo(void)
 	step("undo: what was started is stopped, what was written put back");
 	dsp_off();
 	dec1_off();
+	dec_other_off();
 	va_mic_off();
 	master_off();
 	tx_clocks_off();
@@ -2332,6 +2383,9 @@ path_up(void)
 	}
 	step(decimator ? "the TX macro's decimator 1" : "the TX macro's decimator 0 (mic_dec=0)");
 	if (!dec1_on()) {
+		return false;
+	}
+	if (both && !dec_other_on()) {
 		return false;
 	}
 	if (adc_on && !adc1_on()) {
@@ -2493,6 +2547,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_dec", &decimator, sizeof(decimator));
 	PE_parse_boot_argn("mic_channels", &mic_channels, sizeof(mic_channels));
 	PE_parse_boot_argn("mic_afe_ch", &afe_channel, sizeof(afe_channel));
+	PE_parse_boot_argn("mic_both", &both, sizeof(both));
 	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
