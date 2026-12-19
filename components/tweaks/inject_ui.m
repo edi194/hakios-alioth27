@@ -1,0 +1,390 @@
+/*
+ * libhakios-ui.dylib: what Settings needs that no Metal of ours gives it.
+ *
+ *   main_prof=US   every US microseconds the threads of this process are looked at, and the main
+ *                  thread's stack (the program counter, the link register, the frame chain) is
+ *                  printed when it repeats: "ui-prof: main thread N x: image+0xoff ...". A page that
+ *                  hangs is the main thread; this says where.
+ *
+ *   ui_plan=NAME   the lines of /hakios/etc/NAME are run, in order, by a background thread, the UI ones
+ *                  on the main queue:
+ *                     wait SECONDS     pause
+ *                     dump             every labelled view on screen: class, frame, label
+ *                     tap TEXT         the biggest on-screen element whose label contains TEXT is
+ *                                      activated through accessibilityActivate (as a tap's action)
+ *                     scroll PAGES     the first scroll view's content offset, a page at a time
+ *                  /hakios/etc/ui-plan-cellular and -about are the two Settings tests.
+ *
+ * Injected into Preferences (darwin/userland/root26-darwin.sh), which has no Metal device of its own:
+ * CoreAnimation draws it in the window server.
+ */
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+static void
+say(const char *format, ...)
+{
+	char line[1200];
+	va_list args;
+	int n, fd;
+
+	va_start(args, format);
+	n = vsnprintf(line, sizeof(line), format, args);
+	va_end(args);
+	if (n <= 0) {
+		return;
+	}
+	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
+	if (fd >= 0) {
+		(void)write(fd, line, (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
+		close(fd);
+	}
+}
+
+/* A number boot-arg NAME=VALUE in the kernel's boot-args (a whole word), or OTHERWISE. */
+static long
+boot_arg(const char *name, long otherwise)
+{
+	static char args[1024];
+	size_t size = sizeof(args) - 1, n = strlen(name);
+	const char *at;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return otherwise;
+	}
+	args[size] = '\0';
+	for (const char *p = args; (p = strstr(p, name)) != NULL; p += n) {
+		if ((p == args || p[-1] == ' ') && p[n] == '=') {
+			return strtol(p + n + 1, NULL, 0);
+		}
+	}
+	return otherwise;
+}
+
+/* the boot-arg's value as a string, "" when not given */
+static const char *
+boot_arg_str(const char *name)
+{
+	static char value[128];
+	static char args[1024];
+	size_t size = sizeof(args) - 1, n = strlen(name);
+	const char *at;
+
+	value[0] = '\0';
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return value;
+	}
+	args[size] = '\0';
+	at = strstr(args, name);
+	if (at == NULL || (at != args && at[-1] != ' ') || at[n] != '=') {
+		return value;
+	}
+	size_t len = strcspn(at + n + 1, " ");
+	if (len >= sizeof(value)) {
+		len = sizeof(value) - 1;
+	}
+	memcpy(value, at + n + 1, len);
+	value[len] = '\0';
+	return value;
+}
+
+/* =================================================================================================================
+ * the main thread's stack, when it repeats
+ * ================================================================================================================= */
+
+#define PROF_DEPTH 10
+
+static unsigned prof_us;
+
+static void *
+prof_main(void *argument)
+{
+	thread_t self = mach_thread_self();
+	uint64_t before[PROF_DEPTH] = { 0 };
+	unsigned same = 0, said = 0;
+
+	(void)argument;
+	for (;;) {
+		thread_act_array_t threads;
+		mach_msg_type_number_t count = 0;
+
+		usleep(prof_us);
+		if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+			continue;
+		}
+		for (mach_msg_type_number_t t = 0; t < count; t++) {
+			char name[64] = "";
+			pthread_t thread = threads[t] != self ? pthread_from_mach_thread_np(threads[t]) : NULL;
+			arm_thread_state64_t state;
+			mach_msg_type_number_t stateCount = ARM_THREAD_STATE64_COUNT;
+			uint64_t stack[PROF_DEPTH] = { 0 };
+
+			if (thread == NULL || pthread_getname_np(thread, name, sizeof(name)) != 0 ||
+			    (strcmp(name, "com.apple.main-thread") != 0 && strcmp(name, "main") != 0)) {
+				mach_port_deallocate(mach_task_self(), threads[t]);
+				continue;
+			}
+			if (thread_suspend(threads[t]) != KERN_SUCCESS) {
+				mach_port_deallocate(mach_task_self(), threads[t]);
+				continue;
+			}
+			if (thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&state, &stateCount) == KERN_SUCCESS) {
+				uint64_t sp = arm_thread_state64_get_sp(state), fp = arm_thread_state64_get_fp(state);
+				uint64_t top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(thread);
+
+				stack[0] = arm_thread_state64_get_pc(state);
+				stack[1] = arm_thread_state64_get_lr(state);
+				for (unsigned d = 2; d < PROF_DEPTH && top != 0 && fp >= sp && fp + 16 <= top && (fp & 15) == 0; d++) {
+					const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
+
+					stack[d] = record[1];
+					if (record[0] <= fp) {
+						break;
+					}
+					fp = record[0];
+				}
+			}
+			thread_resume(threads[t]);
+			mach_port_deallocate(mach_task_self(), threads[t]);
+			if (memcmp(stack, before, sizeof(stack)) == 0) {
+				same++;
+				if (same == 20 && said < 60) {
+					char line[900];
+					size_t at = (size_t)snprintf(line, sizeof(line), "ui-prof: main thread %u x:", same);
+
+					for (unsigned d = 0; d < PROF_DEPTH && stack[d] != 0 && at < sizeof(line) - 90; d++) {
+						Dl_info where = { 0 };
+						const char *image = "?";
+						uint64_t offset = stack[d];
+
+						if (dladdr((void *)(uintptr_t)stack[d], &where) != 0 && where.dli_fname != NULL) {
+							const char *slash = strrchr(where.dli_fname, '/');
+
+							image = slash != NULL ? slash + 1 : where.dli_fname;
+							offset -= (uint64_t)(uintptr_t)where.dli_fbase;
+						}
+						at += (size_t)snprintf(line + at, sizeof(line) - at, " %s+0x%llx", image, (unsigned long long)offset);
+					}
+					say("%s\n", line);
+					said++;
+					same = 0;
+				}
+			} else {
+				memcpy(before, stack, sizeof(before));
+				same = 0;
+			}
+		}
+		vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+	}
+	return NULL;
+}
+
+/* =================================================================================================================
+ * the Settings list, by what it says
+ * ================================================================================================================= */
+
+static UIWindow *
+key_window(void)
+{
+	UIApplication *app = [UIApplication sharedApplication];
+
+	for (UIScene *scene in [app connectedScenes]) {
+		if (![scene isKindOfClass:[UIWindowScene class]]) {
+			continue;
+		}
+		for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+			if ([window isKeyWindow]) {
+				return window;
+			}
+		}
+	}
+	return [[app windows] firstObject];
+}
+
+static void
+walk(UIView *view, void (^visit)(UIView *))
+{
+	visit(view);
+	for (UIView *sub in [view subviews]) {
+		walk(sub, visit);
+	}
+}
+
+static NSString *
+label_of(UIView *view)
+{
+	if ([view isKindOfClass:[UILabel class]]) {
+		return ((UILabel *)view).text;
+	}
+	if ([view isKindOfClass:[UITextView class]]) {
+		return ((UITextView *)view).text;
+	}
+	return [view accessibilityLabel];
+}
+
+static void
+dump_tree(void)
+{
+	UIWindow *window = key_window();
+	__block unsigned shown = 0;
+
+	if (window == nil) {
+		say("ui-ax: no window\n");
+		return;
+	}
+	walk(window, ^(UIView *view) {
+		NSString *label = label_of(view);
+		CGRect rect;
+
+		if ([label length] == 0 || shown >= 140) {
+			return;
+		}
+		rect = [view convertRect:[view bounds] toView:window];
+		if (!CGRectIntersectsRect(rect, [window bounds]) || rect.size.width < 8 || rect.size.height < 8) {
+			return;
+		}
+		say("ui-ax: %-28s %4.0f,%4.0f %4.0fx%-4.0f %s\n", class_getName([view class]), rect.origin.x, rect.origin.y,
+		    rect.size.width, rect.size.height, [label UTF8String]);
+		shown++;
+	});
+	say("ui-ax: %u elements\n", shown);
+}
+
+static void
+tap_text(NSString *want)
+{
+	UIWindow *window = key_window();
+	__block UIView *best = nil;
+	__block CGFloat bestArea = 0;
+
+	if (window == nil) {
+		return;
+	}
+	walk(window, ^(UIView *view) {
+		NSString *label = label_of(view);
+		CGRect rect;
+		CGFloat area;
+
+		if ([label length] == 0 || [label rangeOfString:want options:NSCaseInsensitiveSearch].location == NSNotFound) {
+			return;
+		}
+		rect = [view convertRect:[view bounds] toView:window];
+		if (!CGRectIntersectsRect(rect, [window bounds])) {
+			return;
+		}
+		area = rect.size.width * rect.size.height;
+		if (area > bestArea) {
+			best = view;
+			bestArea = area;
+		}
+	});
+	if (best == nil) {
+		say("ui-ax: no %s\n", [want UTF8String]);
+		return;
+	}
+	for (UIView *view = best; view != nil; view = [view superview]) {
+		if ([view respondsToSelector:@selector(accessibilityActivate)] && [view accessibilityActivate]) {
+			say("ui-ax: %s activated by %s\n", [want UTF8String], class_getName([view class]));
+			return;
+		}
+	}
+	say("ui-ax: %s found (%s) but not activated\n", [want UTF8String], class_getName([best class]));
+}
+
+static void
+scroll_pages(double pages)
+{
+	UIWindow *window = key_window();
+	__block UIScrollView *found = nil;
+
+	if (window == nil) {
+		return;
+	}
+	walk(window, ^(UIView *view) {
+		if (found == nil && [view isKindOfClass:[UIScrollView class]] && ![view isHidden]) {
+			found = (UIScrollView *)view;
+		}
+	});
+	if (found == nil) {
+		say("ui-ax: no scroll view\n");
+		return;
+	}
+	CGPoint offset = [found contentOffset];
+	CGFloat most = MAX(0, [found contentSize].height - [found bounds].size.height);
+	CGFloat to = MIN(most, MAX(0, offset.y + pages * [found bounds].size.height));
+
+	[found setContentOffset:CGPointMake(offset.x, to) animated:NO];
+	[found layoutIfNeeded];
+	say("ui-ax: scroll %.0f -> %.0f of %.0f\n", offset.y, to, most);
+}
+
+static void
+run_plan(void)
+{
+	const char *name = boot_arg_str("ui_plan");
+	NSString *path, *plan;
+
+	if (name[0] == '\0') {
+		return;
+	}
+	path = [@"/hakios/etc/" stringByAppendingString:@(name)];
+	plan = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+	if (plan == nil) {
+		say("ui-plan: no %s\n", [path UTF8String]);
+		return;
+	}
+	say("ui-plan: running %s\n", [path UTF8String]);
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		for (NSString *raw in [plan componentsSeparatedByString:@"\n"]) {
+			NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+			NSArray<NSString *> *words;
+			NSString *command;
+
+			if ([line length] == 0 || [line hasPrefix:@"#"]) {
+				continue;
+			}
+			words = [line componentsSeparatedByString:@" "];
+			command = words[0];
+			if ([command isEqualToString:@"wait"]) {
+				sleep((unsigned)atoi([words.lastObject UTF8String]));
+				continue;
+			}
+			dispatch_sync(dispatch_get_main_queue(), ^{
+				if ([command isEqualToString:@"dump"]) {
+					dump_tree();
+				} else if ([command isEqualToString:@"tap"] && [words count] > 1) {
+					tap_text([[words subarrayWithRange:NSMakeRange(1, [words count] - 1)] componentsJoinedByString:@" "]);
+				} else if ([command isEqualToString:@"scroll"]) {
+					scroll_pages([words count] > 1 ? atof([words[1] UTF8String]) : 1);
+				}
+			});
+		}
+		say("ui-plan: done\n");
+	});
+}
+
+__attribute__((constructor)) static void
+ui_init(void)
+{
+	prof_us = (unsigned)boot_arg("main_prof", 0);
+	if (prof_us >= 10000) {
+		pthread_t thread;
+
+		pthread_create(&thread, NULL, prof_main, NULL);
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		run_plan();
+	});
+}

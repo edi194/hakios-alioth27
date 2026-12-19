@@ -263,10 +263,15 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-sb.dylib SpringBoard
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
+/hakios/lib/libhakios-ui.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-mad.dylib mobileactivationd
 /hakios/lib/libhakios-setup.dylib Setup
 CONF
+# the UI test plans (components/tweaks/inject_ui.m, boot-arg ui_plan=NAME)
+for plan in "$RN"/userland/ui-plan-*; do
+	[ -f "$plan" ] && cp "$plan" "$T/etc/"
+done
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
 # INJECT_MORE="LIBRARY NAME ...": one more line of etc/inject.conf, as it is (a library of $OBJ under /hakios/lib, for a probe)

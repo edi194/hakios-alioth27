@@ -1,0 +1,5 @@
+# Cellular alone: one tap, then nothing (a hung pane is inspected, not tapped past).
+wait 50
+dump
+tap Cellular
+wait 60

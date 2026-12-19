@@ -1,0 +1,12 @@
+# UI plans: RC_JOBS=darwin/userland/rc.jobs.ui-savant-plan, boot-arg ui_plan=ui-plan-cellular or ui-plan-about
+# (components/tweaks/inject_ui.m runs the plan inside Preferences; main_prof=US samples the main thread).
+# Boot with mdm_cc=1 and oslog=Preferences,CommCenter,MobileGestaltHelper.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 120
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A

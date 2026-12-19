@@ -1,0 +1,9 @@
+# General > About: to the bottom of the Settings root first, where General is whatever rows appeared above.
+wait 50
+scroll 5
+dump
+tap General
+wait 15
+dump
+tap About
+wait 40
