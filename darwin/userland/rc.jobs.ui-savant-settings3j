@@ -1,0 +1,16 @@
+# Settings test 3j: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings3j, ui_plan=ui-plan-about3
+# The Wallet alert dismissed, six seconds for the transition to settle (the 3h tap 2.4 s after it
+# did not navigate), then General (0.5/0.896, its cell y 730-782 of 844 points from the 3e dump).
+# Nothing is tapped after it: ui-plan-about3 dumps the root (~25 s) and General (~40 s), which gives
+# About's y for the run after. Screenshots ~120/150/180 s; 190 s of sleep.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 20
+/hakios/bin/rwtouch tap 0.31 0.587 wait 6
+/hakios/bin/rwtouch tap 0.5 0.896 wait 15
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A

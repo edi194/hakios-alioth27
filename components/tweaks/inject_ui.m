@@ -107,39 +107,47 @@ boot_arg_str(const char *name)
 #define PROF_DEPTH 10
 
 static unsigned prof_us;
+static volatile unsigned main_ticks;   /* the __atomic builtins want a plain object, not _Atomic */
+static pthread_t main_thread;           /* taken by the constructor, which runs on it */
 
-static void *
-prof_main(void *argument)
+/* The main queue's heartbeat: a timer on it adds to main_ticks every half second. A main thread that stops
+ * turning (a page waiting on a lock, an XPC call, a deadlock) leaves the number where it is. */
+static void
+heartbeat(void)
 {
-	thread_t self = mach_thread_self();
-	uint64_t before[PROF_DEPTH] = { 0 };
-	unsigned same = 0, said = 0;
+	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
 
-	(void)argument;
-	for (;;) {
-		thread_act_array_t threads;
-		mach_msg_type_number_t count = 0;
+	dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 500ull * NSEC_PER_MSEC, 100ull * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(timer, ^{
+		__atomic_add_fetch(&main_ticks, 1, __ATOMIC_RELAXED);
+	});
+	dispatch_resume(timer);
+}
 
-		usleep(prof_us);
-		if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+/* The main thread's stack, taken now: pthread_main_np names it, not its thread name (which need not be set). */
+static void
+main_stack(unsigned stuck)
+{
+	thread_act_array_t threads;
+	mach_msg_type_number_t count = 0;
+	char line[900];
+	size_t at;
+
+	if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) {
+		say("ui-prof: task_threads failed\n");
+		return;
+	}
+	for (mach_msg_type_number_t t = 0; t < count; t++) {
+		pthread_t thread = pthread_from_mach_thread_np(threads[t]);
+		arm_thread_state64_t state;
+		mach_msg_type_number_t stateCount = ARM_THREAD_STATE64_COUNT;
+		uint64_t stack[PROF_DEPTH] = { 0 };
+
+		if (thread == NULL || thread != main_thread) {
+			mach_port_deallocate(mach_task_self(), threads[t]);
 			continue;
 		}
-		for (mach_msg_type_number_t t = 0; t < count; t++) {
-			char name[64] = "";
-			pthread_t thread = threads[t] != self ? pthread_from_mach_thread_np(threads[t]) : NULL;
-			arm_thread_state64_t state;
-			mach_msg_type_number_t stateCount = ARM_THREAD_STATE64_COUNT;
-			uint64_t stack[PROF_DEPTH] = { 0 };
-
-			if (thread == NULL || pthread_getname_np(thread, name, sizeof(name)) != 0 ||
-			    (strcmp(name, "com.apple.main-thread") != 0 && strcmp(name, "main") != 0)) {
-				mach_port_deallocate(mach_task_self(), threads[t]);
-				continue;
-			}
-			if (thread_suspend(threads[t]) != KERN_SUCCESS) {
-				mach_port_deallocate(mach_task_self(), threads[t]);
-				continue;
-			}
+		if (thread_suspend(threads[t]) == KERN_SUCCESS) {
 			if (thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&state, &stateCount) == KERN_SUCCESS) {
 				uint64_t sp = arm_thread_state64_get_sp(state), fp = arm_thread_state64_get_fp(state);
 				uint64_t top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(thread);
@@ -157,36 +165,52 @@ prof_main(void *argument)
 				}
 			}
 			thread_resume(threads[t]);
-			mach_port_deallocate(mach_task_self(), threads[t]);
-			if (memcmp(stack, before, sizeof(stack)) == 0) {
-				same++;
-				if (same == 20 && said < 60) {
-					char line[900];
-					size_t at = (size_t)snprintf(line, sizeof(line), "ui-prof: main thread %u x:", same);
-
-					for (unsigned d = 0; d < PROF_DEPTH && stack[d] != 0 && at < sizeof(line) - 90; d++) {
-						Dl_info where = { 0 };
-						const char *image = "?";
-						uint64_t offset = stack[d];
-
-						if (dladdr((void *)(uintptr_t)stack[d], &where) != 0 && where.dli_fname != NULL) {
-							const char *slash = strrchr(where.dli_fname, '/');
-
-							image = slash != NULL ? slash + 1 : where.dli_fname;
-							offset -= (uint64_t)(uintptr_t)where.dli_fbase;
-						}
-						at += (size_t)snprintf(line + at, sizeof(line) - at, " %s+0x%llx", image, (unsigned long long)offset);
-					}
-					say("%s\n", line);
-					said++;
-					same = 0;
-				}
-			} else {
-				memcpy(before, stack, sizeof(before));
-				same = 0;
-			}
 		}
+		mach_port_deallocate(mach_task_self(), threads[t]);
+		at = (size_t)snprintf(line, sizeof(line), "ui-prof: main thread stuck %u x:", stuck);
+		for (unsigned d = 0; d < PROF_DEPTH && stack[d] != 0 && at < sizeof(line) - 90; d++) {
+			Dl_info where = { 0 };
+			const char *image = "?";
+			uint64_t offset = stack[d];
+
+			if (dladdr((void *)(uintptr_t)stack[d], &where) != 0 && where.dli_fname != NULL) {
+				const char *slash = strrchr(where.dli_fname, '/');
+
+				image = slash != NULL ? slash + 1 : where.dli_fname;
+				offset -= (uint64_t)(uintptr_t)where.dli_fbase;
+			}
+			at += (size_t)snprintf(line + at, sizeof(line) - at, " %s+0x%llx", image, (unsigned long long)offset);
+		}
+		say("%s\n", line);
 		vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+		return;
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+	say("ui-prof: no main thread found among %u\n", count);
+}
+
+static void *
+prof_main(void *argument)
+{
+	unsigned last = __atomic_load_n(&main_ticks, __ATOMIC_RELAXED), stuck = 0, said = 0;
+
+	(void)argument;
+	say("ui-prof: sampling every %u us\n", prof_us);
+	for (;;) {
+		unsigned now;
+
+		usleep(prof_us);
+		now = __atomic_load_n(&main_ticks, __ATOMIC_RELAXED);
+		if (now != last) {
+			last = now;
+			stuck = 0;
+			continue;
+		}
+		stuck++;
+		if (stuck >= 5 && said < 80) {   /* the main queue has not turned for 2.5 s */
+			main_stack(stuck);
+			said++;
+		}
 	}
 	return NULL;
 }
@@ -310,7 +334,7 @@ dump_tree(void)
 
 	for (UIWindow *window in all_windows()) {
 		__block unsigned shown = 0;
-		unsigned count = 0;
+	unsigned count = 0;
 		NSMutableSet *seen = [NSMutableSet set];
 
 		say("ui-ax: window %s %.0fx%.0f key=%d\n", class_getName([window class]), [window bounds].size.width,
@@ -472,10 +496,12 @@ run_plan(void)
 __attribute__((constructor)) static void
 ui_init(void)
 {
+	main_thread = pthread_self();
 	prof_us = (unsigned)boot_arg("main_prof", 0);
 	if (prof_us >= 10000) {
 		pthread_t thread;
 
+		heartbeat();
 		pthread_create(&thread, NULL, prof_main, NULL);
 	}
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
