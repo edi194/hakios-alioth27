@@ -67,11 +67,13 @@ reset_restore(void)
 	wr(GPIO_IO(reset), reset_io & 2);
 }
 
-/* one 32-bit register of one amplifier, read; false if it did not answer */
+/* one 32-bit register of one amplifier, read; false if it did not answer, saying where */
 static bool
 read32(uint8_t address, uint32_t reg, uint32_t *value)
 {
+	static bool bus_said;
 	uint32_t got = 0;
+	const char *phase = "the address";
 	bool answered;
 
 	if (!i2c_gpio_take(&bus)) {
@@ -79,29 +81,44 @@ read32(uint8_t address, uint32_t reg, uint32_t *value)
 		    i2c_gpio_level(bus.sda), bus.scl, i2c_gpio_level(bus.scl));
 		return false;
 	}
+	if (!bus_said) {
+		bus_said = true;
+		say("cs35l41: the I2C pins taken: gpio%u was config %#x level %#x, gpio%u was config %#x level %#x; now %#x/%#x\n",
+		    bus.sda, bus.found_cfg[0], bus.found_io[0], bus.scl, bus.found_cfg[1], bus.found_io[1],
+		    rd(GPIO_CFG(bus.sda)), rd(GPIO_CFG(bus.scl)));
+	}
 	i2c_gpio_start(&bus);
 	answered = i2c_gpio_write(&bus, (uint8_t)(address << 1));
 	for (int shift = 24; answered && shift >= 0; shift -= 8) {
+		phase = "a register byte";
 		answered = i2c_gpio_write(&bus, (uint8_t)(reg >> shift));
 	}
 	if (answered) {
 		i2c_gpio_start(&bus);
+		phase = "the address again (a read)";
 		answered = i2c_gpio_write(&bus, (uint8_t)(address << 1 | 1));
 	}
 	for (unsigned i = 0; answered && i < 4; i++) {
+		phase = "the data";
 		got = got << 8 | i2c_gpio_read(&bus, i < 3);
 	}
 	i2c_gpio_stop(&bus);
 	i2c_gpio_give_back(&bus);
+	if (!answered) {
+		say("cs35l41: %#x: no answer to %s (gpio%u reads %u, gpio%u reads %u)\n", address, phase, bus.sda,
+		    i2c_gpio_level(bus.sda), bus.scl, i2c_gpio_level(bus.scl));
+	}
 	*value = got;
 	return answered;
 }
 
-/* each amplifier's chip ID and revision, said; `when` goes before it ("after the boost enable, ") */
-static void
+/* each amplifier's chip ID and revision, said; `when` goes before it ("after the boost enable, ").
+ * True if at least one amplifier answered. */
+static bool
 probe_amps(const char *when)
 {
 	const struct hakios_board *board = hakios_board();
+	bool any = false;
 
 	for (unsigned i = 0; i < 2; i++) {
 		uint8_t address = board->cs35l41.address[i];
@@ -119,6 +136,7 @@ probe_amps(const char *when)
 			    address);
 			continue;
 		}
+		any = true;
 		if (!read32(address, CS35L41_REVID_REG, &revision)) {
 			say("cs35l41: %sthe amplifier %#x answered with ID %#x, but not its revision\n", when, address, id);
 			continue;
@@ -126,6 +144,65 @@ probe_amps(const char *when)
 		say("cs35l41: %sthe amplifier %#x: chip ID %#x%s, revision %#x%s\n", when, address, id,
 		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
 		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
+	}
+	return any;
+}
+
+/* The board's pull-ups: a line let go with no pull of ours reads high only if something outside pulls it up. */
+static void
+bus_lines(void)
+{
+	unsigned pins[2] = { bus.sda, bus.scl };
+
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t cfg = rd(GPIO_CFG(pins[i])), io = rd(GPIO_IO(pins[i]));
+
+		wr(GPIO_CFG(pins[i]), 0);               /* a plain input, no pull */
+		(void) rd(GPIO_CFG(pins[i]));
+		spin_us(10);
+		say("cs35l41: gpio%u as found: config %#x level %#x; with no pull of ours: level %#x\n", pins[i], cfg, io,
+		    rd(GPIO_IO(pins[i])));
+		wr(GPIO_CFG(pins[i]), cfg);
+		wr(GPIO_IO(pins[i]), io & 2);
+	}
+}
+
+/* The tree's spkr_*_sd_n lines (board: cs35l41 { } enables): Android's active state is an output, high, 16 mA, no
+ * pull; the boot chain leaves them pulled down. Driven high here and left so (the amplifiers play from here on). */
+static void
+speaker_enables_on(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	for (unsigned i = 0; i < board->cs35l41.enable_count; i++) {
+		uint8_t pin = board->cs35l41.enables[i];
+
+		say("cs35l41: speaker enable gpio%u as found: config %#x, level %#x; driven high\n", pin, rd(GPIO_CFG(pin)),
+		    rd(GPIO_IO(pin)));
+		gpio_output(pin, true, PULL_NONE, 16);
+		wait_ms(1);
+		say("cs35l41: speaker enable gpio%u now: config %#x, level %#x\n", pin, rd(GPIO_CFG(pin)), rd(GPIO_IO(pin)));
+	}
+}
+
+/* Which strap addresses answer at all (the tree has 0x40 and 0x41), and the interrupt pins as they are: the
+ * amplifier pulls its IRQ line down when it has something to say. */
+static void
+addresses_and_interrupts(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	for (uint8_t address = 0x40; address <= 0x43; address++) {
+		uint32_t id = 0;
+
+		if (read32(address, CS35L41_DEVID_REG, &id)) {
+			say("cs35l41: address %#x answers: chip ID %#x\n", address, id);
+		}
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t pin = board->cs35l41.interrupt[i];
+
+		say("cs35l41: interrupt gpio%u: config %#x, level %#x\n", pin, rd(GPIO_CFG(pin)), rd(GPIO_IO(pin)));
 	}
 }
 
@@ -149,6 +226,7 @@ hakios_cs35l41_init(void)
 	tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
 	bus.sda = board->cs35l41.sda;
 	bus.scl = board->cs35l41.scl;
+	bus.careful = true;
 	say("cs35l41: probe: I2C on gpio%u/%u, shared reset gpio%u; amplifiers %#x and %#x\n", bus.sda, bus.scl,
 	    board->cs35l41.reset, board->cs35l41.address[0], board->cs35l41.address[1]);
 	reset_release();
@@ -287,8 +365,17 @@ hakios_cs35l41_probe(void)
 	}
 	bus.sda = board->cs35l41.sda;
 	bus.scl = board->cs35l41.scl;
+	bus.careful = true;
 	say("cs35l41: the MI2S port runs: probing the amplifiers again, with their bit clock\n");
+	bus_lines();
+	speaker_enables_on();
 	boost_on();
 	reset_release();
-	probe_amps("with the bit clock, ");
+	if (!probe_amps("with the bit clock, ")) {
+		bus.half_bit_us = 20;
+		say("cs35l41: nothing answered at 100 kHz: the same reads at 25 kHz, for the bus's rise time\n");
+		(void)probe_amps("with the bit clock, at 25 kHz, ");
+		bus.half_bit_us = 0;
+	}
+	addresses_and_interrupts();
 }
