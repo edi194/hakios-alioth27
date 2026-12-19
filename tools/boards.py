@@ -162,6 +162,8 @@ BOARD_SCHEMA = {
     'bt_qca6390': {'serial_engine': (int, True), 'wrapper': (int, True)},
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'tdm': (int, False)},
+    'cs35l41': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'addresses': ([int], True),
+                'interrupts': ([int], True)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
@@ -199,7 +201,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-aw8697': ('pins',),
+                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-cs35l41': ('pins',), 'haptic-aw86927': ('pins',), 'haptic-aw8697': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',), 'nfc-sn100u': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'),
@@ -227,6 +229,7 @@ FEATURE_BOOTARGS = {
     'touch-ft3658u': 'touchscreen=1',
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+    'speaker-cs35l41': 'cs35l41=1 looks',
     'haptic-aw86927': 'haptic=N',
     'haptic-aw8697': 'haptic=N',
     'nfc-sn100u': 'nfc=1 looks; nfc=2 is the reader for programs',
@@ -246,7 +249,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem', 'nfc')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'slpi': 'slpi', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'torch-pm8150l': 'torch', 'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'torch-pm8150l': 'torch', 'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'cs35l41', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750',
                           'bluetooth-qca6390': 'bt_qca6390', 'nfc-sn100u': 'nfc'}

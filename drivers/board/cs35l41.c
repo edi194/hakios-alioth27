@@ -1,0 +1,133 @@
+/*
+ * The two Cirrus CS35L41 speaker amplifiers on alioth: a read-only probe.
+ *
+ * Their I2C bus is bit-banged on the SoC's pins (board: cs35l41 { } sda, scl), both chips share a
+ * reset line, and each has its own interrupt. This file only pulses the reset and reads the chip
+ * ID and revision of each amplifier: nothing is written to them but the reset pin, and that is put
+ * back as it was found. boot-arg cs35l41=1 asks for it.
+ *
+ * The register protocol is 32-bit big-endian: the register address is written, then four bytes of
+ * data are read back (Documentation/alioth-speaker.md, include/board/cs35l41.h).
+ */
+#include <mach/mach_types.h>
+#include <pexpert/pexpert.h>
+#include <sys/board/audio.h>
+#include <sys/board/cs35l41.h>
+
+#include "kernel.h"
+#include "board.h"
+#include "log.h"
+
+HAKIOS_DEFINE_SAY(true)
+
+#include "mmio.h"
+#include "time.h"
+
+#define wait_ms(ms)             hakios_wait_ms((ms), false)
+
+static vm_offset_t tlmm;
+#define HAKIOS_TLMM             tlmm
+#include "tlmm.h"
+
+static struct i2c_gpio bus;
+#include "i2c_gpio.h"
+
+static uint32_t reset_cfg, reset_io;
+
+/* the two chips' shared reset: low, then high, as the phone's own driver leaves it */
+static void
+reset_release(void)
+{
+	uint32_t reset = hakios_board()->cs35l41.reset;
+
+	reset_cfg = rd(GPIO_CFG(reset));
+	reset_io = rd(GPIO_IO(reset));
+	wr(GPIO_IO(reset), 0);
+	wr(GPIO_CFG(reset), CFG_DRIVE_MA(8));           /* plain output, no pull, 8 mA */
+	wait_ms(2);
+	wr(GPIO_IO(reset), 2);
+	wait_ms(10);
+}
+
+static void
+reset_restore(void)
+{
+	uint32_t reset = hakios_board()->cs35l41.reset;
+
+	wr(GPIO_IO(reset), 0);
+	wait_ms(1);
+	wr(GPIO_CFG(reset), reset_cfg);
+	wr(GPIO_IO(reset), reset_io & 2);
+}
+
+/* one 32-bit register of one amplifier, read; false if it did not answer */
+static bool
+read32(uint8_t address, uint32_t reg, uint32_t *value)
+{
+	uint32_t got = 0;
+	bool answered;
+
+	if (!i2c_gpio_take(&bus)) {
+		say("cs35l41: the I2C bus is not at rest (gpio%u reads %u, gpio%u reads %u): not touched\n", bus.sda,
+		    i2c_gpio_level(bus.sda), bus.scl, i2c_gpio_level(bus.scl));
+		return false;
+	}
+	i2c_gpio_start(&bus);
+	answered = i2c_gpio_write(&bus, (uint8_t)(address << 1));
+	for (int shift = 24; answered && shift >= 0; shift -= 8) {
+		answered = i2c_gpio_write(&bus, (uint8_t)(reg >> shift));
+	}
+	if (answered) {
+		i2c_gpio_start(&bus);
+		answered = i2c_gpio_write(&bus, (uint8_t)(address << 1 | 1));
+	}
+	for (unsigned i = 0; answered && i < 4; i++) {
+		got = got << 8 | i2c_gpio_read(&bus, i < 3);
+	}
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	*value = got;
+	return answered;
+}
+
+void
+hakios_cs35l41_init(void)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("cs35l41", &on, sizeof(on)) || on == 0) {
+		return;
+	}
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		say("cs35l41: disabled: this board's board.dts lists no \"speaker-cs35l41\"\n");
+		return;
+	}
+	if (board->pins.tlmm == 0) {
+		say("cs35l41: disabled: the SoC file does not say where the pins are (pins { })\n");
+		return;
+	}
+	tlmm = ml_io_map(board->pins.tlmm, TLMM_SIZE);
+	bus.sda = board->cs35l41.sda;
+	bus.scl = board->cs35l41.scl;
+	say("cs35l41: probe: I2C on gpio%u/%u, shared reset gpio%u; amplifiers %#x and %#x\n", bus.sda, bus.scl,
+	    board->cs35l41.reset, board->cs35l41.address[0], board->cs35l41.address[1]);
+	reset_release();
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = board->cs35l41.address[i];
+		uint32_t id = 0, revision = 0;
+
+		if (!read32(address, CS35L41_DEVID_REG, &id)) {
+			say("cs35l41: the amplifier %#x did not answer\n", address);
+			continue;
+		}
+		if (!read32(address, CS35L41_REVID_REG, &revision)) {
+			say("cs35l41: the amplifier %#x answered with ID %#x, but not its revision\n", address, id);
+			continue;
+		}
+		say("cs35l41: the amplifier %#x: chip ID %#x%s, revision %#x%s\n", address, id,
+		    id == CS35L41_CHIP_ID ? " (CS35L41)" : " (NOT the CS35L41's)", revision,
+		    revision == CS35L41_REVISION_B2 ? " (B2)" : "");
+	}
+	reset_restore();
+}

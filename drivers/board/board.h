@@ -55,6 +55,7 @@ enum {
 	HAKIOS_HAS_HAPTIC_AW8697   = 1u << 25,  /* an Awinic AW8697 vibration motor driver (board/haptic.c) */
 	HAKIOS_HAS_TORCH_PM8150L   = 1u << 26,  /* the flash LED module of a PM8150L (board/torch.c) */
 	HAKIOS_HAS_NFC_SN100U     = 1u << 27,  /* an NXP SN100U NFC controller on I2C, wired as nfc { } says (board/nfc.c) */
+	HAKIOS_HAS_SPEAKER_CS35L41 = 1u << 28, /* two Cirrus CS35L41 amplifiers on I2C (board/cs35l41.c) */
 	HAKIOS_HAS_CAMERA_SM7325   = 1u << 10,  /* cameras on an SM7325's camera blocks, powered by a PM8008, wired as
 	                                         * the board's camera { } says (board/camera.c) */
 	HAKIOS_HAS_WIFI_WCN6750    = 1u << 11,  /* a WCN6750 radio on the SoC's own Wi-Fi DSP (board/wifi.c) */
@@ -353,6 +354,13 @@ struct hakios_board {
 		uint8_t sound_function;         /* which of those pins' functions is the sound's (the SoC's first MI2S: 1) */
 		uint8_t tdm;                    /* which of the SoC's TDM interfaces they are on: 0 the primary ... 4 the quinary */
 	} speaker;
+
+	/* the two CS35L41 amplifiers (board: cs35l41 { }): their shared bus, reset and what tells them apart */
+	struct {
+		uint8_t sda, scl, reset;        /* the I2C lines and the reset both chips share */
+		uint8_t address[2];             /* each one's I2C address; the first plays the sound's slot 0 */
+		uint8_t interrupt[2];           /* each one's interrupt pin (only looked at) */
+	} cs35l41;
 
 	/*
 	 * The one partition of the phone's storage a write may reach, the port's own (board: storage { }):
