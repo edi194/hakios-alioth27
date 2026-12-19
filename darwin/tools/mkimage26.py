@@ -636,6 +636,32 @@ def sdx55_modem_firmware():
     print(f'mkimage26: Mav20 baseband firmware as /usr/local/standalone/firmware/Baseband/Mav20 ({len(os.listdir(bdst))} files)')
 
 
+def audio_dsp_firmware():
+    """
+    ADSP_FW=DIR (or ADSP=1 with firmware/BOARD/fw-audio): the audio DSP's image as /fw of the
+    system image, where drivers/board/adsp.c reads adsp.mdt and its parts when boot-arg adsp=1
+    asks for it (and where the sound reads the speakers' firmware from the same place). The
+    phone's own signed files, never published or committed.
+    """
+    src = os.environ.get('ADSP_FW')
+    if not src and os.environ.get('ADSP') == '1':
+        cand = os.path.join(REPO, 'firmware', os.environ.get('BOARD', 'alioth'), 'fw-audio')
+        if os.path.isdir(cand):
+            src = cand
+    if not src:
+        return
+    if not os.path.isfile(os.path.join(src, 'adsp.mdt')):
+        raise SystemExit(f'mkimage26: ADSP_FW={src} has no adsp.mdt')
+    dst = os.path.join(WORK, 'fw')
+    os.makedirs(dst, exist_ok=True)
+    count = 0
+    for name in sorted(os.listdir(src)):
+        if name == 'adsp.mdt' or (name.startswith('adsp.b') and name[6:].isdigit()):
+            shutil.copy2(os.path.join(src, name), os.path.join(dst, name))
+            count += 1
+    print(f'mkimage26: audio DSP firmware /fw ({count} files)')
+
+
 def angels_placed():
     """
     The names of the jobs that are launch angels (System/Library/LaunchAngels of the IPSW), which go back to that
@@ -779,6 +805,7 @@ def main():
         package_prefix()
         modem_firmware()
         sdx55_modem_firmware()
+        audio_dsp_firmware()
     for name in sorted(os.listdir(CACHE)):
         if name.endswith(('.symbols', '.atlas')):
             continue

@@ -145,8 +145,11 @@ get(struct block *b, const char *name, uint32_t offset)
 	uint32_t value;
 
 	if (b->base == 0) {
+		say("sound: mapping %s at %#x (%u bytes)\n", b->name, b->phys, b->size);
 		b->base = ml_io_map(b->phys, b->size);
 	}
+	/* said before the read as well: one that does not come back leaves this as the log's last line */
+	say("sound: reading %s %s (%#x)\n", b->name, name, b->phys + offset);
 	value = rd(b->base + offset);
 	say("sound: %s %s (%#x) = %#x\n", b->name, name, b->phys + offset, value);
 	return value;
@@ -191,21 +194,39 @@ static struct {
 static uint32_t found_cfg[TDM_PINS], found_io[TDM_PINS];
 static bool pins_taken;
 
+/* A pin's function: the board's one number, or its own where they differ (a MI2S data line). */
+static unsigned
+pin_function(unsigned i)
+{
+	const struct hakios_board *b = hakios_board();
+
+	return b->speaker.sound_function_count ? b->speaker.sound_functions[i] : b->speaker.sound_function;
+}
+
 static void
 pins_on(void)
 {
 	for (unsigned i = 0; i < TDM_PINS; i++) {
 		tdm_pins[i].pin = hakios_board()->speaker.sound_pin[i];
+		if (tdm_pins[i].pin == 0xff) {
+			continue;
+		}
 		snprintf(tdm_pins[i].name, sizeof(tdm_pins[i].name), "gpio%u (%s)", tdm_pins[i].pin, tdm_pins[i].what);
 	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
+		if (tdm_pins[i].pin == 0xff) {
+			continue;
+		}
 		found_cfg[i] = get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
 		found_io[i] = get(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin));
 	}
 	pins_taken = true;
 	for (unsigned i = 0; i < TDM_PINS; i++) {
+		if (tdm_pins[i].pin == 0xff) {
+			continue;
+		}
 		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), tdm_pins[i].io);
-		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | (uint32_t)hakios_board()->speaker.sound_function << 2);
+		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), tdm_pins[i].cfg | (uint32_t)pin_function(i) << 2);
 	}
 }
 
@@ -216,6 +237,9 @@ pins_off(void)
 		return;
 	}
 	for (unsigned i = 0; i < TDM_PINS; i++) {
+		if (tdm_pins[i].pin == 0xff) {
+			continue;
+		}
 		put(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin), found_cfg[i]);
 		put(&tlmm, tdm_pins[i].name, GPIO_IO(tdm_pins[i].pin), found_io[i] & 2);
 		get(&tlmm, tdm_pins[i].name, GPIO_CFG(tdm_pins[i].pin));
@@ -298,6 +322,7 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
 #define AFE_PORT_CMD_SET_PARAM_V2               0x000100efu
 #define AFE_SVC_CMD_SET_PARAM                   0x000100f3u
 #define AFE_MODULE_AUDIO_DEV_INTERFACE          0x0001020cu
+#define AFE_PARAM_ID_I2S_CONFIG                 0x0001020du
 #define AFE_PARAM_ID_TDM_CONFIG                 0x0001029du
 #define AFE_MODULE_TDM                          0x0001028au
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG   0x00010297u
@@ -314,12 +339,19 @@ command(const char *what, uint8_t service, uint16_t port, uint32_t opcode, const
  * vendor's kernel has it, the port's number + 0x100).
  */
 #define TDM                     ((uint32_t)hakios_board()->speaker.tdm)
-#define PORT                    (0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
-#define GROUP                   (PORT + 0x100u)                 /* *_TDM_RX */
-#define GROUP_OTHER_PORT        (PORT + 2u)                     /* *_TDM_RX_1 */
+#define TDM_PORT                (0x9000u + 0x10u * TDM)         /* *_TDM_RX_0 */
+#define TDM_GROUP               (TDM_PORT + 0x100u)             /* *_TDM_RX */
+#define TDM_GROUP_OTHER_PORT    (TDM_PORT + 2u)                 /* *_TDM_RX_1 */
+/* The board's own AFE port, where the sound goes to a MI2S interface instead (speaker { } sound-port: 0x1004 is
+ * the tertiary MI2S RX). A MI2S port has no group: its interface parameter is set on the port itself. */
+#define MI2S_PORT               ((uint32_t)hakios_board()->speaker.sound_port)
+#define MI2S                    (MI2S_PORT != 0)
+#define PORT                    (MI2S ? MI2S_PORT : TDM_PORT)
 #define PORT_INVALID            0xffff
 #define CLOCK_TDM_IBIT          (0x200u + 2u * TDM)             /* Q6AFE_LPASS_CLK_ID_*_TDM_IBIT */
+#define CLOCK_MI2S_IBIT         (0x100u + (MI2S_PORT - 0x1000u))       /* Q6AFE_LPASS_CLK_ID_*_MI2S_IBIT */
 #define CLOCK_INVERT_COUPLE_NO  4
+#define CLOCK_COUPLE_NO         1
 #define RATE                    48000
 #define SLOTS                   2
 #define SLOT_BITS               32
@@ -353,6 +385,13 @@ struct afe_tdm {
 	uint32_t version, channels, rate, bits;
 	uint16_t data_format, sync_mode, sync_source, slots, data_out, invert_sync, data_delay, slot_bits;
 	uint32_t slot_mask;
+} __attribute__((packed));
+
+struct afe_i2s {
+	uint32_t version;
+	uint16_t bits, channel_mode, stereo, ws_source;
+	uint32_t rate;
+	uint16_t data_format, reserved;
 } __attribute__((packed));
 
 struct afe_slot_mapping {
@@ -401,8 +440,13 @@ static bool clock_on, group_on, port_on;
 static bool
 afe_clock(bool on)
 {
-	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
+	struct afe_clock_set clock = { 1, MI2S ? CLOCK_MI2S_IBIT : CLOCK_TDM_IBIT,
+		MI2S ? RATE * 16 * 2 : RATE * SLOT_BITS * SLOTS, MI2S ? CLOCK_COUPLE_NO : CLOCK_INVERT_COUPLE_NO, 0, on };
 
+	if (MI2S) {
+		return afe_service_param(on ? "the MI2S bit clock at 1.536 MHz, on" : "the MI2S bit clock, off",
+		    AFE_MODULE_CLOCK_SET, AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
+	}
 	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
 	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
 }
@@ -411,21 +455,38 @@ static bool
 afe_on(void)
 {
 	struct afe_group_tdm group = {
-		.version = 1, .group = GROUP, .ports = { PORT, GROUP_OTHER_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID,
+		.version = 1, .group = TDM_GROUP, .ports = { TDM_PORT, TDM_GROUP_OTHER_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID,
 		                                         PORT_INVALID, PORT_INVALID, PORT_INVALID },
 		.channels = SLOTS, .rate = RATE, .bits = SLOT_BITS, .slots = SLOTS, .slot_bits = SLOT_BITS, .slot_mask = 3,
 	};
-	struct afe_group_enable enable = { GROUP, 1 };
+	struct afe_group_enable enable = { TDM_GROUP, 1 };
 	struct afe_tdm tdm = {
 		.version = 1, .channels = 2, .rate = RATE, .bits = PORT_BITS, .data_format = 0, .sync_mode = 0, .sync_source = 1,
 		.slots = SLOTS, .data_out = 0, .invert_sync = 1, .data_delay = 1, .slot_bits = SLOT_BITS, .slot_mask = 3,
 	};
 	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
-	uint16_t start[2] = { PORT, 0 };
+	uint16_t start[2] = { (uint16_t)PORT, 0 };
+
+	if (MI2S) {
+		struct afe_i2s i2s = { 1, 16, 2, 1, 1, RATE, 0, 0 };
+
+		say("sound: the sound's MI2S port %#x (speaker { } sound-port), its bit clock %#x\n", PORT, CLOCK_MI2S_IBIT);
+		announce("the DSP is asked for the MI2S interface, its bit clock and the port's start (AFE)");
+		if (!afe_port_param("the MI2S configuration: stereo 16-bit, internal WS, 48 kHz", AFE_MODULE_AUDIO_DEV_INTERFACE,
+		    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
+			return false;
+		}
+		clock_on = afe_clock(true);
+		if (!clock_on) {
+			return false;
+		}
+		port_on = command("the MI2S port, started", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_START, start, sizeof(start), 0, NULL);
+		return port_on;
+	}
 
 	say("sound: the amplifiers' TDM interface: %u (speaker { } tdm), its port %#x in group %#x (with %#x), its bit clock %#x\n", TDM,
-	    PORT, GROUP, GROUP_OTHER_PORT, CLOCK_TDM_IBIT);
+	    TDM_PORT, TDM_GROUP, TDM_GROUP_OTHER_PORT, CLOCK_TDM_IBIT);
 	announce("the DSP is asked for the TDM interface's bit clock, the group, the port and its start (AFE)");
 	clock_on = afe_clock(true);
 	if (!clock_on) {
@@ -451,14 +512,14 @@ afe_on(void)
 static void
 afe_off(void)
 {
-	uint16_t stop[2] = { PORT, 0 };
-	struct afe_group_enable disable = { GROUP, 0 };
+	uint16_t stop[2] = { (uint16_t)PORT, 0 };
+	struct afe_group_enable disable = { TDM_GROUP, 0 };
 
 	if (port_on) {
 		command("the port, stopped", APR_SVC_AFE, 0, AFE_PORT_CMD_DEVICE_STOP, stop, sizeof(stop), 0, NULL);
 		port_on = false;
 	}
-	if (group_on) {
+	if (!MI2S && group_on) {
 		afe_service_param("the group, off", AFE_MODULE_GROUP_DEVICE, AFE_PARAM_ID_GROUP_DEVICE_ENABLE, &disable,
 		    sizeof(disable));
 		group_on = false;
@@ -517,6 +578,7 @@ space_find(void)
 		return false;
 	}
 	space.match = ~0u;
+	say("sound: looking through %u match registers for the audio stream %#x\n", matches, AUDIO_STREAM);
 	for (uint32_t n = 0; n < matches && SMMU_SMR(n) < 0xc00; n++) {
 		uint32_t smr = rd(apps_smmu.base + SMMU_SMR(n)), s2cr = rd(apps_smmu.base + SMMU_S2CR(n));
 		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
@@ -632,6 +694,7 @@ space_on(void)
 	put(&apps_smmu_context, "fsr", SMMU_CB_FSR, SMMU_FSR_ALL);
 	put(&apps_smmu_context, "tlbiasid", SMMU_CB_TLBIASID, space.context);
 	put(&apps_smmu_context, "tlbsync", SMMU_CB_TLBSYNC, 1);
+	say("sound: waiting for the SMMU to forget old translations\n");
 	for (unsigned ms = 0; rd(apps_smmu_context.base + SMMU_CB_TLBSTATUS) & 1; ms++) {
 		if (ms == 100) {
 			say("sound: the SMMU does not finish forgetting old translations\n");
@@ -687,14 +750,22 @@ static bool
 shared_get(unsigned user)
 {
 	if (space_users == 0) {
+		say("sound: nothing else uses the DSP's memory: setting it up (%u KB)\n", SHARED_BYTES / 1024);
+		say("sound: the DSP's buffers are %s\n", buffer == 0 ? "to be made" : "made");
 		if (buffer == 0 && kmem_alloc(kernel_map, &buffer, SHARED_BYTES, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			buffer = 0;
 			say("sound: no memory for the DSP's buffers\n");
 			return false;
 		}
+		say("sound: the DSP's buffers are at %#lx\n", (unsigned long)buffer);
+		say("sound: the SMMU: %s\n", space.passed ? "the audio stream passes untranslated" :
+		    space.found ? "the audio stream and context are known" : "looking for a free stream and context");
 		if (!space.found && !space.passed && !space_find()) {
 			return false;
+		}
+		if (!space.passed && !space.on) {
+			say("sound: setting the audio stream up in the SMMU\n");
 		}
 		if (!space.passed && !space.on && !space_on()) {
 			space.found = false;    /* (the next try looks for free ones again, as after space_off()) */
@@ -731,8 +802,33 @@ hakios_audio_dsp_memory(uintptr_t *memory, uint64_t *dsp_address, uint32_t *byte
 {
 	bool ok;
 
-	lck_mtx_lock(&hakios_smmu_lock);
+	/*
+	 * Where the SMMU is: the SoC file's smmu { }. Sound's own bring-up (hakios_sound_dsp_up()) sets it,
+	 * and with no sound= boot arg that has not run -- the microphone's memory is asked for all the same.
+	 * With it 0 the first read would go to address 0 and never come back.
+	 */
+	if (apps_smmu.phys == 0) {
+		apps_smmu.phys = hakios_board()->smmu.apps;
+	}
+	if (apps_smmu.phys == 0) {
+		say("sound: the SoC file does not say where the SMMU is: the microphone's memory is not taken\n");
+		return false;
+	}
+	say("sound: the microphone's memory: taking the SMMU lock\n");
+	/*
+	 * The SMMU lock is the Wi-Fi's, the modem's and the sound's as well, and one of them stuck under it
+	 * would leave the microphone waiting for ever, saying nothing: it is given up on after two seconds.
+	 */
+	for (unsigned waited = 0; !lck_mtx_try_lock(&hakios_smmu_lock); waited++) {
+		if (waited >= 2000) {
+			say("sound: the SMMU lock is not given back in 2000 ms: the microphone's memory is not taken\n");
+			return false;
+		}
+		sleep_ms(1);
+	}
+	say("sound: the SMMU lock is taken\n");
 	ok = shared_get(1);
+	say("sound: the microphone's memory is %s: giving the SMMU lock back\n", ok ? "taken" : "NOT taken");
 	lck_mtx_unlock(&hakios_smmu_lock);
 	if (ok) {
 		*memory = buffer + BUFFER_BYTES;
@@ -1537,11 +1633,16 @@ hakios_sound_dsp_up(void)
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
+	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !MI2S) {
 		/* what the DSP is told here is for those amplifiers and their wiring */
 		say("sound: disabled: this board's board.dts lists no \"speaker-aw88261\"\n");
 		level = 0;
 		return;
+	}
+	if (MI2S && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && level > 2) {
+		/* the port and the stream can run without them; the levels that play need an amplifier driver */
+		say("sound: level %u needs the amplifiers' driver: the MI2S port and stream only (level 2)\n", level);
+		level = 2;
 	}
 	if (hakios_board()->pins.tlmm == 0 || hakios_board()->smmu.apps == 0) {
 		say("sound: disabled: the SoC file does not say where the pins and the SMMU are (pins { }, smmu { })\n");

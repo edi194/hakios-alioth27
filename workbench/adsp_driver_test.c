@@ -87,8 +87,22 @@ uint64_t kvtophys(vm_offset_t va) { return va; }
 struct fake_lock hakios_aop_mailbox_lock = { PTHREAD_MUTEX_INITIALIZER }, hakios_smem_alloc_lock = { PTHREAD_MUTEX_INITIALIZER };
 void hakios_rpmh_lock(void) { }
 void hakios_rpmh_unlock(void) { }
-const uint8_t *hakios_image_file(const char *dir __unused, const char *name __unused, uint64_t *size __unused, int *disk __unused)
+/* the firmware files a scenario lends the driver (the small image's), by name */
+static const uint8_t *fake_image_mdt, *fake_image_segment;
+static uint64_t fake_image_mdt_size, fake_image_segment_size;
+
+const uint8_t *
+hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk)
 {
+	(void)disk;
+	if (strcmp(dir, "fw") == 0 && fake_image_mdt != NULL && strcmp(name, "adsp.mdt") == 0) {
+		*size = fake_image_mdt_size;
+		return fake_image_mdt;
+	}
+	if (strcmp(dir, "fw") == 0 && fake_image_segment != NULL && strcmp(name, "adsp.b02") == 0) {
+		*size = fake_image_segment_size;
+		return fake_image_segment;
+	}
 	return NULL;
 }
 struct hakios_battery_state;
@@ -572,6 +586,8 @@ intent_told_again(void)
 	CHECK(sending.error == ENOBUFS, "and not sent when the DSP refuses it: %d", sending.error);
 }
 
+static void a_relocatable_image(void);
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -581,7 +597,51 @@ static const struct {
 	{ "dsp_gives_up", dsp_gives_up },
 	{ "dsp_text_filtered", dsp_text_filtered },
 	{ "qrtr_hello_again", qrtr_hello_again },
+	{ "a_relocatable_image", a_relocatable_image },
 };
+
+/*
+ * A Qualcomm relocatable MDT (a segment's flag, bit 27): its addresses are from its lowest segment on,
+ * and the driver puts that span at the start of the DSP's carveout. The header and one segment are the
+ * small image's.
+ */
+static void
+a_relocatable_image(void)
+{
+	static uint8_t header[52 + 3 * 32 + 16];
+	static uint8_t segment[16];
+	struct elf_segment s = { 0 };
+
+	phone();
+	/* what hakios_adsp_init() takes from the board before the steps */
+	adsp_memory = hakios_board()->adsp.memory;
+	adsp_memory_size = hakios_board()->adsp.memory_size;
+	memcpy(header, "\177ELF\1\1", 6);
+	*(uint32_t *)(header + 28) = 52;                /* e_phoff */
+	*(uint16_t *)(header + 42) = 32;                /* e_phentsize */
+	*(uint16_t *)(header + 44) = 3;                 /* e_phnum */
+	s.type = 0;                                    /* the hash block, right after the table */
+	s.offset = 0x1000;                             /* as the phone's own header: not the file's offset */
+	s.file_size = 16;
+	s.flags = 2u << 24;
+	memcpy(header + 52 + 32, &s, sizeof(s));
+	s = (struct elf_segment){ 0 };
+	s.type = 1;                                    /* a loadable segment, relocatable, below the carveout */
+	s.paddr = 0x89500000;
+	s.file_size = sizeof(segment);
+	s.memory_size = 32;
+	s.flags = MDT_RELOCATABLE;
+	memcpy(header + 52 + 2 * 32, &s, sizeof(s));
+	fake_image_mdt = header;
+	fake_image_mdt_size = sizeof(header);
+	fake_image_segment = segment;
+	fake_image_segment_size = sizeof(segment);
+	CHECK(step_firmware(), "the relocatable image is taken: %s", log_text);
+	CHECK(image.segments == 1 && image.segment[0].at == 0 && image.size == 0x1000,
+	    "one segment at the carveout's start, a page: %u %#x %#x", image.segments, image.segment[0].at, image.size);
+	image_forget();
+	fake_image_mdt = fake_image_segment = NULL;
+}
 
 int
 main(int argc, char **argv)

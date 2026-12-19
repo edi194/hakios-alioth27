@@ -13,7 +13,7 @@
 	// None yet: a feature is listed once its driver has been seen to work on this board. The first to try
 	// (Documentation/porting.md, step 5): buttons-pmic, then touch-ft3658u (the kernel reaches SM8250's pin blocks
 	// now: soc.dtsi, pins { }).
-	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660", "slpi", "modem-sdx55", "haptic-aw8697", "torch-pm8150l", "nfc-sn100u";
+	features = "cpufreq-epss", "buttons-pmic", "battery-uefi", "wifi-wcn6750", "bluetooth-qca6390", "display-scan", "touch-ft3658u", "gpu-a660", "adsp", "mic-wcd938x", "slpi", "modem-sdx55", "haptic-aw8697", "torch-pm8150l", "nfc-sn100u";
 
 	// The panel: qcom,mdss_dsi_k11a_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel"), command mode
 	backlight {
@@ -67,13 +67,15 @@
 		address = <0x28>;
 	};
 
-	// The audio DSP, for the feature "adsp": its reserved memory is from the tree (pil_adsp_region@8bb00000); the
-	// directory with this phone's adsp.mdt and its parts is yours to name (arch/arm64/boot/dts/_template/board.dts).
-	// adsp {
-		// firmware = "fw-audio-alioth";
-		// memory = <0x8bb00000>;
-		// memory-size = <0x02500000>;
-	// };
+	// The audio DSP, for the feature "adsp": pil_adsp_region@8bb00000 (37 MB) from the phone tree;
+	// adsp.mdt and its parts are staged in the system image's /fw (firmware/alioth/fw-audio, never
+	// committed). What it drives for sound is the tertiary MI2S to the CS35L41 speakers
+	// (Documentation/alioth-audio.md).
+	adsp {
+		firmware = "fw";
+		memory = <0x8bb00000>;
+		memory-size = <0x02500000>;
+	};
 
 	// The sensor DSP (SLPI), for the feature "slpi": its reserved memory is pil_slpi_region@88c00000 (0x2f00000
 	// bytes); slpi.mdt, slpi.b00-b20 and the sensors registry/configuration are in /fw (firmware/alioth/fw).
@@ -86,6 +88,22 @@
 	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
 	mic {
 		codec-reset = <32>;
+	};
+
+	// The sound path to the two Cirrus CS35L41 amplifiers: I2C SE3 (GPIO119 data, GPIO120 clock),
+	// shared reset GPIO114, interrupts GPIO113 (@0x40, left/"RCV") and GPIO112 (@0x41, right).
+	// Playback is the tertiary MI2S RX, AFE port 0x1004: GPIO133 bit clock (mux 1), GPIO135
+	// frame sync (mux 1), GPIO137 data out (mux 3). No speaker-aw88261 feature: the amplifiers
+	// themselves are not driven yet (Documentation/alioth-audio.md).
+	speaker {
+		sda = <119>;
+		scl = <120>;
+		addresses = <0x40 0x41>;
+		interrupts = <113 112>;
+		sound-pins = <133 135 0xff 137>;
+		sound-function = <1>;
+		sound-functions = <1 1 0 3>;
+		sound-port = <0x1004>;
 	};
 
 	// The PM8150's real-time clock (rtc@6000 on SID 0), as on munch
