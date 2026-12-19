@@ -4670,10 +4670,11 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 	if (!iphw_open) {
 		/* mdm_iphw_rx_first=1 and mdm_iphw_elements=N (diagnosis): the order and the ring size of the
 		 * IP_HW0 channels, the two other things that could make the first RX START fail. */
-		uint32_t rx_first = 0, elements = IPHW_ELEMENTS, gap_ms = 0;
+		uint32_t rx_first = 0, elements = IPHW_ELEMENTS, gap_ms = 0, hw_late = 0;
 
 		(void)PE_parse_boot_argn("mdm_iphw_rx_first", &rx_first, sizeof(rx_first));
 		(void)PE_parse_boot_argn("mdm_iphw_gap_ms", &gap_ms, sizeof(gap_ms));
+		(void)PE_parse_boot_argn("mdm_iphw_hw_events_late", &hw_late, sizeof(hw_late));
 		if (PE_parse_boot_argn("mdm_iphw_elements", &elements, sizeof(elements))) {
 			elements = elements < 2 ? 2 : elements > 1024 ? 1024 : elements;
 		}
@@ -4681,10 +4682,14 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 			say("mdm: cc: IP_HW0: %s first, %u elements (mdm_iphw_rx_first/mdm_iphw_elements)\n",
 			    rx_first ? "RX 101" : "TX 100", elements);
 		}
-		err = alioth_mhi_enable_hw_events(&mhi);
-		if (err != 0) {
-			say("mdm: cc: IP_HW0 enable_hw_events failed (%d)\n", err);
-			return err;
+		/* mdm_iphw_hw_events_late=1 (diagnosis): the hardware event rings are armed after both IP_HW0
+		 * channels are started, not before the first one. */
+		if (!hw_late) {
+			err = alioth_mhi_enable_hw_events(&mhi);
+			if (err != 0) {
+				say("mdm: cc: IP_HW0 enable_hw_events failed (%d)\n", err);
+				return err;
+			}
 		}
 		for (unsigned pass = 0; pass < 2; pass++) {
 			const bool rx = (pass == 0) == (rx_first != 0);
@@ -4717,6 +4722,14 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 				}
 				iphw_tx_open = true;
 			}
+		}
+		if (hw_late) {
+			err = alioth_mhi_enable_hw_events(&mhi);
+			if (err != 0) {
+				say("mdm: cc: IP_HW0 enable_hw_events (late) failed (%d)\n", err);
+				return err;
+			}
+			say("mdm: cc: hardware event rings armed after the IP_HW0 channels (mdm_iphw_hw_events_late)\n");
 		}
 		iphw_open = true;
 	}
