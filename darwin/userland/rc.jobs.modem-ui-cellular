@@ -1,0 +1,10 @@
+# Joint modem+UI test, 130 s: open Settings early, then Cellular; ui-plan-cellular2 dumps the page.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 15
+/hakios/bin/rwtouch wait 8 swipe 0.5 0.65 0.5 0.25 200 wait 5 swipe 0.5 0.65 0.5 0.25 200 wait 5
+/hakios/bin/rwtouch tap 0.31 0.587 wait 5 tap 0.31 0.587 wait 5
+/hakios/bin/rwtouch open com.apple.Preferences wait 12
+/hakios/bin/rwtouch tap 0.5 0.669 wait 50
+/bin/ps -A

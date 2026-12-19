@@ -1,0 +1,7 @@
+# General is open after the job's tap (~26 s): dump it, then open About by its text.
+wait 30
+dump
+tap About
+wait 8
+dump
+wait 45

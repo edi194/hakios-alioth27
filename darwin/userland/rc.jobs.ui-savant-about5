@@ -1,0 +1,10 @@
+# Settings test 3u: open Preferences and let ui-plan-about5 do the navigating by accessibility.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 25
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A
