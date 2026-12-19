@@ -21,6 +21,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static bool ours;
@@ -116,26 +117,85 @@ new_should_hactivate(id self, SEL _cmd)
 
 /*
  * ... and the state the daemon actually hands back to clients: wrap
- * -[MobileActivationDaemon getActivationStateWithCompletionBlock:] to say the string it reports (and, if
- * it is not already "Activated", force it), so there is no doubt what the App Store receives.
+ * -[MobileActivationDaemon getActivationStateWithCompletionBlock:].
  *
- * On 27.2 the state is a dictionary and the string read of it ends the daemon at every ask. Left so on
- * purpose for now: with the daemon answering a proper "Activated" dictionary (3f9df847), SpringBoard showed no
- * Hello and Setup drew nothing (runs 145159 to 152330, 3.12); with it ending, both come up (001519, 153403).
+ * 27.2 hands back a dictionary, @{@"ActivationState": state}, and not a string: reading it as one ends the
+ * daemon (-[__NSSingleEntryDictionaryI _getCString:maxLength:encoding:], every ask). The dictionary's state is
+ * logged and, by default, answered as "Activated" -- the daemon's own answer is "Unavailable" on a data volume
+ * whose migration has not completed (kMADataMigrationCompleted in the data ark), which is what SpringBoard's
+ * "iPhone is not Activated" comes from. mad_state=0 on the boot line passes the daemon's answer on unchanged.
  */
 static void (*old_get_state)(id, SEL, void (^)(id, id));
+static int force_state = 1;
+
+/* Is NAME=VALUE on the boot line? (kern.bootargs, as init reads it) */
+static int
+boot_arg_is(const char *name, const char *value)
+{
+	static char args[1024];
+	size_t len = sizeof(args) - 1, n = strlen(name), v = strlen(value);
+
+	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) != 0) {
+		return 0;
+	}
+	args[len < sizeof(args) ? len : sizeof(args) - 1] = 0;
+	for (char *p = args; *p;) {
+		while (*p == ' ') {
+			p++;
+		}
+		if (strncmp(p, name, n) == 0 && p[n] == '=' && strncmp(p + n + 1, value, v) == 0 &&
+		    (p[n + 1 + v] == 0 || p[n + 1 + v] == ' ')) {
+			return 1;
+		}
+		while (*p && *p != ' ') {
+			p++;
+		}
+	}
+	return 0;
+}
+
+/* The state the answer carries, as text: a dictionary's ActivationState, a string itself, or a note. */
+static const char *
+state_text(CFTypeRef state, char *buf, size_t size)
+{
+	CFTypeRef s = state;
+
+	if (state == NULL) {
+		return "(nil)";
+	}
+	if (CFGetTypeID(state) == CFDictionaryGetTypeID()) {
+		s = CFDictionaryGetValue((CFDictionaryRef)state, CFSTR("ActivationState"));
+	}
+	if (s != NULL && CFGetTypeID(s) == CFStringGetTypeID() &&
+	    CFStringGetCString((CFStringRef)s, buf, size, kCFStringEncodingUTF8)) {
+		return buf;
+	}
+	return "(no string state)";
+}
 
 static void
 new_get_state(id self, SEL _cmd, void (^block)(id, id))
 {
 	void (^wrapped)(id, id) = ^(id state, id err) {
-		char s[128] = "(nil)";
+		CFTypeRef st = (CFTypeRef)state;
+		char s[128];
 
-		if (state != NULL) {
-			CFStringGetCString((CFStringRef)state, s, sizeof(s), kCFStringEncodingUTF8);
+		if (force_state && st != NULL && CFGetTypeID(st) == CFDictionaryGetTypeID()) {
+			CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)st);
+
+			say("hakios: mad: getActivationState -> a dictionary of %ld, ActivationState \"%s\" (err %p); "
+			    "answering \"Activated\"\n", (long)CFDictionaryGetCount((CFDictionaryRef)st),
+			    state_text(st, s, sizeof(s)), (void *)err);
+			CFDictionarySetValue(copy, CFSTR("ActivationState"), CFSTR("Activated"));
+			/* (autoreleased: the reply may outlive this call) */
+			block(((id (*)(id, SEL))objc_msgSend)((id)copy, sel_registerName("autorelease")), NULL);
+			return;
 		}
-		say("hakios: mad: getActivationState -> \"%s\" (err %p); forcing \"Activated\"\n", s, (void *)err);
-		block((id)CFSTR("Activated"), NULL);
+		say("hakios: mad: getActivationState -> %s \"%s\" (err %p): passed on\n",
+		    st == NULL ? "(nil)" : CFGetTypeID(st) == CFDictionaryGetTypeID() ? "a dictionary" :
+		    CFGetTypeID(st) == CFStringGetTypeID() ? "a string" : "an object",
+		    state_text(st, s, sizeof(s)), (void *)err);
+		block(state, err);
 	};
 	old_get_state(self, _cmd, wrapped);
 }
@@ -147,7 +207,10 @@ hakios_mad_init(void)
 	const char *name = getprogname();
 
 	ours = name != NULL && strcmp(name, "mobileactivationd") == 0;
-	say("hakios: mad: ours is in, loaded by \"%s\"%s\n", name != NULL ? name : "(null)", ours ? "" : " (watching nothing)");
+	force_state = !boot_arg_is("mad_state", "0");
+	say("hakios: mad: ours is in, loaded by \"%s\"%s (the state %s)\n", name != NULL ? name : "(null)",
+	    ours ? "" : " (watching nothing)", force_state ? "answered Activated" : "passed on");
+
 	if (ours) {
 		Class device_type = objc_getClass("DeviceType");
 		Method m = device_type != Nil ? class_getInstanceMethod(device_type,

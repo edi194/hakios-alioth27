@@ -63,11 +63,18 @@ static unsigned changed_under;          /* files that were another by the time t
 
 #define BLOCK           4096
 #define BUFFER          (4u << 20)              /* the loader's own buffer: one request a write */
-#define STORE_AT        8589934592LL            /* darwin's block 2097152: past the cryptexes, with room to spare */
-#define SLOT_BYTES      0x80000000LL            /* 2 GiB a slot, two slots */
 #define SLOTS           2
-#define DEVICE          "/dev/rufs_darwin"
-#define STATE_AT        8566865920LL            /* darwin's block 2091520: the boot state (common/flash/bundlefmt.py) */
+/*
+ * Where the store is.  A phone the port has a darwin partition on keeps it in that partition at
+ * the offsets the build has always used: the boot state at block 2091520, then two slots of 2 GiB
+ * from block 2097152.  alioth has no darwin partition -- its system volume is an Android DSU
+ * image -- so it is kept at the end of the "dsu" partition instead, in the room after the image's
+ * APFS container (see store_setup below).
+ */
+static const char *device = "/dev/rufs_darwin";
+static off_t store_at = 8589934592LL;
+static off_t state_at = 8566865920LL;
+static uint64_t slot_bytes = 0x80000000LL;
 #define BOOTOK_AFTER    60                      /* seconds of a run that make it a good start */
 #define ROOT            "/private/var"
 #define MAX_PATH        1024
@@ -483,7 +490,7 @@ static uint64_t entries;
 static off_t
 slot_at(int slot)
 {
-	return STORE_AT + (off_t)slot * SLOT_BYTES;
+	return store_at + (off_t)slot * slot_bytes;
 }
 
 static int
@@ -674,7 +681,7 @@ static void
 stream_start(int slot, uint64_t bytes)
 {
 	at = slot_at(slot) + BLOCK;
-	stream_limit = slot_at(slot) + SLOT_BYTES;
+	stream_limit = slot_at(slot) + slot_bytes;
 	buffered = taken = 0;
 	stream_bytes = 0;
 	stream_left = bytes;
@@ -694,7 +701,7 @@ read_head(int slot, struct head *into)
 		return 0;
 	}
 	if (memcmp(h->magic, HEAD_MAGIC, sizeof(h->magic)) != 0 || h->version != HEAD_VERSION ||
-	    h->slot != (uint32_t)slot || h->bytes > (uint64_t)SLOT_BYTES - BLOCK ||
+	    h->slot != (uint32_t)slot || h->bytes > (uint64_t)slot_bytes - BLOCK ||
 	    h->head_crc != head_checksum(h)) {
 		return 0;
 	}
@@ -1309,9 +1316,9 @@ save(void)
 	}
 	h.crc = stream_crc ^ 0xffffffffu;
 	h.head_crc = head_checksum(&h);
-	if (h.bytes > (uint64_t)SLOT_BYTES - BLOCK) {
+	if (h.bytes > (uint64_t)slot_bytes - BLOCK) {
 		printf("var_store: the archive is %llu bytes, more than a slot holds (%llu): nothing saved\n",
-		    (unsigned long long)h.bytes, (unsigned long long)(SLOT_BYTES - BLOCK));
+		    (unsigned long long)h.bytes, (unsigned long long)(slot_bytes - BLOCK));
 		return 0;
 	}
 	memset(block, 0, sizeof(block));
@@ -1849,8 +1856,8 @@ erase(void)
 		if (read_head(slot, &h)) {
 			uint64_t bytes = (h.bytes + BLOCK - 1) / BLOCK * BLOCK;
 
-			if (bytes > (uint64_t)SLOT_BYTES - BLOCK) {
-				bytes = (uint64_t)SLOT_BYTES - BLOCK;
+			if (bytes > (uint64_t)slot_bytes - BLOCK) {
+				bytes = (uint64_t)slot_bytes - BLOCK;
 			}
 			for (uint64_t done = 0; done < bytes;) {
 				uint64_t n = bytes - done > BUFFER ? BUFFER : bytes - done;
@@ -1887,9 +1894,9 @@ save_once(void)
 	 * device is closed (bsd/dev/board/ufs.c, ufs_cclose). A watcher that kept the device open
 	 * would leave Darwin reading the flash through the loader for the rest of the run.
 	 */
-	fd = open(DEVICE, O_RDWR, 0);
+	fd = open(device, O_RDWR, 0);
 	if (fd < 0) {
-		printf("var_store: %s: %s\n", DEVICE, strerror(errno));
+		printf("var_store: %s: %s\n", device, strerror(errno));
 		return 0;
 	}
 	ok = claim() && save();
@@ -1927,12 +1934,12 @@ bootok(void)
 	struct boot_state st;
 	int ok;
 
-	fd = open(DEVICE, O_RDWR, 0);
+	fd = open(device, O_RDWR, 0);
 	if (fd < 0) {
-		printf("var_store: bootok: %s: %s\n", DEVICE, strerror(errno));
+		printf("var_store: bootok: %s: %s\n", device, strerror(errno));
 		return 0;
 	}
-	ok = device_read(STATE_AT, block, BLOCK);
+	ok = device_read(state_at, block, BLOCK);
 	memcpy(&st, block, sizeof(st));
 	if (!ok || memcmp(st.magic, "HKSTATE1", 8) != 0 || fnv64(&st, 48) != st.sum) {
 		printf("var_store: bootok: no boot state (not started from darwin): nothing to say\n");
@@ -1953,7 +1960,7 @@ bootok(void)
 	}
 	st.sum = fnv64(&st, 48);
 	memcpy(block, &st, sizeof(st));
-	ok = claim() && device_write(STATE_AT, block, BLOCK);
+	ok = claim() && device_write(state_at, block, BLOCK);
 	release();
 	close(fd);
 	fd = -1;
@@ -1970,9 +1977,9 @@ watch(int seconds)
 	uint64_t last = 0;
 	int asked = 0;
 
-	fd = open(DEVICE, O_RDWR, 0);
+	fd = open(device, O_RDWR, 0);
 	if (fd < 0) {
-		printf("var_store: %s cannot be written (%s): nothing would be saved\n", DEVICE,
+		printf("var_store: %s cannot be written (%s): nothing would be saved\n", device,
 		    strerror(errno));
 		return 0;
 	}
@@ -2094,6 +2101,68 @@ var_on_flash(void)
 	return 0;
 }
 
+/*
+ * Which device the store is on, and where in it.  A phone with a darwin partition keeps it in
+ * /dev/rufs_darwin at the offsets the build has always used.  alioth has none: its system volume
+ * is an Android DSU image, and an image installed with room after its APFS container leaves that
+ * room at the end of the "dsu" partition.  The container's own superblock says where it ends
+ * (block 0: NXSB, its block size and block count), so the store goes after it and takes what is
+ * left: the boot state's block first, then the two slots.  Nothing of iOS is in that room, and a
+ * DSU installed with no room after the container leaves nothing to write (store_setup says so and
+ * the caller does without).
+ */
+static int
+store_setup(void)
+{
+	static uint8_t block[BLOCK] __attribute__((aligned(BLOCK)));
+	uint64_t count = 0, bytes;
+	int probe = open("/dev/rufs_darwin", O_RDONLY, 0);
+
+	if (probe >= 0) {
+		close(probe);
+		return 1;               /* the darwin partition: the layout it has always had */
+	}
+	device = "/dev/rufs_dsu";
+	probe = open(device, O_RDONLY, 0);
+	if (probe < 0) {
+		printf("var_store: %s: %s (ufs=2?)\n", device, strerror(errno));
+		return 0;
+	}
+	if (pread(probe, block, BLOCK, 0) != BLOCK || memcmp(block + 32, "NXSB", 4) != 0) {
+		printf("var_store: %s: no APFS container at its start: no room known for the store\n", device);
+		close(probe);
+		return 0;
+	}
+	if (mini_syscall(SYS_ioctl, probe, 0x40086419 /* DKIOCGETBLOCKCOUNT */, (long)&count, 0, 0, 0) != 0 || count == 0) {
+		printf("var_store: %s: its size is not read\n", device);
+		close(probe);
+		return 0;
+	}
+	close(probe);
+	bytes = count * BLOCK;
+	{
+		uint32_t bs = *(uint32_t *)(void *)(block + 36);
+		uint64_t blocks = *(uint64_t *)(void *)(block + 40);
+
+		state_at = (off_t)(blocks * bs);
+		if (bs != BLOCK || state_at >= (off_t)bytes) {
+			printf("var_store: %s: the APFS container is not one to put a store after (%u bytes a block, %llu of %llu)\n",
+			    device, bs, (unsigned long long)blocks, (unsigned long long)(bytes / BLOCK));
+			return 0;
+		}
+		store_at = state_at + BLOCK;
+		slot_bytes = ((bytes - (uint64_t)store_at) / SLOTS) & ~(uint64_t)(BLOCK - 1);
+	}
+	if (slot_bytes < (64ULL << 20)) {
+		printf("var_store: %s: %llu MB after the APFS container: too little for a store "
+		    "(install the DSU image with room after it)\n", device, (unsigned long long)(slot_bytes * SLOTS >> 20));
+		return 0;
+	}
+	printf("var_store: %s: the store at %llu MB, two slots of %llu MB (the room after the APFS container)\n",
+	    device, (unsigned long long)(store_at >> 20), (unsigned long long)(slot_bytes >> 20));
+	return 1;
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2102,6 +2171,13 @@ main(int argc, char **argv, char **envp)
 
 	(void)envp;
 	crc_init();
+	if (strcmp(what, "stamp") != 0 && strcmp(what, "ls") != 0 && strcmp(what, "stat") != 0 && !store_setup()) {
+		if (strcmp(what, "watch") == 0 || strcmp(what, "load") == 0) {
+			printf("var_store: no store: /private/var stays as init made it\n");
+			return 0;
+		}
+		return 1;
+	}
 	if (strcmp(what, "bootok") == 0) {
 		return bootok() ? 0 : 1;
 	}
@@ -2205,9 +2281,9 @@ main(int argc, char **argv, char **envp)
 		}
 		return watch(argc > 2 ? (int)parse_number(argv[2]) : 0) ? 0 : 1;
 	}
-	fd = open(DEVICE, strcmp(what, "load") == 0 || strcmp(what, "show") == 0 || strcmp(what, "verify") == 0 ? O_RDONLY : O_RDWR, 0);
+	fd = open(device, strcmp(what, "load") == 0 || strcmp(what, "show") == 0 || strcmp(what, "verify") == 0 ? O_RDONLY : O_RDWR, 0);
 	if (fd < 0) {
-		printf("var_store: %s: %s (the kernel takes writes with ufs_write=1)\n", DEVICE,
+		printf("var_store: %s: %s (the kernel takes writes with ufs_write=1)\n", device,
 		    strerror(errno));
 		return 1;
 	}

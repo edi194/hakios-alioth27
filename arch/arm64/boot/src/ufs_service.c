@@ -1,4 +1,7 @@
 /* Part of the loader (included by loader.c, not compiled alone): ufs=2, the service itself: the storage's units and partitions listed, the kernel's requests answered. */
+static int dsu_write(efi_block_io *data, uint64_t offset, const uint8_t *src, uint64_t n);   /* dsu_write.c, included after this */
+/* where the DSU image's APFS container ends, in blocks: the data window begins there (dsu_register) */
+static uint64_t dsu_data_first;
 /* Qualcomm's UEFI sometimes exposes raw Block I/O but omits EFI_PARTITION_INFO_PROTOCOL.
  * Read GPT directly in that case; this is read-only and keeps the same partition bounds. */
 static uint32_t
@@ -224,6 +227,42 @@ block_start(void)
 			block_keep_last();
 			print("ufs: dsu: the DSU image as partition %d, %d blocks of 4096 in %d extents\n",
 			    (uint64_t)block_dsu_part, bp->blocks, (uint64_t)dsu_extents);
+			/*
+			 * The image's APFS container ends where its own superblock says (block 0: NXSB, its
+			 * block size and block count).  An image installed with room after it (the DSU's
+			 * size is the install's) leaves that room at the end of this partition for the
+			 * data volume; with none, nothing after the container is ever written.
+			 */
+			{
+				static uint8_t nxsb[4096] __attribute__((aligned(4096)));
+
+				dsu_data_first = bp->blocks;
+				if (dsu_read(data, 0, 4096, nxsb) == 0) {
+					uint32_t bs = *(uint32_t *)(void *)(nxsb + 36);
+					uint64_t container = *(uint64_t *)(void *)(nxsb + 40) * bs;
+
+					/* what the firmware wrote is in memory: drop whatever this core held of the buffer */
+					flush_dcache((uint64_t)(uintptr_t)nxsb, (uint64_t)(uintptr_t)nxsb + 4096);
+					if (memcmp(nxsb + 32, "NXSB", 4) == 0 && bs == 4096 && container % 4096 == 0 &&
+					    container / 4096 <= bp->blocks) {
+						dsu_data_first = container / 4096;
+					} else {
+						print("ufs: dsu: block 0 is not a container of this size (%x %x %x %x at 0, "
+						    "%x %x %x %x at 32, %x blocks of %x)\n", nxsb[0], nxsb[1], nxsb[2], nxsb[3],
+						    nxsb[32], nxsb[33], nxsb[34], nxsb[35],
+						    *(uint64_t *)(void *)(nxsb + 40), bs);
+					}
+				} else {
+					print("ufs: dsu: block 0 does not read\n");
+				}
+				if (dsu_data_first < bp->blocks) {
+					print("ufs: dsu: the APFS container ends at block %d: %d blocks (%d MB) after it for the data volume\n",
+					    dsu_data_first, bp->blocks - dsu_data_first,
+					    (bp->blocks - dsu_data_first) * 4096 >> 20);
+				} else {
+					print("ufs: dsu: no room after the APFS container: nothing past it is written (install the DSU with more)\n");
+				}
+			}
 		} else {
 			log_len = saved;        /* (no DSU image: nothing to say about it) */
 		}
@@ -383,12 +422,25 @@ block_poll(void)
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
 		} else if ((int)part == block_dsu_part) {
-			if (op != BLOCK_OP_READ) {
-				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED: the image is read only here */
-				bytes = 0;
-			} else {
+			if (op == BLOCK_OP_READ) {
 				s = dsu_read(bio, lba * 4096, bytes, block_buffer);
 				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
+			} else if (op == BLOCK_OP_WRITE && block_write_requested &&
+			    dsu_data_first < block_part_kept[part].blocks && lba >= dsu_data_first) {
+				/*
+				 * The room after the image's APFS container, and nowhere else, as with darwin:
+				 * the kernel's buffer is written through the image's extents and read back.
+				 */
+				flush_dcache((uint64_t)(uintptr_t)block_buffer,
+				    (uint64_t)(uintptr_t)block_buffer + bytes);
+				s = dsu_write(bio, lba * 4096, block_buffer, bytes) ? 0 : 0x800000000000000AULL;
+				if (!EFI_ERROR(s)) {
+					block_writes++;
+					block_write_bytes += bytes;
+				}
+			} else {
+				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED: the rest of the image is read only here */
+				bytes = 0;
 			}
 		} else if (op == BLOCK_OP_WRITE) {
 			if ((block_part_kept[part].flags & BLOCK_PART_RAW_GPT) || block_write_part < 0 ||
