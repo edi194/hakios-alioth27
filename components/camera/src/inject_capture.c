@@ -1212,6 +1212,24 @@ struct getter_hook {
 static struct getter_hook getter_hooks[16];
 static unsigned getter_hook_count;
 
+/* the shared cache's slide in this process, from a symbol of CMCapture whose unslid address is known */
+static uintptr_t
+cache_slide(void)
+{
+    static uintptr_t slide;
+    static bool found;
+
+    if (!found) {
+        void *symbol = dlsym(RTLD_DEFAULT, "FigCaptureGetModelSpecificName");
+
+        if (symbol != NULL) {
+            slide = (uintptr_t)symbol - 0x1b0a75cb4UL;
+        }
+        found = true;
+    }
+    return slide;
+}
+
 static id
 getter_asked(id self, SEL selector)
 {
@@ -1224,8 +1242,9 @@ getter_asked(id self, SEL selector)
         }
     }
     value = original != NULL ? ((id (*)(id, SEL))original)(self, selector) : NULL;
-    say("hakios: cameracaptured: %s -%s = %s %s\n", object_getClassName(self), sel_getName(selector),
-        value != NULL ? object_getClassName(value) : "nil", object_text(value));
+    say("hakios: cameracaptured: %s -%s = %s %s (from %#lx)\n", object_getClassName(self), sel_getName(selector),
+        value != NULL ? object_getClassName(value) : "nil", object_text(value),
+        (unsigned long)((uintptr_t)__builtin_return_address(0) - cache_slide()));
     return value;
 }
 
