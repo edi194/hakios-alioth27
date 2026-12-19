@@ -424,6 +424,12 @@ format(const struct fmt *spec, bool binned, double fov)
 	put(outputs, "PrimaryScaler", output_info(scaler_width, scaler_height));
 	put(outputs, "SecondaryScaler", output_info(scaler_width, scaler_height));
 	put(outputs, "StillImage", output_info(crop_width, crop_height));
+	/*
+	 * Depth too: the camera plist's formats name it (it is not a key that says "depth", so it
+	 * stayed when they were pruned) and the source node asks the stream for it; without it here
+	 * the node had no such output and cameracaptured raised "Output can't be nil".
+	 */
+	put(outputs, "Depth", output_info(scaler_width, scaler_height));
 	put(f, "SupportedOutputs", outputs);
 	return f;
 }
@@ -634,7 +640,12 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 				CFDictionaryRef one = s->out[2].config != NULL ? s->out[2].config :
 				    s->out[0].config != NULL ? s->out[0].config : NULL;
 
-				if (one != NULL) {
+				if (one == NULL) {
+					one = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+					    &kCFTypeDictionaryValueCallBacks);
+					CFDictionarySetValue(d, s->extra[x], one);
+					CFRelease(one);
+				} else {
 					CFDictionarySetValue(d, s->extra[x], one);
 				}
 			} else {
