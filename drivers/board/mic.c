@@ -1048,6 +1048,7 @@ static uint32_t scan;                   /* boot-arg mic_scan=N (a test): 1 SMIC 
 static uint32_t mic_channels = 1;       /* boot-arg mic_channels=N: 1 (the default) or 2, as Android's handset-mic path has TX_CDC_DMA_TX_3 */
 #define MIC_CHANNELS (mic_channels > 1 ? 2u : 1u)
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
+static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
 
 /*
  * The codec's DP1 prepare status, read only: the WCD938x prepares its ports itself (simple_ch_prep_sm
@@ -1246,13 +1247,15 @@ codec_state(void)
 	}
 }
 
+static bool adc2_on(void);
+
 /* "MIC BIAS1" (wcd938x_micbias_control(MICB_ENABLE)), then ADC1's request (wcd938x_enable_req()) in "low power" mode */
 static bool
 adc1_on(void)
 {
 	uint8_t volume = 0;
 
-	step("the codec's MIC BIAS1 and ADC1");
+	step(adc2 ? "the codec's MIC BIAS1 and ADC1, then ADC2" : "the codec's MIC BIAS1 and ADC1");
 	/*
 	 * "ADC1 Volume" is a control of 0 to 20 (wcd938x.c's SOC_SINGLE_TLV): 20 is the end of its range, not a
 	 * value to write; 6 is what Xiaomi's mixer path sets. What it holds now is said, so the log shows both.
@@ -1269,7 +1272,25 @@ adc1_on(void)
 	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
 	       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0x0f, 0x05) &&
-	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x10, 0x10) && codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00);
+	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x10, 0x10) && codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00) &&
+	       (!adc2 || adc2_on());
+}
+
+/*
+ * "MIC BIAS2" and ADC2's request, as adc1_on() does ADC1's (a test: does another ADC put data on the
+ * bus?): its volume is ANA_TX_CH2's low five bits, its HPF init bit 5, its mode 0x3410's high nibble and
+ * its clock 0x3409's bit 5.
+ */
+static bool
+adc2_on(void)
+{
+	step("the codec's MIC BIAS2 and ADC2");
+	return codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) &&
+	       codec_bits(WCD_ANA_MICB2, 0xc0, 0x40) && codec_bits(WCD_ANA_TX_CH2, 0x1f, 6) &&
+	       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
+	       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
+	       codec_bits(WCD_ANA_TX_CH2, 0x20, 0x20) && codec_bits(WCD_CDC_TX_ANA_MODE_0_1, 0xf0, 0x50) &&
+	       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x20, 0x20) && codec_bits(WCD_ANA_TX_CH2, 0x20, 0x00);
 }
 
 /* ---- the TX macro's decimator 1 ------------------------------------------------------------------------- */
@@ -2172,7 +2193,6 @@ path_up(void)
 	if (!dec1_on()) {
 		return false;
 	}
-	step("the codec's MIC BIAS1 and ADC1");
 	if (adc_on && !adc1_on()) {
 		return false;
 	}
