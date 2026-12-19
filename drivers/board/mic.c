@@ -1044,6 +1044,7 @@ static uint8_t bank_now;
 static uint32_t adc_on = 1;             /* boot-arg mic_adc=0 (a test): ADC1 and its mic bias left off, the port alone */
 static uint32_t main_timing;            /* boot-arg mic_main=1 (a test): the bus and ports of Android's one-microphone tables */
 static uint32_t tap;                    /* boot-arg mic_tap=1 (a test): the vibration motor (haptic=5) runs from 2 s to 3 s of listening */
+static uint32_t scan;                   /* boot-arg mic_scan=1 (a test): SMIC MUX1's input changes every second, SWR_MIC0 to SWR_MIC7 */
 static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic bias, 2 the ADC's input held (HPF init) */
 
 /*
@@ -1826,6 +1827,12 @@ listen(bool for_darwin)
 		say("mic: LISTENING: %u reads of 20 ms given to the DSP; for %u s\n", MIC_PERIODS, mic_secs);
 	}
 	step(NULL);             /* (listening is long by design: the watchdog is not for it) */
+	if (scan) {
+		if (!put_bits(&tx_macro, "SMIC MUX1: the scan starts at SWR_MIC0", TX_DEC_MUX_CFG0, 0x0f, 1)) {
+			return false;
+		}
+		say("mic: the scan: SMIC MUX1 is SWR_MIC0 for the first second, then SWR_MIC1 ... SWR_MIC7, one a second\n");
+	}
 	for (;;) {
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &now);
 		elapsed_ms = now / NSEC_PER_MSEC;
@@ -1933,6 +1940,15 @@ listen(bool for_darwin)
 				    "reads %u, errors %u%s%s\n", seconds, frames, periods, empty, db10 / 10, db10 < 0 ? -db10 % 10 : db10 % 10,
 				    rms, peak, sum / (int64_t)frames, reads_done, read_errors, unmuted ? "" : " (muted)",
 				    settled ? "" : " (settling)");
+			}
+			if (scan) {
+				uint32_t was = seconds % 8 ? seconds % 8 : 8;   /* (1..8: SWR_MIC0..7) */
+				uint32_t now_input = was == 8 ? 1 : was + 1;
+
+				if (!put_bits(&tx_macro, "SMIC MUX1: the scan's next input", TX_DEC_MUX_CFG0, 0x0f, now_input)) {
+					return false;
+				}
+				say("mic: the scan: second %u was SWR_MIC%u; SMIC MUX1 is SWR_MIC%u now\n", seconds, was - 1, now_input - 1);
 			}
 			frames = periods = empty = peak = 0;
 			sum = 0;
@@ -2178,6 +2194,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
 	PE_parse_boot_argn("mic_test", &test_bits, sizeof(test_bits));
 	PE_parse_boot_argn("mic_tap", &tap, sizeof(tap));
+	PE_parse_boot_argn("mic_scan", &scan, sizeof(scan));
 	mic_secs = mic_secs < 1 ? 1 : mic_secs > 600 ? 600 : mic_secs;
 	running = true;
 	if (watch_call == NULL) {
