@@ -23,6 +23,8 @@
  *   notify NAME                  post a Darwin notification (com.hakios.unlock: see inject_sb.c)
  *   open BUNDLE                  open the application with that bundle identifier (com.apple.Preferences), whatever
  *                                page its icon is on and wherever (SpringBoard's inject_sb.c: com.hakios.open)
+ *   url URL                      open a URL (prefs:root=Cellular, prefs:root=General&path=About: Settings' panes),
+ *                                through the same request (SpringBoard's inject_sb.c opens it as a tap would)
  *   clock                        how long short sleeps really take (a check of the kernel's timers)
  * Positions are fractions of the screen: 0 0 is the top left corner, 1 1 the bottom right.
  * Example, "swipe up from the bottom edge two minutes after boot":
@@ -252,15 +254,19 @@ main(int argc, char **argv)
 			drag(atof(argv[i + 1]), atof(argv[i + 2]), atof(argv[i + 3]), atof(argv[i + 4]), atoi(argv[i + 5]),
 			    atoi(argv[i + 6]), grab);
 			i += grab ? 7 : 6;
-		} else if (strcmp(step, "open") == 0 && left >= 1) {
+		} else if ((strcmp(step, "open") == 0 || strcmp(step, "url") == 0) && left >= 1) {
+			const bool url = strcmp(step, "url") == 0;
+			char request[1024];
+			int requestLen = snprintf(request, sizeof(request), "%s%s", url ? "url:" : "", argv[i + 1]);
 			int fd = open("/private/var/tmp/hakios-open", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-			bool written = fd >= 0 && write(fd, argv[i + 1], strlen(argv[i + 1])) == (ssize_t)strlen(argv[i + 1]);
+			bool written = fd >= 0 && requestLen > 0 && (size_t)requestLen < sizeof(request) &&
+			    write(fd, request, (size_t)requestLen) == requestLen;
 
 			if (fd >= 0) {
 				fchmod(fd, 0644);
 				close(fd);
 			}
-			printf("rwtouch: open %s: %s\n", argv[i + 1],
+			printf("rwtouch: %s %s: %s\n", step, argv[i + 1],
 			    written && notify_post("com.hakios.open") == NOTIFY_STATUS_OK ? "asked of SpringBoard" : "FAILED");
 			i += 1;
 		} else if (strcmp(step, "notify") == 0 && left >= 1) {

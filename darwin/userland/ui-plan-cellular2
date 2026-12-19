@@ -1,0 +1,6 @@
+# After the job's taps: dump the page the Cellular tap opened, scroll a page, dump again, then nothing.
+wait 25
+dump
+scroll 1
+dump
+wait 55

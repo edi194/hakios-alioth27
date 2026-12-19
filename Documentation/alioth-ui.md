@@ -1,0 +1,131 @@
+# Settings on alioth (iOS 27.2, 24B119)
+
+## Cellular and About freeze in Settings
+
+Tapping Cellular (or General -> About) in Preferences left the main thread in a synchronous
+XPC reply wait and the picture frozen. libhakios-ui.dylib (injected into Preferences) samples the
+main thread (ui-prof, with a run-loop filter) and watches NSXPCConnection proxies:
+
+- CellularPlanDaemon.xpc was waited on while making the proxy, before any message. The proxy is
+  failed in xpc_sync with error 4097 ("no plans"); Cellular then builds its empty SIM page.
+- CommCenter needToLaunchSetUpeSIMWithCompletion is called synchronously by SettingsCellular and
+  waits for the baseband. CommCenter's handler had no answer path when its plan controller was
+  nil. libhakios-commcenter patches the waiting call at CommCenter+0x960420 (blraa in the
+  shipped binary, blr in the pacstripped image; both encodings accepted) to answer NO, so the
+  handler sends its own reply. Log: hakios.commcenter: needToLaunchSetUpeSIM call -> NO.
+- Other synchronous waits seen during the freeze (commcenter.coretelephony.xpc,
+  lsd.mapdb, corefollowup.agent, cache_delete.public, mobilerepaird) resolve on their own and
+  do not need stubs.
+
+Wallet's notification alert can cover Settings; jobs dismiss it with two taps on the home
+screen (0.31, 0.587) before opening Preferences. /dev/hakios-touch is not writable from inside
+Preferences, so coordinate taps use rwtouch from the rc job. ui-ax dumps the Settings tree
+(windows, SwiftUI accessibility elements, cells) with ui-plan files under /hakios/etc.
+
+## About: verified (run27-ui-savant-settings-3u.bin, b1c0ab6e...)
+
+In logdump-ui-settings3u.bin, 220 s, screenshots 120/160/210 s:
+
+- ui-plan: done; Settings Experience loads bundleName AboutSettings and PSGAboutController:
+  viewDidLoad 21:22:43.929, viewWillAppear 44.046, specifiers did load 44.570,
+  viewDidAppear 44.990 (about 1.23 s after the tap at 21:22:43.762).
+- The 210 s screenshot shows the About page: Network, Songs 0, Videos 0, Photos 0,
+  Capacity Zero KB, Available 884.8 MB, Carrier, Wi-Fi Address, Bluetooth, Modem Firmware,
+  Certificate Trust Settings.
+- No Preferences crash and no ui-prof main-thread stuck after viewDidAppear (five earlier
+  stacks were during boot/startup). mobilerepaird makes a short synchronous wait while repair
+  history is inserted after Serial Number; it finishes and About appears.
+- Empty Carrier/Modem Firmware are expected without a SIM/baseband in this payload. Capacity
+  Zero KB comes from the missing migrated data volume in this pre-var_store root; verify with
+  the data volume/var_store root before changing any UI code.
+
+3u's root (r3u) still had the old MAD hook, so mobileactivationd crashed at 21:22:29 reading
+the activation dictionary as a string. The UI root for modem joint runs must include the MAD
+fix below.
+
+## MAD / "iPhone is not Activated"
+
+iOS 27's -[MobileActivationDaemon getActivationStateWithCompletionBlock:] returns a dictionary
+@{@"ActivationState": ...}. The old hook read it with CFStringGetCString, ending the daemon
+(-[__NSSingleEntryDictionaryI _getCString:maxLength:encoding:]: unrecognized selector) with an
+IPC error and SpringBoard's "iPhone is not Activated" alert; on a data volume whose migration
+is incomplete the daemon's own state is Unavailable. libhakios-mad now reads the state by type
+and, by default, answers a dictionary with Activated (mad_state=0 passes the daemon's answer
+on unchanged). Ported from data-savant fc9717fc; it is in the 3w root used for cellular8.
+
+## Joint Cellular payload
+
+run27-modem-savant-ui-cellular8.bin combines the modem branch kernel (86bf14ab: baseband
+activation in two phases, card provisioned 3, every UIM session slot; plus 4d6cc7bb) with the
+UI root r3w (libhakios-ui with the CellularPlanDaemon stub and log-only dispatch waits,
+libhakios-commcenter with the needToLaunch patch, libhakios-mad with the dictionary fix) and
+rc.jobs.modem-ui-cellular / ui-plan-cellular2. Boot args keep mdm_cc=1, mdm_pon_type=7,
+mdm_msi=1, mdm_irq=1, bb_state=1, mdm_auto_restart_ms=1000, main_prof=100000,
+ui_plan=ui-plan-cellular2.
+
+Expected in the cellular8 log: hakios: mad: getActivationState -> a dictionary ... answering
+"Activated" (no crash, no alert); baseband activation stories 0xb00c phases / 0x50=3; UIM
+sessions present; Settings Cellular page populated from the modem instead of "no SIMs".
+
+## Joint Cellular run (run27-modem-savant-ui-cellular8-r3w.bin, 2d7475aa...)
+
+130 s, plan ui-plan-cellular2, screenshots 60/90/115 s. The 60 s frame is black
+(the framebuffer is all zero); 90 s and 115 s are the same Cellular page (sampled
+pixels: mean absolute difference 14.5 of 255, 8% of samples differ), so the page
+was already drawn at 90 s.
+
+- MAD: hakios: mad: getActivationState -> a dictionary of 1, ActivationState
+  "Activated" (err 0x0); answering "Activated", eight times. No mobileactivationd
+  crash and no "iPhone is not Activated" alert from MAD.
+- Cellular is populated: Orange carrier bundle, My Number, Wi-Fi Calling Off,
+  Cellular Data Network, Carrier Services, SIM PIN, Cellular Data on, Call Time.
+- MobileHelperImpl loop: 18 lines (644 in cellular7); needToLaunchSetUpeSIM call
+  -> NO twice.
+- The plan: dump_tree has one caller (run_plan), and the log has one 69-element
+  dump of the Cellular page, so ui-plan-cellular2 ran at least to its dump. Its own
+  "running"/"done" markers are absent; plan_log now prints every line both to the
+  console and to oslog (timestamped), so the next run shows the plan's progress.
+- CommCenter[41] handled Preferences' synchronous calls until
+  getSIMToolkitMenuForContext at 21:43:05.166, which has no reply; CommCenter[321]
+  starts at 21:43:11.717. No crash, SIGKILL, jetsam or watchdog line in this log
+  names the end of 41, and the new process registers with watchdogd at
+  21:43:11.793. Preferences' main thread was in a synchronous XPC wait on CommCenter
+  at 21:43:05.163 (ui-prof). After the restart getSIMStatus is NotReady, then Ready
+  at 21:43:33.300, and the page fills in.
+- Of the twelve ui-prof stacks, seven are synchronous XPC waits (Foundation ->
+  libxpc), two are SwiftUI/AttributeGraph layout, one is SettingsHost Swift
+  concurrency, one is CoreFoundation allocation in SettingsCellularUI, one is
+  UIKit/QuartzCore compositing: only the XPC ones are blocked waits.
+- At the end WDS stops answering: "WDS has not answered since the Stop: taking the
+  link down for a restart", "waiting for restart request (restarts 3/4,
+  auto-restart armed)", "no ABM restart request after 1000 ms; requesting restart"
+  -> PMX55 HARD reset and Sahara re-download (the known X55 WDS wedge after Stop).
+
+## Second SIM
+
+The baseband has both cards: "UIM inventory: 2 reported slots, 2 cards present,
+2 ready SIMs", activation phase 2 "slot1 1 slot2 1", ICCIDs read in UIM sessions 0
+and 2. The Play_pl carrier bundle is resolved for MCC 260/MNC 06 (slot two) at
+21:42:28.805 and again after the restart. But every CTXPCServiceSubscriptionInfo in
+the log carries only slotID=CTSubscriptionSlotOne: the UI has no second line.
+libhakios-commcenter says "hakios.commcenter: off (dualsim=1 with mdm_cc=1 turns it
+on)" -- the joint cmdline did not have dualsim=1. That is a boot-arg/CommCenter
+matter, not a ui-savant change.
+
+## State at the end of 2026-12-19
+
+- About opens and draws (3u). Cellular opens with the Orange carrier bundle and
+  its groups (8r3w); the MobileHelperImpl loop is gone (18 lines, 644 before).
+- MAD: getActivationState is read by type and a dictionary is answered
+  Activated (data-savant fc9717fc, ported as f852136f). The "iPhone is not
+  Activated" alert is gone in 8r3w (eight answers, no mobileactivationd crash).
+- CommCenter[41] was restarted at 21:43:11 (new PID 321) after Preferences'
+  synchronous XPC call to getSIMToolkitMenuForContext went unanswered. No killer
+  is named in the log; the timing is that of a watchdog restart of a hung
+  process.
+- The second SIM is inventoried by the baseband but not exposed by CT while
+  dualsim=1 is absent; cellular9b carries dualsim=1.
+- Next step: stub getSIMToolkitMenuForContext in libhakios-commcenter (the same
+  pattern as needToLaunchSetUpeSIM), so Preferences does not wait on CommCenter.
+- cellular9b (plan logging, ui_stub_cpd=0 option, dualsim=1, frozen modem kernel
+  13a6cebd) is queued, not built yet: no payload SHA.

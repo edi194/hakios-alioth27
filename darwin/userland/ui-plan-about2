@@ -1,0 +1,4 @@
+# After General is opened (the job taps it at ~15 s): dump its list before the About tap, then nothing.
+wait 30
+dump
+wait 60

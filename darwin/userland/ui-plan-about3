@@ -1,0 +1,6 @@
+# Root first, then General (the job taps it at ~26 s): two dumps, no more tapping.
+wait 25
+dump
+wait 15
+dump
+wait 60

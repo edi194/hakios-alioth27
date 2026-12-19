@@ -1,0 +1,11 @@
+# The same alert, then General > About: to the bottom of the root list, where General is whatever is above it.
+wait 40
+tapx 0.31 0.587
+wait 3
+scroll 5
+dump
+tap General
+wait 15
+dump
+tap About
+wait 40

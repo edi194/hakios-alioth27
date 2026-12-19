@@ -1,0 +1,16 @@
+# Settings test 3a: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings3a
+# Boot with mdm_cc=1, oslog=Preferences,CommCenter,MobileGestaltHelper and ca_prof=50000 (the main thread's
+# stack every 20 s). Unlock, open Settings, then ONE tap on Cellular (0.30/0.567, measured on the screen,
+# 1080x2400) and nothing after it: the hang is inspected, not escaped.
+# Screenshots: root ~105 s, just after the tap ~150 s, 60 s later ~210 s; 210 s of sleep.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 35
+/hakios/bin/rwtouch tap 0.3 0.567 wait 5
+/hakios/bin/rwtouch tap 0.3 0.567 wait 60
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A

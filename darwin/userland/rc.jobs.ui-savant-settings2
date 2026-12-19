@@ -1,0 +1,21 @@
+# Settings test 2: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings2
+# Boot with mdm_cc=1 (the modem and CommCenter) and oslog=Preferences,CommCenter,MobileGestaltHelper.
+# Taps, not URLs: prefs: URLs answer "opened" but Settings stays at its root (18.12). Coordinates are fractions
+# of 1080x2400, read off the root screenshot (screen-settings1-120): Cellular 0.30/0.68, General 0.30/0.92,
+# the back chevron 0.08/0.075, About (first row of General) guessed 0.30/0.20.
+# Screenshots: root ~100 s, Cellular ~135 s, General ~160 s, About ~200 s; 220 s of sleep.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 75 open com.apple.Preferences wait 20
+# 1. Cellular
+/hakios/bin/rwtouch tap 0.3 0.677 wait 30
+# back to the root
+/hakios/bin/rwtouch tap 0.08 0.075 wait 5
+# 2. General, then About (its first row)
+/hakios/bin/rwtouch tap 0.3 0.916 wait 15
+/hakios/bin/rwtouch tap 0.3 0.20 wait 40
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A

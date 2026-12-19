@@ -1,0 +1,12 @@
+# Settings root: dismiss any alert, bring General into view, open it, dump, then open About and dump.
+wait 12
+tap Allow
+wait 2
+scroll 3
+tap General
+wait 3
+dump
+tap About
+wait 8
+dump
+wait 45

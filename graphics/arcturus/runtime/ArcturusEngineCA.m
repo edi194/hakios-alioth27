@@ -2946,8 +2946,11 @@ ca_prof_main(__unused void *argument)
 
 			if (ca_prof_table[i].count == 0 || (i > 0 && strcmp(ca_prof_table[i].name, ca_prof_table[i - 1].name) == 0 && ++shown > 4)) continue;
 			if (i == 0 || strcmp(ca_prof_table[i].name, ca_prof_table[i - 1].name) != 0) shown = 0;
+			/* (the main thread too: a Settings page that hangs is the main thread, named com.apple.main-thread,
+			 * and its stack is the whole point of a ca_prof in that process) */
 			if (strstr(ca_prof_table[i].name, "render") == NULL && strstr(ca_prof_table[i].name, "coreanimation") == NULL &&
-			    strstr(ca_prof_table[i].name, "hakios") == NULL && strcmp(ca_prof_table[i].name, "(unnamed)") != 0) continue;
+			    strstr(ca_prof_table[i].name, "hakios") == NULL && strstr(ca_prof_table[i].name, "main") == NULL &&
+			    strcmp(ca_prof_table[i].name, "(unnamed)") != 0) continue;
 			at = snprintf(line, sizeof(line), "ca-prof: %s %.0f%%:", ca_prof_table[i].name, 100.0 * ca_prof_table[i].count / looks);
 			for (unsigned d = 0; d < CA_PROF_DEPTH && ca_prof_table[i].stack[d] != 0 && at < (int)sizeof(line) - 80; d++) {
 				Dl_info where = { 0 };

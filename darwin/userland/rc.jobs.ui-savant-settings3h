@@ -1,0 +1,15 @@
+# Settings test 3h: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings3h, ui_plan=ui-plan-about2
+# The Wallet alert dismissed, General (0.5/0.896), then About (first cell, 0.5/0.18 -- ui-plan-about2 dumps
+# General at ~30 s so the next run can correct it). Screenshots ~120 s, ~165 s, ~210 s; 220 s of sleep.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 60 swipe 0.5 0.985 0.5 0.3 200 wait 10
+/hakios/bin/rwtouch open com.apple.Preferences wait 20
+/hakios/bin/rwtouch tap 0.31 0.587 wait 3
+/hakios/bin/rwtouch tap 0.5 0.896 wait 10
+/hakios/bin/rwtouch tap 0.5 0.18 wait 60
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A

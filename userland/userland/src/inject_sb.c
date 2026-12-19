@@ -165,6 +165,40 @@ open_requested(void)
 		return;
 	}
 	bundle[n] = 0;
+	if (strncmp(bundle, "url:", 4) == 0) {
+		/* "rwtouch url URL": Settings' panes have private URLs (prefs:root=...); SpringBoard's own application
+		 * object opens one as a tap on a link would. NSURL is made from CFURL, and the options dictionary from
+		 * NSDictionary, because this file includes no Foundation header. */
+		CFStringRef text = CFStringCreateWithCString(NULL, bundle + 4, kCFStringEncodingUTF8);
+		CFURLRef target = text != NULL ? CFURLCreateWithString(NULL, text, NULL) : NULL;
+		id app = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("UIApplication"), sel_registerName("sharedApplication"));
+		id empty = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSDictionary"), sel_registerName("dictionary"));
+		BOOL opened = NO;
+		const char *how = "nothing";
+
+		if (target != NULL && app != nil) {
+			SEL modern = sel_registerName("openURL:options:completionHandler:");
+			SEL one = sel_registerName("openURL:");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), modern)) {
+				((void (*)(id, SEL, id, id, id))objc_msgSend)(app, modern, (id)target, empty, nil);
+				opened = YES, how = "UIApplication openURL:options:completionHandler:";
+			} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), one)) {
+				opened = ((BOOL (*)(id, SEL, id))objc_msgSend)(app, one, (id)target);
+				how = "UIApplication openURL:";
+			}
+		}
+		if (!opened && target != NULL) {
+			id w = ((id (*)(Class, SEL))objc_msgSend)(workspace, sel_registerName("defaultWorkspace"));
+			if (w != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(w, sel_registerName("respondsToSelector:"), sel_registerName("openURL:"))) {
+				opened = ((BOOL (*)(id, SEL, id))objc_msgSend)(w, sel_registerName("openURL:"), (id)target);
+				how = "LSApplicationWorkspace openURL:";
+			}
+		}
+		say("hakios: open: %s %s (%s)\n", bundle + 4, opened ? "opened" : "NOT opened", how);
+		if (target != NULL) CFRelease(target);
+		if (text != NULL) CFRelease(text);
+		return;
+	}
 	name = CFStringCreateWithCString(NULL, bundle, kCFStringEncodingUTF8);
 	if (name == NULL) {
 		return;

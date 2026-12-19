@@ -1,0 +1,16 @@
+# Settings test: RC_JOBS=darwin/userland/rc.jobs.ui-savant-settings
+# Boot with mdm_cc=1 (the modem and CommCenter) and oslog=Preferences,CommCenter,MobileGestaltHelper.
+# About first (General > About: IMEI, modem firmware, carrier), then Cellular; a pane that hangs keeps its
+# last picture, and the home button still leaves it. Screenshots at about 40 s, 75 s and 120 s.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch open com.apple.Preferences wait 15
+/hakios/bin/rwtouch url prefs:root=General&path=About wait 45
+/hakios/bin/rwtouch button home wait 5
+/hakios/bin/rwtouch open com.apple.Preferences wait 10
+/hakios/bin/rwtouch url prefs:root=MOBILE_DATA_SETTINGS_ID wait 45
+/bin/ps -A
+/hakios/bin/net_test waitaddr en0 30
+/bin/ps -A
