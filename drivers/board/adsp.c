@@ -2747,8 +2747,14 @@ static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr
 static const struct {
 	const char *service, *domain;
 } servreg_domains[] = {
+	/* fw/mdm/adspr.jsn: */
 	{ "tms/servreg", "msm/adsp/root_pd" },
+	{ "tms/pdr_enabled", "msm/adsp/root_pd" },
+	{ "tms/pddump_disabled", "msm/adsp/root_pd" },
+	/* fw/mdm/adspua.jsn: */
 	{ "tms/servreg", "msm/adsp/audio_pd" },
+	{ "avs/audio", "msm/adsp/audio_pd" },
+	/* the charger's (battmgr.jsn on Android; not on this root): */
 	{ "tms/servreg", "msm/adsp/charger_pd" },
 };
 static struct hakios_qrtr_port *servreg_port;
