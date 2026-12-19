@@ -475,7 +475,6 @@ run_plan(void)
 {
 	const char *name = boot_arg_str("ui_plan");
 	NSString *path, *plan;
-	unsigned number = 0;
 
 	if (name[0] == '\0') {
 		return;
@@ -488,6 +487,8 @@ run_plan(void)
 	}
 	plan_log(@"running %s", [path UTF8String]);
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		unsigned number = 0;
+
 		for (NSString *raw in [plan componentsSeparatedByString:@"\n"]) {
 			NSString *line = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 			NSArray<NSString *> *words;
