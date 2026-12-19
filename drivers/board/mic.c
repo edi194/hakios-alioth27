@@ -1057,7 +1057,8 @@ static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic
 static uint32_t adc2;                   /* boot-arg mic_adc2=1 (a test): ADC2 (and MIC BIAS2) set up as ADC1 is, its data on SWR_MIC1 */
 static uint32_t adc4;                   /* boot-arg mic_adc4=1 (a test): ADC4 (the top microphone, MIC BIAS4, DP2) up, for decimator 0 */
 static uint32_t both;                   /* boot-arg mic_both=1 (a test): both decimators up -- DEC1 from ADC1, DEC0 from ADC4 -- as Android's two-microphone path */
-static uint32_t trace;                  /* boot-arg mic_trace=1 (a test): every period's peak and mean said, the first 120 of them */
+static uint32_t trace;                  /* boot-arg mic_trace=N (a test): every period's peak and mean said, the first 120 (N 1) or all (N 2) */
+static uint32_t bias_test;              /* boot-arg mic_bias_test=1 (a test): MIC BIAS1 off and on again at 2 s and 3 s, ADC1's volume 20 and 6 at 4 s and 5 s */
 static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's analog gain, 0 to 20 (Xiaomi's path: 6; 20, the most, a test) */
 /*
  * The ADC's mode, ADC_MODE_VAL (wcd938x.c): 1 HIFI, 2 LO_HIF, 3 NORMAL, 5 LP, 9 ULP1, 0xB ULP2. The mixer
@@ -2176,7 +2177,7 @@ listen(bool for_darwin)
 				peak = a > peak ? a : peak;
 				period_peak = a > period_peak ? a : period_peak;
 			}
-			if (trace && periods < 120) {
+			if (trace && (trace > 1 || periods < 120)) {
 				say("mic: period %u: %u samples, peak %u, mean %lld, first %d %d %d %d\n", periods, got, period_peak,
 				    got ? period_sum / (int64_t)got : 0, got > 0 ? samples[0] : 0, got > 1 ? samples[1] : 0,
 				    got > 2 ? samples[2] : 0, got > 3 ? samples[3] : 0);
@@ -2239,6 +2240,22 @@ listen(bool for_darwin)
 					    rms_of(ch_squares[1], ch_samples[1]));
 					ch_squares[0] = ch_squares[1] = 0;
 					ch_samples[0] = ch_samples[1] = 0;
+				}
+			}
+			if (bias_test) {
+				/* a change of the mic bias or of the gain moves the ADC's DC as well: a transient says it got there */
+				if (seconds == 2) {
+					say("mic: the test: MIC BIAS1 off\n");
+					(void)codec_bits(WCD_ANA_MICB1, 0xc0, 0x00);
+				} else if (seconds == 3) {
+					say("mic: the test: MIC BIAS1 on\n");
+					(void)codec_bits(WCD_ANA_MICB1, 0xc0, 0x40);
+				} else if (seconds == 4) {
+					say("mic: the test: ADC1 volume 20\n");
+					(void)codec_bits(WCD_ANA_TX_CH1, 0x1f, 20);
+				} else if (seconds == 5) {
+					say("mic: the test: ADC1 volume 6\n");
+					(void)codec_bits(WCD_ANA_TX_CH1, 0x1f, 6);
 				}
 			}
 			if (scan == 1) {
@@ -2562,6 +2579,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_afe_ch", &afe_channel, sizeof(afe_channel));
 	PE_parse_boot_argn("mic_both", &both, sizeof(both));
 	PE_parse_boot_argn("mic_trace", &trace, sizeof(trace));
+	PE_parse_boot_argn("mic_bias_test", &bias_test, sizeof(bias_test));
 	decimator = decimator == 0 ? 0 : 1;
 	PE_parse_boot_argn("mic_adc", &adc_on, sizeof(adc_on));
 	PE_parse_boot_argn("mic_main", &main_timing, sizeof(main_timing));
