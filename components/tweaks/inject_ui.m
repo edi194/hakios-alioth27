@@ -22,7 +22,9 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -543,6 +545,7 @@ xpc_service_options(id self, SEL cmd, NSString *name, NSUInteger options)
 }
 
 static NSString *xpc_last;
+static void log_callers(void);
 static void (*proxy_orig_forward)(id, SEL, NSInvocation *);
 static NSMethodSignature *(*proxy_orig_signature)(id, SEL, SEL);
 
@@ -589,6 +592,21 @@ xpc_sync(id self, SEL cmd, id handler)
 	id proxy;
 
 	say("ui-xpc: synchronous reply wait on %s\n", name.UTF8String ?: "?");
+	if (pthread_main_np()) {
+		static int logged;
+
+		if (logged++ < 6) {
+			say("ui-xpc:   the wait is on the main thread\n");
+			log_callers();
+		}
+	}
+	/* The wait is in the proxy's making, before any message: a failed connection is what a
+	 * caller has to handle anyway, so the plan daemon's is failed here on purpose, with an error. */
+	if ([name isEqualToString:@"com.apple.CellularPlanDaemon.xpc"] && handler != nil) {
+		say("ui-xpc: stub for %s: no plans\n", name.UTF8String);
+		((void (^)(id))handler)([NSError errorWithDomain:@"com.hakios.ui" code:4097 userInfo:nil]);
+		return nil;
+	}
 	proxy = xpc_orig_sync(self, cmd, handler);
 	proxy_watch(proxy, name);
 	return proxy;
@@ -613,6 +631,63 @@ ui_xpc_hooks(void)
 		}
 	}
 }
+
+/* A wait on a dispatch semaphore or group is not NSXPC, so ui-xpc cannot name it. It is
+ * only logged here -- the timeout is passed on unchanged -- with the callers' images and
+ * offsets, as the modem test's stack showed TelephonyUtilities waiting on one. */
+static void
+log_callers(void)
+{
+	void *frames[12];
+	int n = backtrace(frames, 12), i;
+	char line[600];
+	size_t used = 0;
+
+	line[0] = 0;
+	for (i = 2; i < n && used < 450; i++) {
+		Dl_info info;
+
+		if (dladdr(frames[i], &info) == 0 || info.dli_fname == NULL) {
+			continue;
+		}
+		const char *slash = strrchr(info.dli_fname, '/');
+		used += snprintf(line + used, sizeof(line) - used, "%s+0x%lx ",
+		    slash != NULL ? slash + 1 : info.dli_fname,
+		    (unsigned long)((uintptr_t)frames[i] - (uintptr_t)info.dli_fbase));
+	}
+	say("ui-xpc:   callers: %s\n", line);
+}
+
+static long
+sem_wait_logged(dispatch_semaphore_t dsema, dispatch_time_t timeout)
+{
+	static int logged;
+
+	if (timeout == DISPATCH_TIME_FOREVER && pthread_main_np() && logged++ < 6) {
+		say("ui-xpc: main thread semaphore wait (only logged)\n");
+		log_callers();
+	}
+	return dispatch_semaphore_wait(dsema, timeout);
+}
+
+static long
+group_wait_logged(dispatch_group_t group, dispatch_time_t timeout)
+{
+	static int logged;
+
+	if (timeout == DISPATCH_TIME_FOREVER && pthread_main_np() && logged++ < 6) {
+		say("ui-xpc: main thread group wait (only logged)\n");
+		log_callers();
+	}
+	return dispatch_group_wait(group, timeout);
+}
+
+__attribute__((used)) static struct {
+	const void *ours, *theirs;
+} ui_wait_interpose[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)sem_wait_logged, (const void *)dispatch_semaphore_wait },
+	{ (const void *)group_wait_logged, (const void *)dispatch_group_wait },
+};
 
 __attribute__((constructor)) static void
 ui_init(void)
