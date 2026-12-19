@@ -1063,6 +1063,11 @@ static uint32_t adc_volume = 6;         /* boot-arg mic_adc_vol=N: the ADC's ana
  */
 static uint32_t adc_mode = 5;
 static uint32_t adc_rate = 1;           /* the SWR TX clock rate for that mode: 0 9.6 MHz, 1 4.8, 3 2.4, 5 1.2, 6 0.6 */
+/*
+ * TOP_CLK_CFG (0x3407), which the vendor sets from the DSP's clock notification
+ * (BOLERO_WCD_EVT_CLK_NOTIFY: bits 0x06 = (rate >> 16) << 1): 4 for 9.6 or 19.2 MHz, 2 for 4.8. 0 leaves it.
+ */
+static uint32_t top_clk;
 
 /*
  * The codec's DP1 prepare status, read only: the WCD938x prepares its ports itself (simple_ch_prep_sm
@@ -1285,6 +1290,8 @@ codec_state(void)
 		{ "DP1 PREPARESTATUS", 0x104 }, { "DP1 SAMPLECTRL1", 0x122 }, { "DP1 OFFSETCTRL1", 0x124 },
 		{ "DP1 LANECTRL", 0x128 }, { "LDORXTX INT BIAS", 0x31c5 }, { "LDORXTX INT STATUS", 0x31ca },
 		{ "INTR STATUS 0", 0x3471 }, { "INTR STATUS 1", 0x3472 }, { "INTR STATUS 2", 0x3473 },
+		{ "TOP CLK CFG", 0x3407 }, { "SWR RST EN", 0x340a }, { "CDC PATH MODE", 0x340b },
+		{ "CDC TX RST", 0x3456 }, { "CDC RST", 0x3458 }, { "CDC TX0 CTL", 0x3453 }, { "CDC TX1 CTL", 0x3454 },
 	};
 
 	step("the codec's TX registers, as they are left");
@@ -2025,8 +2032,13 @@ listen(bool for_darwin)
 			saved_lb_taken = true;
 			write_id = write_id < 14 ? write_id + 1 : 0;
 			swr_write(codec_device, 0x347f, 1, write_id);
-			say("mic: the scan: TX_MODE_DBG_EN on; LOOP_BACK_MODE and LB_IN_SEL_CTL 0 to 15, one a second (they were "
-			    "%#x %#x %#x)\n", saved_lb[0], saved_lb[1], saved_lb[2]);
+			{
+				uint8_t dbg = 0;
+
+				(void)swr_read(codec_device, 0x347f, &dbg);
+				say("mic: the scan: TX_MODE_DBG_EN on (it reads %#x); LOOP_BACK_MODE and LB_IN_SEL_CTL 0 to 15, one a "
+				    "second (they were %#x %#x %#x)\n", dbg, saved_lb[0], saved_lb[1], saved_lb[2]);
+			}
 		}
 	} else if (scan == 1) {
 		if (!put_bits(&tx_macro, "SMIC MUX1: the scan starts at SWR_MIC0", TX_DEC_MUX_CFG0, 0x0f, 1)) {
@@ -2304,6 +2316,12 @@ path_up(void)
 	if (!codec_init()) {
 		return false;
 	}
+	if (top_clk != 0) {
+		step("the codec's top clock config (the clock notification's bits)");
+		if (!codec_bits(0x3407, 0x06, top_clk & 0x06)) {
+			return false;
+		}
+	}
 	step("the DSP's stream and path");
 	if (!dsp_path_on()) {
 		return false;
@@ -2486,6 +2504,7 @@ hakios_mic_dsp_up(void)
 	PE_parse_boot_argn("mic_adc_vol", &adc_volume, sizeof(adc_volume));
 	adc_volume = adc_volume > 20 ? 20 : adc_volume;
 	PE_parse_boot_argn("mic_adc_mode", &adc_mode, sizeof(adc_mode));
+	PE_parse_boot_argn("mic_top_clk", &top_clk, sizeof(top_clk));
 	adc_mode &= 0xf;
 	switch (adc_mode) {
 	case 5:  adc_rate = 1; break;    /* LP: 4.8 MHz */
