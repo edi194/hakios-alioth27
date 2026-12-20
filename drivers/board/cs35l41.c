@@ -55,9 +55,9 @@ reset_release(void)
 	say("cs35l41: reset gpio%u as found: config %#x, level %#x; low, then high\n", reset, reset_cfg, reset_io);
 	wr(GPIO_IO(reset), 0);
 	wr(GPIO_CFG(reset), CFG_DRIVE_MA(8));           /* plain output, no pull, 8 mA */
-	wait_ms(5);
+	wait_ms(10);
 	wr(GPIO_IO(reset), 2);
-	wait_ms(50);
+	wait_ms(100);                                  /* the chip's OTP boot is shorter than this, but it NACKs for a while */
 	say("cs35l41: reset gpio%u now: config %#x, level %#x\n", reset, rd(GPIO_CFG(reset)), rd(GPIO_IO(reset)));
 }
 
@@ -238,7 +238,6 @@ addresses_and_interrupts(void)
 			say("cs35l41: address %#x answers: chip ID %#x\n", address, id);
 		}
 	}
-	interrupts_look();
 }
 
 /* The amplifiers' supplies: VA is the PM8150's SMPS4 (1.8 V: "smpa4" in RPMh's command database), VP the
@@ -503,11 +502,18 @@ se_clocks_on(void)
 		wr(gcc + board->cs35l41.se_clock + 0x04, (cmd & ~0x80000000u) | 2u);
 		spin_us(100);
 	}
-	say("cs35l41: after the votes, the SE3 RCG command is %#x (root %s); SE4's is %#x (root %s)\n",
-	    rd(gcc + board->cs35l41.se_clock + 0x04),
-	    (rd(gcc + board->cs35l41.se_clock + 0x04) & 0x80000000u) ? "off" : "on",
-	    board->touch.se_clock != 0 ? rd(gcc + board->touch.se_clock + 0x04) : 0,
-	    board->touch.se_clock != 0 && !(rd(gcc + board->touch.se_clock + 0x04) & 0x80000000u) ? "on" : "off");
+	say("cs35l41: after the votes: %#x reads %#x (SE3's bit %u: %u); SE3 RCG %#x/%#x, SE4's %#x/%#x\n",
+	    board->cs35l41.vote_register, rd(gcc + board->cs35l41.vote_register), board->cs35l41.vote[4],
+	    (rd(gcc + board->cs35l41.vote_register) >> board->cs35l41.vote[4]) & 1u,
+	    rd(gcc + board->cs35l41.se_clock), rd(gcc + board->cs35l41.se_clock + 0x04),
+	    board->touch.se_clock != 0 ? rd(gcc + board->touch.se_clock) : 0,
+	    board->touch.se_clock != 0 ? rd(gcc + board->touch.se_clock + 0x04) : 0);
+	/* the SE3 vote by itself, written and read back: the register is shared, and a write that does not
+	 * stick would leave the branch running only by what somebody else asked for */
+	wr(gcc + board->cs35l41.vote_register, rd(gcc + board->cs35l41.vote_register) | 1u << board->cs35l41.vote[4]);
+	say("cs35l41: the SE3 vote written again: %#x reads %#x; its CBCR %#x, RCG command %#x\n",
+	    board->cs35l41.vote_register, rd(gcc + board->cs35l41.vote_register), rd(gcc + board->cs35l41.se_clock),
+	    rd(gcc + board->cs35l41.se_clock + 0x04));
 	for (unsigned i = 0; i < 1000; i++) {
 		if (hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.m_ahb_clock)) &&
 		    hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.s_ahb_clock)) &&
@@ -806,6 +812,7 @@ hakios_cs35l41_probe(void)
 	wait_ms(10);
 	boost_on();
 	reset_release();
+	interrupts_look();             /* the interrupt pins as the tree wires them, before the bus is tried */
 	{
 		/* The pins' roles are the board's word (sda 119, scl 120): the SE3 group names them in no order, so
 		 * the other way round is tried too, as is a slower clock for the bus's rise time. */
@@ -830,6 +837,7 @@ hakios_cs35l41_probe(void)
 	}
 	addresses_and_interrupts();
 	/* and the real engine, if the bit-bang was not believed: its clocks, the pins to its function, I2C set up */
+	/* (the bit-bang above is the path the 16.5 port used; the engine below is only looked at now) */
 	if (se_clocks_on() && geni_map()) {
 		bool ok = fw_ok();
 
