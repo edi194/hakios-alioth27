@@ -1189,25 +1189,68 @@ fcs_start(id self, SEL selector)
  * The session state manager's runtime error, said as it is given: the interruption error and the runtime error
  * are the codes the configuration's commit ended with, and the one the application is told (-16401 there).
  */
-typedef void (*session_updated_fn)(id, SEL, int, int);
-static session_updated_fn original_session_updated;
+/*
+ * The state manager's own methods (their names are listed by state_manager_probe): the interruption
+ * error and the runtime error of a session that stops, and the one a graph that fails to start has.
+ */
+typedef void (*two_errors_fn)(id, SEL, int, int);
+static two_errors_fn original_will_stop, original_did_stop, original_running_status;
 
 static void
-session_updated(id self, SEL selector, int interruption, int runtime)
+session_will_stop(id self, SEL selector, int interruption, int runtime)
 {
-	say("hakios: cameracaptured: the session state manager: interruption error %d, runtime error %d\n", interruption, runtime);
-	original_session_updated(self, selector, interruption, runtime);
+	say("hakios: cameracaptured: the session will stop: interruption error %d, runtime error %d\n", interruption, runtime);
+	original_will_stop(self, selector, interruption, runtime);
 }
 
-typedef void (*session_updated_obj_fn)(id, SEL, id, id);
-static session_updated_obj_fn original_session_updated_obj;
+static void
+session_did_stop(id self, SEL selector, int interruption, int runtime)
+{
+	say("hakios: cameracaptured: the session did stop running: interruption error %d, runtime error %d\n", interruption, runtime);
+	original_did_stop(self, selector, interruption, runtime);
+}
 
 static void
-session_updated_obj(id self, SEL selector, id interruption, id runtime)
+session_running_status(id self, SEL selector, int status, int error)
 {
-	say("hakios: cameracaptured: the session state manager: interruption %s, runtime %s\n",
-	    object_text(interruption), object_text(runtime));
-	original_session_updated_obj(self, selector, interruption, runtime);
+	say("hakios: cameracaptured: the session running status %d, error %d\n", status, error);
+	original_running_status(self, selector, status, error);
+}
+
+/* the pipeline init chain the thumbnail pipeline is made by: which of them comes back nil */
+typedef id (*pipeline_init_fn)(id, SEL, id, id, id);
+typedef id (*pipeline_init2_fn)(id, SEL, id, id);
+static pipeline_init_fn original_sink_pipeline_init;
+static pipeline_init2_fn original_base_pipeline_init;
+
+static id
+sink_pipeline_init(id self, SEL selector, id graph, id name, id sink)
+{
+	id made = original_sink_pipeline_init(self, selector, graph, name, sink);
+
+	say("hakios: cameracaptured: -[FigCaptureSinkPipeline initWithGraph:%s name:%s sinkID:%s] = %s\n", object_text(graph),
+	    object_text(name), object_text(sink), object_text(made));
+	return made;
+}
+
+static id
+base_pipeline_init(id self, SEL selector, id graph, id name)
+{
+	id made = original_base_pipeline_init(self, selector, graph, name);
+
+	say("hakios: cameracaptured: -[FigCapturePipeline initWithGraph:%s name:%s] = %s\n", object_text(graph),
+	    object_text(name), object_text(made));
+	return made;
+}
+
+typedef BOOL (*graph_failed_fn)(id, SEL, int);
+static graph_failed_fn original_graph_failed;
+
+static BOOL
+session_graph_failed(id self, SEL selector, int error)
+{
+	say("hakios: cameracaptured: the session graph failed to start: error %d\n", error);
+	return original_graph_failed(self, selector, error);
 }
 
 /* the graph's error status: what BWGraph ended a start or a commit with, before the session makes it a code */
@@ -1272,34 +1315,34 @@ resolve_formats(id self, SEL selector, id *error)
 }
 
 /* the commit that turns format resolution's failure into the session's error status */
-typedef int (*commit_fn)(id, SEL, long long, id *);
+typedef BOOL (*commit_fn)(id, SEL, long long, id *);
 static commit_fn original_commit;
 
-static int
+static BOOL
 graph_commit_configuration(id self, SEL selector, long long configuration, id *error)
 {
-	int status;
+	BOOL committed;
 
 	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error:, before\n", configuration);
-	status = original_commit(self, selector, configuration, error);
-	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error: %d, error %s\n", configuration, status,
-	    error != NULL && *error != NULL ? error_text(*error) : "none");
-	return status;
+	committed = original_commit(self, selector, configuration, error);
+	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error: %d, error %s\n", configuration,
+	    (int)committed, error != NULL && *error != NULL ? error_text(*error) : "none");
+	return committed;
 }
 
 /* a connection's format resolution: which one has none */
-typedef int (*connection_format_fn)(id, SEL);
+typedef BOOL (*connection_format_fn)(id, SEL);
 static connection_format_fn original_resolve_connection;
 
-static int
+static BOOL
 resolve_connection(id self, SEL selector)
 {
-	int status = original_resolve_connection(self, selector);
+	BOOL resolved = original_resolve_connection(self, selector);
 
-	if (status != 0) {
-		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = %d\n", object_text(self), status);
+	if (!resolved) {
+		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
 	}
-	return status;
+	return resolved;
 }
 
 typedef id (*connection_media_fn)(id, SEL, id);
@@ -1345,17 +1388,23 @@ state_manager_probe(void)
 	}
 	free(methods);
 	{
-		Method m = class_getInstanceMethod(cls, sel_registerName("_sessionUpdatedInterruptionError:runtimeError:"));
+		struct { const char *name; const char *types; IMP hook; IMP *original; } hooks[] = {
+			{ "sessionWillStopWithInterruptionError:runtimeError:", "v@:ii", (IMP)session_will_stop, (IMP *)&original_will_stop },
+			{ "sessionSentDidStopRunningWithInterruptionError:runtimeError:", "v@:ii", (IMP)session_did_stop, (IMP *)&original_did_stop },
+			{ "sessionUpdatedRunningStatus:withError:", "v@:ii", (IMP)session_running_status, (IMP *)&original_running_status },
+			{ "sessionGraphFailedToStartWithError:", "B@:i", (IMP)session_graph_failed, (IMP *)&original_graph_failed },
+		};
 
-		if (m != NULL && types_are(m, "v@:ii")) {
-			original_session_updated = (session_updated_fn)method_setImplementation(m, (IMP)session_updated);
-			say("hakios: cameracaptured: -_sessionUpdatedInterruptionError:runtimeError: hooked\n");
-		} else if (m != NULL && types_are(m, "v@:@@" )) {
-			original_session_updated_obj = (session_updated_obj_fn)method_setImplementation(m, (IMP)session_updated_obj);
-			say("hakios: cameracaptured: -_sessionUpdatedInterruptionError:runtimeError: hooked (objects)\n");
-		} else {
-			say("hakios: cameracaptured: no -_sessionUpdatedInterruptionError:runtimeError: of a known type (%s)\n",
-			    m != NULL ? method_getTypeEncoding(m) : "none");
+		for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(hooks[i].name));
+
+			if (m != NULL && types_are(m, hooks[i].types)) {
+				*hooks[i].original = method_setImplementation(m, hooks[i].hook);
+				say("hakios: cameracaptured: -%s hooked\n", hooks[i].name);
+			} else {
+				say("hakios: cameracaptured: no -%s of type %s (%s)\n", hooks[i].name, hooks[i].types,
+				    m != NULL ? method_getTypeEncoding(m) : "none");
+			}
 		}
 	}
 }
@@ -1432,6 +1481,61 @@ free_output_like(id output, id input)
 }
 /* (an existing output is never taken now: the connect's own consumer check is not the one we can see) */
 
+/*
+ * The new output's media configuration: one of its own. An existing one cannot be
+ * given to it -- -setMediaConfiguration:forAttachedMediaKey: sets the key on the
+ * configuration it is given, and one that has a key already aborts ("Associated
+ * attached media key can only be set once", v49) -- so a fresh configuration is
+ * made with the requirements the input asks for (or the source output's) and the
+ * source's passthrough mode, and put where both lookups find it: the primary
+ * ivar and the unspecified configuration.
+ */
+static void
+give_media_configuration(id made, id source_output, id input)
+{
+	Class config_class = objc_getClass("BWNodeOutputMediaConfiguration");
+	id source_configuration = attribute_of(source_output, "primaryMediaConfiguration");
+	id requirements = attribute_of(input, "formatRequirements");
+	int passthrough = 0;
+
+	if (requirements == NULL) {
+		requirements = attribute_of(source_configuration, "formatRequirements");
+	}
+	if (config_class == NULL || source_configuration == NULL) {
+		say("hakios: cameracaptured:   no media configuration class or source configuration: left alone\n");
+		return;
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(source_configuration, sel_registerName("respondsToSelector:"),
+	    sel_registerName("passthroughMode"))) {
+		passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(source_configuration, sel_registerName("passthroughMode"));
+	}
+	for (int part = 0; part < 2; part++) {
+		id fresh = ((id (*)(id, SEL))objc_msgSend)(
+		    ((id (*)(id, SEL))objc_msgSend)((id)config_class, sel_registerName("alloc")), sel_registerName("init"));
+
+		if (fresh == NULL) {
+			continue;
+		}
+		if (requirements != NULL) {
+			((void (*)(id, SEL, id))objc_msgSend)(fresh, sel_registerName("setFormatRequirements:"), requirements);
+		}
+		((void (*)(id, SEL, int))objc_msgSend)(fresh, sel_registerName("setPassthroughMode:"), passthrough);
+		if (part == 0) {
+			Ivar ivar = class_getInstanceVariable(object_getClass(made), "_primaryMediaConfiguration");
+
+			if (ivar != NULL) {
+				object_setIvar(made, ivar, fresh);     /* (kept: fresh is never released, and the ivar does not retain) */
+			}
+		} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(made, sel_registerName("respondsToSelector:"),
+		    sel_registerName("setUnspecifiedAttachedMediaConfiguration:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(made, sel_registerName("setUnspecifiedAttachedMediaConfiguration:"), fresh);
+		}
+	}
+	say("hakios: cameracaptured:   the new output's media configurations made: requirements %s, passthrough %d; primary %s, unspecified %s\n",
+	    object_text(requirements), passthrough, object_text(attribute_of(made, "primaryMediaConfiguration")),
+	    object_text(attribute_of(made, "unspecifiedAttachedMediaConfiguration")));
+}
+
 static id
 new_output_like(id output, id input)
 {
@@ -1476,43 +1580,10 @@ new_output_like(id output, id input)
 			    configuration_type != NULL ? configuration_type : "absent");
 
 			if (configuration != NULL) {
-				/* there is no -setPrimaryMediaConfiguration: the configuration is set per attached media key, or by its ivar */
-				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(made, sel_registerName("respondsToSelector:"),
-				    sel_registerName("setMediaConfiguration:forAttachedMediaKey:"))) {
-					((void (*)(id, SEL, id, id))objc_msgSend)(made,
-					    sel_registerName("setMediaConfiguration:forAttachedMediaKey:"), configuration, (id)CFSTR(""));
-					say("hakios: cameracaptured:   the new output's media configuration for \"\" taken from output %ld: %s\n",
-					    i, object_text(attribute_of(made, "primaryMediaConfiguration")));
-				}
-				if (attribute_of(made, "primaryMediaConfiguration") == NULL) {
-					Ivar ivar = class_getInstanceVariable(object_getClass(made), "_primaryMediaConfiguration");
-
-					if (ivar != NULL) {
-						id taken = NULL;
-
-						/* (its own copy where it can be copied: resolution may write into it) */
-						if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration,
-						    sel_registerName("respondsToSelector:"), sel_registerName("copyWithZone:"))) {
-							taken = ((id (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("copy"));
-						}
-						if (taken == NULL) {
-							taken = configuration;
-							((id (*)(id, SEL))objc_msgSend)(taken, sel_registerName("retain"));
-						}
-						object_setIvar(made, ivar, taken);
-						say("hakios: cameracaptured:   the new output's primary media configuration by its ivar (%s), from output %ld: %s\n",
-						    taken != configuration ? "a copy" : "shared", i,
-						    object_text(attribute_of(made, "primaryMediaConfiguration")));
-					}
-				}
-				if (attribute_of(made, "primaryMediaConfiguration") != NULL) {
-					id media_configuration = attribute_of(made, "primaryMediaConfiguration");
-
-					say("hakios: cameracaptured:   its format requirements %s, passthrough mode %d\n",
-					    object_text(attribute_of(media_configuration, "formatRequirements")),
-					    (int)(long)((long (*)(id, SEL))objc_msgSend)(media_configuration, sel_registerName("passthroughMode")));
-					break;
-				}
+				/* (see give_media_configuration: the source's configuration cannot be
+				 * given to the new output, its attached media key is set already) */
+				give_media_configuration(made, other, input);
+				break;
 			}
 		}
 		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(made, sel_registerName("respondsToSelector:"),
@@ -2118,11 +2189,11 @@ camera_init(void)
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("commitConfigurationWithID:error:")) : NULL;
-		if (m != NULL && method_getTypeEncoding(m)[0] == 'i' && strstr(method_getTypeEncoding(m), "^@") != NULL) {
+		if (m != NULL && types_are(m, "B@:q^@")) {
 			original_commit = (commit_fn)method_setImplementation(m, (IMP)graph_commit_configuration);
 			say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:error: hooked\n");
 		} else {
-			say("hakios: cameracaptured: no BWGraph -commitConfigurationWithID:error: of type i@:q^@ (%s)\n",
+			say("hakios: cameracaptured: no BWGraph -commitConfigurationWithID:error: of type B@:q^@ (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 	}
@@ -2130,11 +2201,11 @@ camera_init(void)
 		Class cls = objc_getClass("BWNodeConnection");
 		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("resolveCommonBufferFormat")) : NULL;
 
-		if (m != NULL && types_are(m, "i@:")) {
+		if (m != NULL && types_are(m, "B@:")) {
 			original_resolve_connection = (connection_format_fn)method_setImplementation(m, (IMP)resolve_connection);
 			say("hakios: cameracaptured: BWNodeConnection -resolveCommonBufferFormat hooked\n");
 		} else {
-			say("hakios: cameracaptured: no BWNodeConnection -resolveCommonBufferFormat of type i@: (%s)\n",
+			say("hakios: cameracaptured: no BWNodeConnection -resolveCommonBufferFormat of type B@: (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("_resolveCommonVideoBufferFormatForAttachedMediaKey:")) : NULL;
@@ -2143,6 +2214,27 @@ camera_init(void)
 			say("hakios: cameracaptured: BWNodeConnection -_resolveCommonVideoBufferFormatForAttachedMediaKey: hooked\n");
 		} else {
 			say("hakios: cameracaptured: no BWNodeConnection -_resolveCommonVideoBufferFormatForAttachedMediaKey: of type @@:@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSinkPipeline");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("initWithGraph:name:sinkID:")) : NULL;
+
+		if (m != NULL && types_are(m, "@@:@@@")) {
+			original_sink_pipeline_init = (pipeline_init_fn)method_setImplementation(m, (IMP)sink_pipeline_init);
+			say("hakios: cameracaptured: FigCaptureSinkPipeline -initWithGraph:name:sinkID: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no FigCaptureSinkPipeline -initWithGraph:name:sinkID: of type @@:@@@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		cls = objc_getClass("FigCapturePipeline");
+		m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("initWithGraph:name:")) : NULL;
+		if (m != NULL && types_are(m, "@@:@@")) {
+			original_base_pipeline_init = (pipeline_init2_fn)method_setImplementation(m, (IMP)base_pipeline_init);
+			say("hakios: cameracaptured: FigCapturePipeline -initWithGraph:name: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no FigCapturePipeline -initWithGraph:name: of type @@:@@ (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 	}

@@ -121,7 +121,13 @@ desc_of(id object)
 		    ((const char *(*)(id, SEL))objc_msgSend)(described, sel_registerName("UTF8String")) : NULL;
 
 		if (text != NULL) {
-			strlcpy(buffer, text, sizeof(buffers[0]));
+			size_t n = 0;
+
+			/* (one line: a dictionary's description has newlines, and each would be a log line of its own) */
+			for (; text[n] != '\0' && n < sizeof(buffers[0]) - 1; n++) {
+				buffer[n] = text[n] == '\n' || text[n] == '\r' ? ' ' : text[n];
+			}
+			buffer[n] = '\0';
 			return buffer;
 		}
 	}
