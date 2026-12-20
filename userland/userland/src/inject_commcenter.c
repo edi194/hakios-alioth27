@@ -425,14 +425,18 @@ patch_should_boot(void)
 }
 
 static void
-cap_make_writable(uintptr_t addr)
+cap_make_writable(uintptr_t addr, int executable)
 {
 	vm_address_t page = (vm_address_t)addr & ~(vm_address_t)(vm_page_size - 1);
 	vm_address_t end = (vm_address_t)(addr + 1);
 	vm_address_t last = (end - 1) & ~(vm_address_t)(vm_page_size - 1);
+	vm_prot_t prot = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY;
+
+	if (executable) {
+		prot |= VM_PROT_EXECUTE;
+	}
 	for (vm_address_t p = page; p <= last; p += (vm_address_t)vm_page_size) {
-		kern_return_t kr = vm_protect(mach_task_self(), p, (vm_size_t)vm_page_size, FALSE,
-		    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+		kern_return_t kr = vm_protect(mach_task_self(), p, (vm_size_t)vm_page_size, FALSE, prot);
 		if (kr != KERN_SUCCESS) {
 			char b[128];
 			snprintf(b, sizeof(b), "hakios.commcenter: vm_protect(%p) failed (%d)\n",
@@ -526,7 +530,7 @@ patch_need_to_launch(void)
 			return;
 		}
 	}
-	cap_make_writable((uintptr_t)insn);
+	cap_make_writable((uintptr_t)insn, 1);
 	*insn = 0xd2800000U;            /* mov x0, #0 */
 	__sync_synchronize();
 	cap_make_executable((uintptr_t)insn);
@@ -550,8 +554,8 @@ cap_spoof_bool(const char *sym, size_t res_off, size_t flag_off, const char *nam
 	if (enable) {
 		uint8_t *res = (uint8_t *)fn + res_off;
 		uint8_t *flag = (uint8_t *)fn + flag_off;
-		cap_make_writable((uintptr_t)res);
-		cap_make_writable((uintptr_t)flag);
+		cap_make_writable((uintptr_t)res, 0);
+		cap_make_writable((uintptr_t)flag, 0);
 		*res = 1;
 		__sync_synchronize();
 		*flag = 1;

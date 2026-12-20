@@ -569,7 +569,10 @@ ui_hook(Class cls, const char *name, IMP replacement, IMP *original)
 static NSArray *(*ui_orig_specifiers)(id, SEL);
 static void (*ui_orig_setup)(id, SEL);
 static BOOL (*ui_orig_isdual)(id, SEL);
+static BOOL (*ui_orig_devdual)(id, SEL);
 static NSArray *(*ui_orig_planitems)(id, SEL);
+static NSArray *(*ui_orig_carrieritems)(id, SEL);
+static NSArray *(*ui_orig_remoteplans)(id, SEL);
 
 static NSArray *
 ui_specifiers(id self, SEL _cmd)
@@ -634,6 +637,43 @@ ui_planitems(id self, SEL _cmd)
 	return result;
 }
 
+static NSArray *
+ui_carrieritems(id self, SEL _cmd)
+{
+	static int logged;
+	NSArray *result = ui_orig_carrieritems(self, _cmd);
+
+	if (logged++ < 6) {
+		say("ui-cell: PSUICellularPlanManagerCache carrierItems %u\n", (unsigned)result.count);
+	}
+	return result;
+}
+
+static NSArray *
+ui_remoteplans(id self, SEL _cmd)
+{
+	static int logged;
+	NSArray *result = ui_orig_remoteplans(self, _cmd);
+
+	if (logged++ < 6) {
+		say("ui-cell: PSUICellularPlanManagerCache remotePlans %u\n", (unsigned)result.count);
+	}
+	return result;
+}
+
+static BOOL
+ui_devdual(id self, SEL _cmd)
+{
+	static int logged;
+	BOOL was = ui_orig_devdual != NULL ? ui_orig_devdual(self, _cmd) : NO;
+	BOOL force = boot_arg("ui_force_dualsim", 0) != 0;
+
+	if (logged++ < 6) {
+		say("ui-cell: deviceIsDualSIMCapableAndPlansExist %d%s\n", was, force ? " -> forced 1" : "");
+	}
+	return force ? YES : was;
+}
+
 static void
 ui_cellular_hooks(void)
 {
@@ -645,6 +685,7 @@ ui_cellular_hooks(void)
 		controller_done = 1;
 		ui_hook(controller, "specifiers", (IMP)ui_specifiers, (IMP *)&ui_orig_specifiers);
 		ui_hook(controller, "setUpSubscriptionContextMenusGroup:", (IMP)ui_setup, (IMP *)&ui_orig_setup);
+		ui_hook(controller, "deviceIsDualSIMCapableAndPlansExist", (IMP)ui_devdual, (IMP *)&ui_orig_devdual);
 		ui_log_methods(controller, "sim");
 		ui_log_methods(controller, "ubscription");
 	}
@@ -652,6 +693,8 @@ ui_cellular_hooks(void)
 		cache_done = 1;
 		ui_hook(cache, "isDualSimSupported", (IMP)ui_isdual, (IMP *)&ui_orig_isdual);
 		ui_hook(cache, "planItems", (IMP)ui_planitems, (IMP *)&ui_orig_planitems);
+		ui_hook(cache, "carrierItems", (IMP)ui_carrieritems, (IMP *)&ui_orig_carrieritems);
+		ui_hook(cache, "remotePlans", (IMP)ui_remoteplans, (IMP *)&ui_orig_remoteplans);
 		ui_log_methods(cache, "plan");
 		ui_log_methods(cache, "sim");
 	}
