@@ -18,6 +18,12 @@
 
 #define UBP_MAX 128u
 #define UBP_ANSWER_MS 8000u
+/* WDS Stop Network is slower than the rest: the X55 answered it with error 3 at ~8.0 s in every
+ * observed run (2026-12-20, the MMS/IMS/dual-SIM integration root), exactly at the generic deadline,
+ * and the expiry restarted the modem just before the answer arrived. Give it its own deadline. */
+#define UBP_WDS_STOP_MS 15000u
+#define UBP_SVC_WDS 0x01u
+#define UBP_WDS_STOP 0x0021u
 #define UBP_ERR_INTERNAL 3u
 #define UBP_SVC_DMS 0x02u
 #define UBP_DMS_SET_OPERATING_MODE 0x002eu
@@ -63,12 +69,15 @@ static inline int ubp_wire_busy(const struct ubp *p, uint32_t port, uint32_t txn
     }
     return 0;
 }
-/* One request the X55 left unanswered for UBP_ANSWER_MS, taken from the table: 1 and *out. */
+/* One request the X55 left unanswered past its deadline (UBP_ANSWER_MS, or UBP_WDS_STOP_MS for a WDS
+ * Stop), taken from the table: 1 and *out. */
 static inline int ubp_expired(struct ubp *p, uint32_t now_ms, struct ubp_entry *out)
 {
     for (uint32_t i = 0; i < UBP_MAX; i++) {
         struct ubp_entry *e = &p->e[i];
-        if (!e->used || now_ms - e->sent_ms < UBP_ANSWER_MS) continue;
+        if (!e->used) continue;
+        const uint32_t limit = e->service == UBP_SVC_WDS && e->message == UBP_WDS_STOP ? UBP_WDS_STOP_MS : UBP_ANSWER_MS;
+        if (now_ms - e->sent_ms < limit) continue;
         *out = *e;
         e->used = 0;
         p->expired++;
@@ -114,7 +123,6 @@ static inline uint32_t ubp_dms_mode_fix(uint32_t service, uint8_t *sdu, uint32_t
  * 0x01 connection status {1 disconnected, 0}, the response's own call-end reason (0x10) and verbose reason (0x11), and the
  * client's IP family (0x12). 0 when the response is anything else.
  */
-#define UBP_SVC_WDS 0x01u
 #define UBP_WDS_START_NETWORK 0x0020u
 #define UBP_WDS_PACKET_SERVICE_STATUS 0x0022u
 static inline const uint8_t *ubp_tlv(const uint8_t *sdu, uint32_t n, uint32_t type, uint32_t *len)
