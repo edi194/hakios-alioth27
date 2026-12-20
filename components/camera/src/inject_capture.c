@@ -1406,10 +1406,71 @@ set_image_queue_sent(id self, SEL sel, BOOL value)
 	original_set_image_queue_sent(self, sel, value);
 }
 
+/* every node of the graph and what feeds each of its inputs */
+static void
+dump_graph(id graph)
+{
+	id nodes = attribute_of(graph, "nodes");
+	long count = nodes != NULL ? ((long (*)(id, SEL))objc_msgSend)(nodes, sel_registerName("count")) : -1;
+
+	say("hakios: cameracaptured: the graph %s has %ld node(s):\n", object_text(graph), count);
+	for (long i = 0; i < count && i < 40; i++) {
+		id node = ((id (*)(id, SEL, long))objc_msgSend)(nodes, sel_registerName("objectAtIndex:"), i);
+		id inputs = attribute_of(node, "inputs");
+		long n = inputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) : 0;
+
+		say("hakios: cameracaptured:   %s %s, %ld input(s)\n", object_getClassName(node),
+		    object_text(attribute_of(node, "name")), n);
+		for (long j = 0; j < n && j < 6; j++) {
+			id in = ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), j);
+			id connection = attribute_of(in, "connection");
+			id upstream = connection != NULL ? attribute_of(connection, "output") : NULL;
+			id upstream_node = upstream != NULL ? attribute_of(upstream, "node") : NULL;
+
+			say("hakios: cameracaptured:     input %ld %s: connection %s, from %s %s\n", j,
+			    object_text(in), object_text(connection),
+			    upstream_node != NULL ? object_getClassName(upstream_node) : "-",
+			    upstream != NULL ? object_text(attribute_of(upstream, "name")) : "-");
+		}
+	}
+}
+
+/* the methods of an object's class whose names say something of interest */
+static void
+say_methods(id object)
+{
+	Class cls = object != NULL ? object_getClass(object) : Nil;
+	unsigned count = 0;
+	Method *methods;
+
+	if (cls == Nil) {
+		return;
+	}
+	methods = class_copyMethodList(cls, &count);
+	say("hakios: cameracaptured: %s, %u method(s); the ones of a queue, a sink, a node, a graph or a start:\n",
+	    class_getName(cls), count);
+	for (unsigned i = 0; i < count; i++) {
+		const char *name = sel_getName(method_getName(methods[i]));
+
+		if (strstr(name, "ueue") != NULL || strstr(name, "ink") != NULL || strstr(name, "ode") != NULL ||
+		    strstr(name, "raph") != NULL || strstr(name, "tart") != NULL || strstr(name, "prev") != NULL ||
+		    strstr(name, "Prev") != NULL) {
+			say("hakios: cameracaptured:   -%s type %s\n", name, method_getTypeEncoding(methods[i]));
+		}
+	}
+	free(methods);
+}
+
 static void
 set_upstream(id self, SEL sel, id output)
 {
+	static unsigned told;
+
 	say("hakios: cameracaptured: preview pipeline upstream output %s\n", object_text(output));
+	if (told++ < 2) {
+		say_methods(self);
+		dump_graph(attribute_of(self, "graph"));
+	}
 	original_set_upstream(self, sel, output);
 }
 
