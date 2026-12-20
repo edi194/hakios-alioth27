@@ -5161,6 +5161,15 @@ step_cc(void)
 		if (did != 0 || ev_delta != 0) {
 			quiet_ms = cc_bb_active_ms = since_reset_ms();
 		}
+		/* Every 30 s, so a log that keeps only its ends still shows how the run went: the data path,
+		 * the restart budget and the MHI event count at that moment. */
+		static uint64_t state_at;
+		if (since_reset_ms() >= state_at) {
+			say("mdm: cc: state at %llu ms: IP_HW0 %s tx=%llu rx=%llu drop=%llu, restarts %u/%u, MHI events %u\n",
+			    since_reset_ms(), iphw_open ? "open" : "closed", iphw_tx_count, iphw_rx_count, iphw_drop_count,
+			    mdm_restart_count, MDM_MAX_RESTARTS, mhi.events);
+			state_at = since_reset_ms() + 30000;
+		}
 		if (!iphw_open && data_retries < 8 && since_reset_ms() >= data_retry_ms &&
 		    cc_find_service(0x1au, &wda_node, &wda_port)) {
 			uint32_t dl_max = 0;
