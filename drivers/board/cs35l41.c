@@ -476,8 +476,10 @@ se_clocks_on(void)
 		if (hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.m_ahb_clock)) &&
 		    hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.s_ahb_clock)) &&
 		    !(rd(gcc + board->cs35l41.se_clock) & CLOCK_OFF)) {
-			say("cs35l41: the serial engine's clocks are on: %#x %#x %#x\n", rd(gcc + board->cs35l41.m_ahb_clock),
-			    rd(gcc + board->cs35l41.s_ahb_clock), rd(gcc + board->cs35l41.se_clock));
+			/* the wrapper's two core clocks (gcc-sm8250.c: halt 0x23008 and 0x23000, the same votes) */
+			say("cs35l41: the serial engine's clocks are on: m_ahb %#x s_ahb %#x se %#x; qup core 2x %#x, core %#x\n",
+			    rd(gcc + board->cs35l41.m_ahb_clock), rd(gcc + board->cs35l41.s_ahb_clock),
+			    rd(gcc + board->cs35l41.se_clock), rd(gcc + 0x23008), rd(gcc + 0x23000));
 			return true;
 		}
 		spin_us(10);
@@ -560,6 +562,29 @@ pin_function_scan(void)
 	gpio_configure(bus.sda, 0, PULL_NONE, 2, false);
 	gpio_configure(bus.scl, 0, PULL_NONE, 2, false);
 	return best;
+}
+
+/* A command of the engine that moves no data: an address only (4), a bus clear (6, the nine clocks of a
+ * stuck bus), a stop on the bus (7). Its interrupt status is said, and the engine's own state after it: a
+ * status that stays 0 with the sequencer still active is a sequencer that does not run. */
+static void
+geni_try(const char *what, uint32_t opcode)
+{
+	const struct hakios_geni_se *se = &geni.se;
+	uint32_t irq = 0;
+
+	hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, 0xffffffff);
+	hakios_geni_se_wr(se, GENI_SE_M_CMD0, opcode << 27 | 0x40u << 9);
+	for (unsigned waited = 0; waited < 20000; waited += 10) {
+		irq = hakios_geni_se_rd(se, GENI_SE_M_IRQ_STATUS);
+		if (irq != 0) {
+			break;
+		}
+		spin_us(10);
+	}
+	say("cs35l41: the I2C engine, %s: M_IRQ %#x, status %#x, IOS %#x, M_CMD0 %#x\n", what, irq,
+	    hakios_geni_se_rd(se, GENI_SE_STATUS), hakios_geni_se_rd(se, GENI_SE_IOS), hakios_geni_se_rd(se, GENI_SE_M_CMD0));
+	hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, irq);
 }
 
 /* one 32-bit register of one amplifier, read through the I2C engine (4 bytes of address, then 4 of data) */
@@ -667,6 +692,8 @@ hakios_cs35l41_probe(void)
 			say("cs35l41: gpio%u/%u given to the serial engine (function %u)\n", bus.sda, bus.scl, f);
 			if (geni_setup()) {
 				geni_dump("before the first command");
+				geni_try("an address only at 0x40", 4);
+				geni_try("a bus clear", 6);
 				(void)probe_amps_geni("through the I2C engine, ");
 				geni_dump("after it");
 				for (uint8_t address = 0x40; address <= 0x43; address++) {
