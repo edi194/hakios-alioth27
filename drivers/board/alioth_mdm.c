@@ -5266,6 +5266,7 @@ step_cc(void)
 	}
 	if (mdm_quiescing || mhi.poisoned) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+		mdm_milestone("modem lost: %s", mdm_quiescing ? "quiesce before IP_HW0" : "MHI poisoned before IP_HW0");
 		umi_bb_modem_lost();
 		return false;
 	}
@@ -5309,6 +5310,7 @@ step_cc(void)
 	}
 	if (mhi.poisoned || mdm_quiescing) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+		mdm_milestone("modem lost: %s", mdm_quiescing ? "quiesce at IP_HW0" : "MHI poisoned at IP_HW0");
 		umi_bb_modem_lost();
 		return false;
 	}
@@ -5332,6 +5334,7 @@ step_cc(void)
 	bool sat_arm_tried = false;
 	cc_bb_active_ms = quiet_ms;
 	mhi.event_budget = mdm_irq_on ? IPCR_QUEUE / 2 : 0;
+	const char *lost_reason = "loop left";
 
 	while (!mdm_quiescing) {
 		unsigned did = 0;
@@ -5355,6 +5358,7 @@ step_cc(void)
 			} else {
 				say("mdm: cc: MHI fault (%d); stopping link\n", err);
 			}
+			lost_reason = wedged ? "WDS wedge" : "MHI fault";
 			break;
 		}
 		ev_delta = mhi.events - ev_before;
@@ -5447,6 +5451,7 @@ step_cc(void)
 	thread_wakeup((event_t)&mdm_sat_req);
 	hakios_adsp_mhi_sat_notify();
 	__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+	mdm_milestone("modem lost: service loop ended (%s)", lost_reason);
 	umi_bb_modem_lost();
 	return false;
 }
