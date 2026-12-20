@@ -553,7 +553,7 @@ amps_prepare(const uint8_t *acf, uint64_t size)
 static bool
 amps_start(void)
 {
-	return amps_are_cs35l41() ? true : hakios_speaker_start();    /* the CS35L41's prepare starts the output */
+	return amps_are_cs35l41() ? hakios_cs35l41_start() : hakios_speaker_start();
 }
 
 static bool

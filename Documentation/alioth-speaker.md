@@ -162,3 +162,35 @@ Built through the queue, not tested on the phone yet:
 `run27-speaker-savant-probe29.bin` sha256 `1952128a97080c27cb6cf49a5599de08c903e0eaae7c48bc1ecd2487fea9e8fa`
 (kernel `4bee9f4a6a7ac605a15546c573b94479b95059ff4a73bfbb27a76a88e5a44c74`); cmdline
 `adsp=1 sound=3 sound_secs=4 sound_sweep=2000 sound_below=160 cs35l41=1`.
+
+## probe30: the calibration checked, the output started and stopped, IRQ1 as the chip masks it (2026-12-20)
+
+- **Calibration:** `cs35l41_cal.bin` / `cs35l41_cal_right.bin` are looked for in `fw/` and
+  `fw/cs35l41/` (4 bytes little-endian, 2000..30000 mOhm). There is no such file in the root,
+  the 16.5 tree, the DSU image or the Android firmware pull: the fallback `R=8392` is used.
+  After the write the driver reads `CAL_R`, `CAL_STATUS`, `CAL_CHECKSUM`, `CAL_R_SELECTED`
+  and `CAL_SET_STATUS`, and accepts the calibration only if `CAL_R_SELECTED == R` and
+  `CAL_CHECKSUM == R + 1`.
+- **IRQ1:** the masks are no longer cleared. The real error bits are
+  `STATUS1 & 0x800281c0` (AMP_SHORT, TEMP_ERR/WARN, BST_SHORT, BST_DCM_UVP, BST_OVP),
+  `STATUS3` bit 31 (OTP_BOOT_ERR) and the CSPL error word; the named bits are logged, the
+  other bits are status that the default masks cover.
+- **Start/stop:** loading the HALO/WMDR firmware and booting the DSP is separate from the
+  output. `hakios_cs35l41_start()` raises `GLOBAL_EN`, sends mailbox 2 and unmutes at -40 dB;
+  `hakios_cs35l41_stop()` mutes, sends mailbox 1 and clears `GLOBAL_EN`; the firmware stays
+  loaded. `hakios_cs35l41_quiesce()` mutes and clears `GLOBAL_EN` at once, without a mailbox
+  wait, for a panic.
+- **Volume:** 6 dB steps from -40 dB; the hard range is -60 dB to -12 dB. Without an explicit
+  `sound_below` the target is -12 dB when the calibration was accepted and -30 dB otherwise.
+- **Suspend/resume:** `hakios_cs35l41_suspend()/resume()` are there (resume checks chip ID and
+  OTP, and forgets the loaded firmware if they do not answer); this kernel has no sleep hook to
+  call them yet.
+
+The volume codes of the range: -12 dB `0x3d04`, -20 dB `0x3b04`, -30 dB `0x3884`, -40 dB
+`0x3604`, -60 dB `0x3104` (11-bit signed field at bits 13:3; 0 is 0 dB, `0x4cf` is mute).
+
+Built through the queue (not tested on the phone yet): `run27-speaker-savant-probe30.bin`
+sha256 `2648024ceaef74202565160e087619d7563c6844f8e6c6319d0a43f62f879439`
+(kernel `b7f3983dc2ae12ca122249fb1da0a5a0c89641286c4cd1a75e4be1c7cadb6c6d`); root/ramdisk
+`/home/build/work/ios27/root26-darwin.apfs`; cmdline
+`adsp=1 sound=3 sound_secs=4 sound_sweep=2000 sound_below=160 cs35l41=1`.

@@ -204,7 +204,8 @@ amp_update(uint8_t address, uint32_t reg, uint32_t mask, uint32_t value)
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
 static uint32_t amp_halo_xm[2], amp_cspl_xm[2], amp_halo_fw_version[2];
-static bool amp_fw_loaded[2];
+static bool amp_fw_loaded[2], amp_calibrated[2], amp_cal_ok;
+static uint32_t amp_volume = 320;       /* -40 dB at the output's start, ramped from there */
 
 static uint32_t
 amp_le32(const uint8_t *p)
@@ -325,6 +326,43 @@ amp_region(uint32_t type, uint32_t offset, uint32_t length, bool coeff, uint32_t
 }
 
 struct amp_algorithm { uint32_t id, xm, ym; };
+
+/* The per-unit speaker resistance, if the image has it: fw/ or fw/cs35l41/, 4 bytes little-endian,
+ * 2000..30000 (milliohms). Android keeps it on /mnt/vendor/persist; a kit pulls it into fw-audio. */
+static bool
+amp_calibration(unsigned which, uint32_t *resistance, const char **where)
+{
+	static const char *const dirs[] = { "fw", "fw/cs35l41" };
+	const char *name = which == 0 ? "cs35l41_cal_right.bin" : "cs35l41_cal.bin";
+
+	*resistance = 0;
+	*where = "fallback";
+	for (unsigned d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+		uint64_t size = 0;
+		const uint8_t *data = hakios_image_file(dirs[d], name, &size, NULL);
+
+		if (data == NULL) {
+			continue;
+		}
+		if (size != 4) {
+			say("cs35l41: %s/%s: %llu bytes, not the 4 of a calibration: not used\n", dirs[d], name,
+			    (unsigned long long)size);
+			return false;
+		}
+		uint32_t r = amp_le32(data);
+
+		say("cs35l41: %s/%s: R=%u\n", dirs[d], name, r);
+		if (r < 2000 || r > 30000) {
+			say("cs35l41: %s/%s: R=%u is outside 2000..30000: not used\n", dirs[d], name, r);
+			return false;
+		}
+		*resistance = r;
+		*where = dirs[d];
+		return true;
+	}
+	say("cs35l41: no %s in fw/ nor fw/cs35l41/\n", name);
+	return false;
+}
 
 /* The Rev B2 errata sequence and the boost limits the 16.5 port's board set-up writes (its OTP
  * trims are not ported yet): Xiaomi's Cirrus driver has the patch, and the limits are from the
@@ -614,11 +652,9 @@ amp_dsp_boot(unsigned which)
 	/* The speaker's resistance for the protection: no per-unit calibration file is in the image,
 	 * so the 16.5 port's fallback. (The OTP trims are not ported yet.) */
 	{
-		uint64_t cal_size = 0;
-		const char *cal_name = which == 0 ? "cs35l41_cal_right.bin" : "cs35l41_cal.bin";
-		const uint8_t *cal = hakios_image_file("fw", cal_name, &cal_size, NULL);
-		uint32_t xm = amp_cspl_xm[which], resistance = cal && cal_size == 4 ? amp_le32(cal) : 0;
-		bool unit = resistance >= 2000 && resistance <= 30000;
+		uint32_t xm = amp_cspl_xm[which], resistance = 8392;
+		const char *where = "fallback";
+		bool unit = amp_calibration(which, &resistance, &where);
 
 		if (!unit) {
 			resistance = 8392;
@@ -631,8 +667,17 @@ amp_dsp_boot(unsigned which)
 		    !write32(address, 0x00004c58, 0x3a) || !write32(address, 0x00004c5c, 0x3b)) {
 			return false;
 		}
-		say("cs35l41: %#x: %s protection calibration R=%u (%s)\n", address,
-		    unit ? "per-unit" : "fallback", resistance, unit ? cal_name : "no usable cal file in the image");
+		uint32_t cal_r = 0, cal_status = 0, cal_checksum = 0, cal_selected = 0, cal_set = 0;
+
+		(void)read32(address, xm + 7 * 4, &cal_r);
+		(void)read32(address, xm + 9 * 4, &cal_status);
+		(void)read32(address, xm + 10 * 4, &cal_checksum);
+		(void)read32(address, xm + 11 * 4, &cal_selected);
+		(void)read32(address, xm + 12 * 4, &cal_set);
+		amp_calibrated[which] = unit && cal_selected == resistance && cal_checksum == resistance + 1;
+		say("cs35l41: %#x: calibration %s (%s) R=%u; CAL_R %#x CAL_STATUS %#x CAL_CHECKSUM %#x CAL_R_SELECTED %#x CAL_SET_STATUS %#x: %s\n",
+		    address, unit ? "per-unit" : "fallback", where, resistance, cal_r, cal_status, cal_checksum,
+		    cal_selected, cal_set, amp_calibrated[which] ? "accepted" : "NOT accepted (the volume ceiling stays at -30 dB)");
 	}
 	if (!write32(address, CS35L41_DSP_BASE + 0x43140, 0) || !write32(address, CS35L41_DSP_BOOT_CTRL, 1)) {
 		return false;
@@ -674,7 +719,7 @@ amp_dsp_boot(unsigned which)
 /* The protected output started: the analog mute kept while power comes up, the DAC from the
  * protection DSP, GLOBAL_EN and the mailbox, then -20 dB and the mute released. */
 static bool
-amp_fw_start(unsigned which)
+amp_output_start(unsigned which)
 {
 	uint8_t address = hakios_board()->cs35l41.address[which];
 
@@ -695,65 +740,69 @@ amp_fw_start(unsigned which)
 	if (!amp_mailbox(address, 2, 0)) {
 		return false;
 	}
-	if (!amp_update(address, CS35L41_AMP_DIG_VOL_CTRL, 0xbfff, 0x8000u | cs35l41_volume_code(160)) ||
-	    !amp_update(address, CS35L41_AMP_OUT_MUTE, 0x10, 0)) {       /* HPF on, -20 dB, unmuted */
+	if (!amp_update(address, CS35L41_AMP_DIG_VOL_CTRL, 0x3fff, cs35l41_volume_code(320)) ||
+	    !amp_update(address, CS35L41_AMP_OUT_MUTE, 0x10, 0)) {       /* -40 dB, unmuted */
 		return false;
 	}
-	say("cs35l41: %#x: the protected output started (GLOBAL_EN 1, mailbox 2, -20 dB, unmuted)\n", address);
+	amp_volume = 320;
+	say("cs35l41: %#x: the protected output started (GLOBAL_EN 1, mailbox 2, -40 dB, unmuted)\n", address);
 	return true;
 }
 
-/* Before the tone: the interrupt status words cleared and every mask cleared, so what is read
- * after it is what the tone set. */
+/* Before the tone: the status words cleared (W1C). The masks are read, not changed: they are what
+ * the chip considers an error, and the defaults mask the unnamed status bits. */
 static void
 amp_irq_prepare(uint8_t address)
 {
+	uint32_t mask[4] = { 0 };
+
 	for (uint32_t reg = 0x00010010u; reg <= 0x0001001cu; reg += 4) {
 		(void)write32(address, reg, 0xffffffffu);
 	}
-	for (uint32_t reg = 0x00010110u; reg <= 0x0001011cu; reg += 4) {
-		(void)write32(address, reg, 0);
+	for (unsigned w = 0; w < 4; w++) {
+		(void)read32(address, 0x00010110u + 4 * w, &mask[w]);
 	}
-	say("cs35l41: %#x: the IRQ1 status words cleared (W1C) and every mask cleared, before the tone\n", address);
+	say("cs35l41: %#x: IRQ1 statuses cleared (W1C); masks left as they are: %#x %#x %#x %#x "
+	    "(the real errors: STATUS1 & 0x800281c0, STATUS3 bit 31 OTP, CSPL error)\n", address,
+	    mask[0], mask[1], mask[2], mask[3]);
 }
 
 /* ---- the sound's path: one set-up, guarded ------------------------------------------------------ */
 
-static bool amp_playback_ready;
+static bool amp_playback_ready;      /* the firmware is loaded */
+static bool amp_output_on;          /* GLOBAL_EN is on and the output is unmuted */
 
 /*
- * The whole protected path once: the Rev B2/board set-up, the HALO firmware and WMDR tuning, the DSP
- * boot, the protected output, and the IRQ1 statuses cleared. True if it is running (or was already);
- * on a failure the amplifiers are reset and it is not tried again in this set-up.
+ * The firmware once: the Rev B2/board set-up, the HALO firmware and WMDR tuning, the DSP boot. The
+ * output is not started here. On a failure the amplifiers are reset and the next playback tries it
+ * all again.
  */
 static bool
-amp_playback_setup(void)
+amp_fw_load(void)
 {
 	const struct hakios_board *board = hakios_board();
 	bool ok = true;
 
 	if (amp_playback_ready) {
-		say("cs35l41: the protection firmware and the output are already loaded; nothing done again\n");
+		say("cs35l41: prepare: the protection firmware is already loaded\n");
 		return true;
 	}
 	for (unsigned i = 0; i < 2 && ok; i++) {
 		ok = amp_board_setup(board->cs35l41.address[i]) && amp_preload(i) && amp_dsp_boot(i);
 	}
-	for (unsigned i = 0; i < 2 && ok; i++) {
-		ok = amp_fw_start(i);
-	}
 	if (!ok) {
-		say("cs35l41: the protected path did not finish; both amplifiers are reset\n");
+		say("cs35l41: the firmware did not finish; both amplifiers are reset\n");
 		reset_release();
 		wait_ms(100);
 		return false;
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		amp_fw_loaded[i] = true;
-		amp_irq_prepare(board->cs35l41.address[i]);
 	}
+	amp_cal_ok = amp_calibrated[0] && amp_calibrated[1];
 	amp_playback_ready = true;
-	say("cs35l41: the protection firmware of both amplifiers runs; the protected output is started\n");
+	say("cs35l41: the protection firmware of both amplifiers is loaded (calibration %s); the output starts at playback\n",
+	    amp_cal_ok ? "accepted: the -12 dB ceiling" : "not accepted: the -30 dB ceiling");
 	return true;
 }
 
@@ -766,36 +815,56 @@ hakios_cs35l41_prepare(void)
 	    !hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
 		return false;
 	}
-	if (amp_playback_ready) {
-		say("cs35l41: prepare: already loaded\n");
-		return true;
-	}
-	say("cs35l41: prepare: the protection firmware and the protected output, once\n");
-	return amp_playback_setup();
+	say("cs35l41: prepare: the protection firmware, once\n");
+	return amp_fw_load();
 }
 
-/* The digital volume of both, in eighths of a dB of attenuation, with the high-pass on. */
+/* The digital volume, ramped 6 dB a step: never louder than -12 dB, never quieter than -60 dB.
+ * Without an explicit sound_below: -12 dB with an accepted calibration, else -30 dB. */
 bool
 hakios_cs35l41_volume(uint32_t below)
 {
-	if (!amp_playback_ready) {
+	uint32_t given = 0, target = below;
+
+	if (!amp_playback_ready || !amp_output_on) {
 		return false;
 	}
-	if (below > CS35L41_VOLUME_MAX_ATTENUATION) {
-		below = CS35L41_VOLUME_MAX_ATTENUATION;
+	if (!PE_parse_boot_argn("sound_below", &given, sizeof(given))) {
+		target = amp_cal_ok ? 96 : 240;
 	}
-	uint32_t code = 0x8000u | cs35l41_volume_code(below);
+	if (target < 96) {
+		target = 96;
+	}
+	if (target > 480) {
+		target = 480;
+	}
+	if (target != below) {
+		say("cs35l41: the volume asked -%u.%03u dB; the safe range gives -%u.%03u dB\n", below / 8,
+		    below % 8 * 125, target / 8, target % 8 * 125);
+	}
+	while (amp_volume != target) {
+		uint32_t next = amp_volume;
 
-	for (unsigned i = 0; i < 2; i++) {
-		uint8_t address = hakios_board()->cs35l41.address[i];
-
-		if (!amp_update(address, CS35L41_AMP_DIG_VOL_CTRL, 0xbfff, code) ||
-		    !amp_update(address, CS35L41_AMP_OUT_MUTE, 0x10, 0)) {   /* a stop's mute is released here */
-			say("cs35l41: %#x: the volume or the mute did not answer\n", address);
+		if (next > target) {
+			next = next - target > 48 ? next - 48 : target;
+		} else {
+			next = target - next > 48 ? next + 48 : target;
+		}
+		for (unsigned i = 0; i < 2; i++) {
+			if (!amp_update(hakios_board()->cs35l41.address[i], CS35L41_AMP_DIG_VOL_CTRL, 0x3fff,
+			    cs35l41_volume_code(next))) {
+				say("cs35l41: %#x: the volume did not answer\n", hakios_board()->cs35l41.address[i]);
+				return false;
+			}
+		}
+		amp_volume = next;
+		wait_ms(10);
+		if (!hakios_cs35l41_healthy()) {
 			return false;
 		}
 	}
-	say("cs35l41: the digital volume of both: -%u.%03u dB (%#x)\n", below / 8, below % 8 * 125, code);
+	say("cs35l41: the digital volume of both: -%u.%03u dB (%#x)\n", target / 8, target % 8 * 125,
+	    cs35l41_volume_code(target));
 	return true;
 }
 
@@ -807,18 +876,107 @@ hakios_cs35l41_healthy(void)
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		uint8_t address = hakios_board()->cs35l41.address[i];
-		uint32_t error = 0;
+		uint32_t status = 0, error = 0;
 
-		if (!amp_cspl_xm[i] || !read32(address, amp_cspl_xm[i] + 12, &error) || error != 0) {
-			say("cs35l41: %#x: the protection error is %#x\n", address, error);
+		if (!read32(address, 0x00010090u, &status) || !amp_cspl_xm[i] ||
+		    !read32(address, amp_cspl_xm[i] + 12, &error)) {
+			return false;
+		}
+		if (status & 0x800281c0u) {
+			say("cs35l41: %#x: hardware protection: IRQ1_RAW_STATUS1=%#x, faults=%#x\n", address, status,
+			    status & 0x800281c0u);
+			return false;
+		}
+		if (error != 0) {
+			say("cs35l41: %#x: protection DSP error=%#x, IRQ1_RAW_STATUS1=%#x\n", address, error, status);
 			return false;
 		}
 	}
 	return true;
 }
 
+bool
+hakios_cs35l41_start(void)
+{
+	const struct hakios_board *board = hakios_board();
+
+	if (!amp_playback_ready) {
+		return false;
+	}
+	if (amp_output_on) {
+		say("cs35l41: start: the output is already on\n");
+		return true;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		if (!amp_output_start(i)) {
+			say("cs35l41: %#x: the output did not start\n", board->cs35l41.address[i]);
+			hakios_cs35l41_quiesce();
+			return false;
+		}
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		amp_irq_prepare(board->cs35l41.address[i]);
+	}
+	amp_output_on = true;
+	say("cs35l41: both protected outputs run; the volume ramps from -40 dB\n");
+	return true;
+}
+
 void
 hakios_cs35l41_stop(void)
+{
+	if (!amp_playback_ready || !amp_output_on) {
+		return;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = hakios_board()->cs35l41.address[i];
+
+		(void)write32(address, CS35L41_AMP_DIG_VOL_CTRL, 0x2004);
+		(void)amp_update(address, CS35L41_AMP_OUT_MUTE, 0x10, 0x10);
+	}
+	wait_ms(5);
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = hakios_board()->cs35l41.address[i];
+
+		(void)amp_mailbox(address, 1, 1);
+		(void)amp_update(address, CS35L41_PWR_CTRL1, 1, 0);
+	}
+	amp_output_on = false;
+	say("cs35l41: outputs muted, mailbox 1, GLOBAL_EN off; the protection firmware remains loaded\n");
+}
+
+void
+hakios_cs35l41_suspend(void)
+{
+	hakios_cs35l41_stop();
+}
+
+void
+hakios_cs35l41_resume(void)
+{
+	if (!amp_playback_ready) {
+		return;
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = hakios_board()->cs35l41.address[i];
+		uint32_t id = 0, status = 0;
+
+		if (!read32(address, CS35L41_DEVID_REG, &id) || id != CS35L41_CHIP_ID ||
+		    !read32(address, 0x0001001cu, &status) || !(status & 2)) {
+			say("cs35l41: resume: %#x does not answer as before (ID %#x, OTP %#x): the firmware is loaded again at the next playback\n",
+			    address, id, status);
+			amp_playback_ready = false;
+			amp_output_on = false;
+			amp_fw_loaded[0] = amp_fw_loaded[1] = false;
+			return;
+		}
+	}
+	amp_output_on = false;
+	say("cs35l41: resume: both amplifiers answer, OTP ready; the firmware stays loaded and the output starts at the next playback\n");
+}
+
+void
+hakios_cs35l41_quiesce(void)
 {
 	if (!amp_playback_ready) {
 		return;
@@ -827,14 +985,10 @@ hakios_cs35l41_stop(void)
 		uint8_t address = hakios_board()->cs35l41.address[i];
 
 		(void)amp_update(address, CS35L41_AMP_OUT_MUTE, 0x10, 0x10);
+		(void)amp_update(address, CS35L41_PWR_CTRL1, 1, 0);
 	}
-	say("cs35l41: the outputs muted; the protection firmware remains loaded\n");
-}
-
-void
-hakios_cs35l41_quiesce(void)
-{
-	hakios_cs35l41_stop();
+	amp_output_on = false;
+	say("cs35l41: outputs muted and GLOBAL_EN off at once (no mailbox wait)\n");
 }
 
 uint32_t
@@ -968,11 +1122,13 @@ hakios_cs35l41_after_tone(void)
 			say("cs35l41: after the tone, %#x: IRQ1 raw %#x %#x %#x %#x, mask %#x %#x %#x %#x (unmasked: %#x %#x %#x %#x)\n",
 			    address, raw[0], raw[1], raw[2], raw[3], mask[0], mask[1], mask[2], mask[3], raw[0] & ~mask[0],
 			    raw[1] & ~mask[1], raw[2] & ~mask[2], raw[3] & ~mask[3]);
-			/* the named bits of STATUS1 and STATUS4: what is expected after a started firmware, and the errors */
-			say("cs35l41: after the tone, %#x: named IRQ1 bits: PUP_DONE %u, OTP_BOOT_DONE %u (expected 1 1); "
-			    "errors: AMP_SHORT %u, BST_SHORT %u, BST_OVP %u, BST_DCM_UVP %u, TEMP_WARN %u, TEMP_ERR %u (all 0 = none)\n",
-			    address, raw[0] >> 24 & 1u, raw[3] >> 1 & 1u, raw[0] >> 31 & 1u, raw[0] >> 8 & 1u,
-			    raw[0] >> 6 & 1u, raw[0] >> 7 & 1u, raw[0] >> 15 & 1u, raw[0] >> 17 & 1u);
+			/* what is expected after a started firmware, and the real error bits */
+			say("cs35l41: after the tone, %#x: named IRQ1 bits: PUP_DONE %u, OTP_BOOT_DONE %u, PLL_LOCK %u "
+			    "(expected 1 1 1); faults STATUS1 & 0x800281c0 = %#x (0 = none: AMP_SHORT %u, TEMP_ERR %u, "
+			    "TEMP_WARN %u, BST_SHORT %u, BST_DCM_UVP %u, BST_OVP %u); OTP_BOOT_ERR %u; the other bits are "
+			    "status, masked by default\n", address, raw[0] >> 24 & 1u, raw[3] >> 1 & 1u, raw[2] >> 1 & 1u,
+			    raw[0] & 0x800281c0u, raw[0] >> 31 & 1u, raw[0] >> 17 & 1u, raw[0] >> 15 & 1u,
+			    raw[0] >> 8 & 1u, raw[0] >> 7 & 1u, raw[0] >> 6 & 1u, raw[2] >> 31 & 1u);
 		}
 	}
 }
@@ -1723,8 +1879,10 @@ hakios_cs35l41_probe(void)
 		uint32_t fw = 0;
 
 		if (PE_parse_boot_argn("cs35l41_fw", &fw, sizeof(fw)) && fw != 0) {
-			if (!amp_playback_setup()) {
-				say("cs35l41: the firmware path did not finish: the simple start instead\n");
+			if (!hakios_cs35l41_prepare() || !hakios_cs35l41_start()) {
+				say("cs35l41: the firmware path did not finish: a reset, then the simple start\n");
+				reset_release();
+				wait_ms(100);
 				(void)amp_start(board->cs35l41.address[0]);
 				(void)amp_start(board->cs35l41.address[1]);
 			}
