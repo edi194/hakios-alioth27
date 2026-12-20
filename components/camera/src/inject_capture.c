@@ -65,6 +65,8 @@ static void
 say(const char *format, ...) __printflike(1, 2);
 static const char *
 object_text(id object);
+static const char *
+error_text(id error);
 static void preview_path(void);
 static uintptr_t cache_slide(void);
 
@@ -1342,6 +1344,73 @@ base_pipeline_init(id self, SEL selector, id graph, id name)
 	say("hakios: cameracaptured: -[FigCapturePipeline initWithGraph:%s name:%s] = %s\n", object_text(graph),
 	    object_text(name), object_text(made));
 	return made;
+}
+
+/* every node the graph is given: the preview sink node is one of them, or it is not */
+typedef BOOL (*add_node_fn)(id, SEL, id, id *);
+static add_node_fn original_add_node;
+
+static BOOL
+add_node(id self, SEL selector, id node, id *error)
+{
+	BOOL added = original_add_node(self, selector, node, error);
+	static unsigned told;
+
+	if (told++ < 200) {
+		say("hakios: cameracaptured: graph addNode %s: %d%s%s\n", object_getClassName(node), (int)added,
+		    error != NULL && *error != NULL ? " error " : "",
+		    error != NULL && *error != NULL ? error_text(*error) : "");
+	}
+	return added;
+}
+
+/* the preview sink pipeline's state: whether it is enabled, running and told of its queue */
+static void (*original_set_preview_sink_enabled)(id, SEL, BOOL);
+static void (*original_set_preview_running)(id, SEL, BOOL);
+static void (*original_set_image_queue_sent)(id, SEL, BOOL);
+static void (*original_set_upstream)(id, SEL, id);
+
+static BOOL
+state_getter(id self, const char *name)
+{
+	SEL sel;
+
+	if (self == NULL) {
+		return NO;
+	}
+	sel = sel_registerName(name);
+	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel) ?
+	    ((BOOL (*)(id, SEL))objc_msgSend)(self, sel) : NO;
+}
+
+static void
+set_preview_sink_enabled(id self, SEL sel, BOOL value)
+{
+	say("hakios: cameracaptured: preview sink enabled set %d\n", (int)value);
+	original_set_preview_sink_enabled(self, sel, value);
+	say("hakios: cameracaptured:   now enabled %d, running %d, notified %d\n", (int)state_getter(self, "previewSinkEnabled"),
+	    (int)state_getter(self, "previewRunning"), (int)state_getter(self, "imageQueueUpdatedNotificationSent"));
+}
+
+static void
+set_preview_running(id self, SEL sel, BOOL value)
+{
+	say("hakios: cameracaptured: preview running set %d\n", (int)value);
+	original_set_preview_running(self, sel, value);
+}
+
+static void
+set_image_queue_sent(id self, SEL sel, BOOL value)
+{
+	say("hakios: cameracaptured: image queue notification sent set %d\n", (int)value);
+	original_set_image_queue_sent(self, sel, value);
+}
+
+static void
+set_upstream(id self, SEL sel, id output)
+{
+	say("hakios: cameracaptured: preview pipeline upstream output %s\n", object_text(output));
+	original_set_upstream(self, sel, output);
 }
 
 /* the operation a graph waited too long for: it traps with this, and the names are in its arguments */
@@ -2718,6 +2787,47 @@ camera_init(void)
 		}
 	}
 	state_manager_probe();
+	{
+		Class cls = objc_getClass("BWGraph");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("addNode:error:")) : NULL;
+
+		if (m != NULL && types_are(m, "B@:@^@")) {
+			original_add_node = (add_node_fn)method_setImplementation(m, (IMP)add_node);
+			say("hakios: cameracaptured: BWGraph -addNode:error: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -addNode:error: of type B@:@^@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSessionPreviewSinkPipeline");
+		struct { const char *name; IMP hook; IMP *original; } setters[] = {
+			{ "setPreviewSinkEnabled:", (IMP)set_preview_sink_enabled, (IMP *)&original_set_preview_sink_enabled },
+			{ "setPreviewRunning:", (IMP)set_preview_running, (IMP *)&original_set_preview_running },
+			{ "setImageQueueUpdatedNotificationSent:", (IMP)set_image_queue_sent, (IMP *)&original_set_image_queue_sent },
+		};
+
+		for (unsigned i = 0; i < sizeof(setters) / sizeof(setters[0]); i++) {
+			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(setters[i].name)) : NULL;
+
+			if (m != NULL && (types_are(m, "v@:B") || types_are(m, "v@:c"))) {
+				*setters[i].original = method_setImplementation(m, setters[i].hook);
+				say("hakios: cameracaptured: FigCaptureSessionPreviewSinkPipeline -%s hooked\n", setters[i].name);
+			} else {
+				say("hakios: cameracaptured: no FigCaptureSessionPreviewSinkPipeline -%s of type v@:B (%s)\n",
+				    setters[i].name, m != NULL ? method_getTypeEncoding(m) : "none");
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSinkPipeline");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("setUpstreamOutput:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_upstream = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_upstream);
+			say("hakios: cameracaptured: FigCaptureSinkPipeline -setUpstreamOutput: hooked\n");
+		}
+	}
 	{
 		Class cls = objc_getClass("BWGraph");
 		Method m = cls != NULL ? class_getInstanceMethod(cls,

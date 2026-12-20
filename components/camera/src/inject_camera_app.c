@@ -378,14 +378,14 @@ did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, lay
 	original_did_update(self, sel, slot, image_queue, rotation, size);
 }
 
-static BOOL (*original_preview_add_connection)(id, SEL, id, id *);
+static id (*original_preview_add_connection)(id, SEL, id, id *);
 
-static BOOL
+static id
 preview_add_connection(id self, SEL sel, id connection, id *error)
 {
-	BOOL added = original_preview_add_connection(self, sel, connection, error);
+	id added = original_preview_add_connection(self, sel, connection, error);
 
-	say("hakios: Camera: preview layer -addConnection: %s: %d, error %s\n", desc_of(connection), (int)added,
+	say("hakios: Camera: preview layer -addConnection: %s: %s, error %s\n", desc_of(connection), desc_of(added),
 	    error != NULL && *error != NULL ? desc_of(*error) : "none");
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("session"))) {
 		say_session_connections("after the preview layer's addConnection",
@@ -531,12 +531,12 @@ hook_layout(void)
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("addConnection:error:")) : NULL;
-		if (m != NULL && types_are(m, "B@:@@")) {
-			original_preview_add_connection = (BOOL (*)(id, SEL, id, id *))method_setImplementation(m,
+		if (m != NULL && types_are(m, "@@:@^@")) {
+			original_preview_add_connection = (id (*)(id, SEL, id, id *))method_setImplementation(m,
 			    (IMP)preview_add_connection);
 			say("hakios: Camera: %s -addConnection:error: hooked\n", class_getName(c));
 		} else {
-			say("hakios: Camera: no -addConnection:error: of type B@:@@ (%s)\n",
+			say("hakios: Camera: no -addConnection:error: of type @@:@^@ (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		c = objc_getClass("AVCaptureVideoPreviewLayer");
