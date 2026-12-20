@@ -644,6 +644,28 @@ geni_try(const char *what, uint32_t opcode)
 	hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, irq);
 }
 
+/* A command watched from the moment it is written: what the engine's lines (IOS), its interrupt status and its
+ * own status ever were over a few milliseconds. A sequencer that runs drives the lines and ends with an
+ * interrupt; one that does not leaves IOS as it was and M_IRQ at 0. */
+static void
+geni_watch(const char *what, uint32_t opcode, uint32_t params)
+{
+	const struct hakios_geni_se *se = &geni.se;
+	uint32_t ios_seen = 0, irq_seen = 0, status_seen = 0;
+
+	hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, 0xffffffff);
+	hakios_geni_se_wr(se, GENI_SE_M_CMD0, opcode << 27 | params);
+	for (unsigned i = 0; i < 4000; i++) {
+		ios_seen |= hakios_geni_se_rd(se, GENI_SE_IOS);
+		irq_seen |= hakios_geni_se_rd(se, GENI_SE_M_IRQ_STATUS);
+		status_seen |= hakios_geni_se_rd(se, GENI_SE_STATUS);
+		spin_us(1);
+	}
+	say("cs35l41: %s: over 2 ms, IOS ever %#x, M_IRQ ever %#x, status ever %#x; now status %#x, M_CMD0 %#x\n", what,
+	    ios_seen, irq_seen, status_seen, hakios_geni_se_rd(se, GENI_SE_STATUS), hakios_geni_se_rd(se, GENI_SE_M_CMD0));
+	hakios_geni_se_wr(se, GENI_SE_M_IRQ_CLEAR, irq_seen);
+}
+
 /* one 32-bit register of one amplifier, read through the I2C engine (4 bytes of address, then 4 of data) */
 static bool
 geni_read32(uint8_t address, uint32_t reg, uint32_t *value)
@@ -768,6 +790,8 @@ hakios_cs35l41_probe(void)
 				say("cs35l41: gpio%u/%u given to the serial engine (function %u)\n", bus.sda, bus.scl, f);
 				if (geni_setup()) {
 					geni_dump("before the first command");
+					geni_watch("a stop on the bus", 7, 0);
+					geni_watch("an address only at 0x40", 4, 0x40u << 9);
 					geni_try("an address only at 0x40", 4);
 					geni_try("a bus clear", 6);
 					(void)probe_amps_geni("through the I2C engine, ");
