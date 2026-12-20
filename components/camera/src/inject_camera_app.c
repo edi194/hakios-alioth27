@@ -340,14 +340,33 @@ hook_layout(void)
 typedef void (*void_fn)(id, SEL);
 static void_fn original_session_start, original_session_stop, original_session_begin, original_session_commit;
 
+/* the application's state at a session call: 0 active, 1 inactive, 2 background (UIApplicationState) */
+static int
+application_state(void)
+{
+	Class cls = objc_getClass("UIApplication");
+	id app;
+	long state = -1;
+
+	if (cls == Nil) {
+		return -1;
+	}
+	app = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("sharedApplication"));
+	if (app != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"),
+	    sel_registerName("applicationState"))) {
+		state = (long)((long (*)(id, SEL))objc_msgSend)(app, sel_registerName("applicationState"));
+	}
+	return (int)state;
+}
+
 static void
 session_start(id self, SEL sel)
 {
-	say("hakios: Camera: AVCaptureSession -startRunning (running %d)\n",
-	    (int)((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isRunning")));
+	say("hakios: Camera: AVCaptureSession -startRunning (running %d, application state %d)\n",
+	    (int)((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isRunning")), application_state());
 	original_session_start(self, sel);
-	say("hakios: Camera: AVCaptureSession -startRunning returned (running %d)\n",
-	    (int)((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isRunning")));
+	say("hakios: Camera: AVCaptureSession -startRunning returned (running %d, application state %d)\n",
+	    (int)((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isRunning")), application_state());
 }
 
 static void
