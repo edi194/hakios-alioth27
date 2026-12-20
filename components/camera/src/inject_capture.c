@@ -1343,6 +1343,26 @@ format_by_resolving(Class self, SEL selector, id requirements, BOOL print_errors
 
 	if (format == NULL) {
 		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: NIL for %s\n", object_text(requirements));
+		if (requirements != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements,
+		    sel_registerName("respondsToSelector:"), sel_registerName("objectAtIndex:"))) {
+			long count = ((long (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("count"));
+
+			for (long i = 0; i < count && i < 8; i++) {
+				id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+				id subset = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSMutableArray"), sel_registerName("array"));
+
+				for (long j = 0; j < count; j++) {
+					if (j != i) {
+						((void (*)(id, SEL, id))objc_msgSend)(subset, sel_registerName("addObject:"),
+						    ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), j));
+					}
+				}
+				id without = original_format_by_resolving(self, selector, subset, NO);
+
+				say("hakios: cameracaptured:   requirement %ld at %p: %s; without it %s\n", i, one, object_text(one),
+				    object_text(without));
+			}
+		}
 	} else if (resolve_format_told < 30) {
 		resolve_format_told++;
 		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: %s -> %s\n", object_text(requirements),
@@ -1392,10 +1412,13 @@ dump_media_configuration(const char *side, id object, id key)
 			live_format = attribute_of(properties, "liveFormat");
 		}
 	}
-	say("hakios: cameracaptured:     %s, key %s: configuration %s, requirements %s, properties %s; passthrough %d, "
-	    "driving input %d (%s), resolved format %s, resolved video format %s, live format %s\n", side, object_text(key),
-	    object_text(configuration), object_text(requirements), object_text(properties), passthrough, driving,
-	    object_text(driving_key), object_text(format), object_text(video_format), object_text(live_format));
+	say("hakios: cameracaptured:     %s, key %s: configuration %s (%p), requirements %s (%p), properties %s (%p); "
+	    "passthrough %d, driving input %d (%s), resolved format %s (%p), resolved video format %s (%p), live format %s (%p), "
+	    "format %s (%p), video format %s (%p)\n", side, object_text(key), object_text(configuration), configuration,
+	    object_text(requirements), requirements, object_text(properties), properties, passthrough, driving,
+	    object_text(driving_key), object_text(format), format, object_text(video_format), video_format,
+	    object_text(live_format), live_format, object_text(attribute_of(object, "format")), attribute_of(object, "format"),
+	    object_text(attribute_of(object, "videoFormat")), attribute_of(object, "videoFormat"));
 }
 
 static void
@@ -1439,11 +1462,10 @@ resolve_connection(id self, SEL selector)
 	BOOL resolved = original_resolve_connection(self, selector);
 
 	if (!resolved) {
-		static bool dumped;
+		static unsigned dumped;
 
 		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
-		if (!dumped) {
-			dumped = true;
+		if (dumped++ < 20) {
 			say("hakios: cameracaptured:   the dump begins\n");
 			dump_connection(self);
 			say("hakios: cameracaptured:   the dump ends\n");
