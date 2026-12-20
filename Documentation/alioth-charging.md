@@ -115,3 +115,48 @@ Recommendation: leave charging to the firmware for now. If fast charging from
 HakiOS is wanted, the project is to take the charger over completely -- stop the
 resident UEFI charger stack, run PD policy, the pump and JEITA from XNU -- rather
 than to add a PD client beside it.
+
+## What chgprobe=3 found (20 December)
+
+The PD PHY's SPMI channel is there and ours (channel 37). Its registers on the
+charger:
+
+| Register | Value | Meaning |
+| --- | --- | --- |
+| 0x40 message config | 0x01 | spec revision 1, power role sink, data role UFP |
+| 0x42 TX size | 0 | nothing sent |
+| 0x44 TX control | 0 | |
+| 0x46 enable control | 0 | **the PHY is disabled** |
+| 0x48 RX size | 0 | nothing received |
+| 0x4A RX status | 0 | |
+| 0x4B RX acknowledge | 0 | |
+| 0x4C frame filter | 0 | |
+| 0x4E BIST mode | 0 | |
+
+Type-C: sink status 0x08, source 0x00, state machine 0x23, misc 0xa9, debug
+accessory 0, legacy cable 0x06, uUSB 0. The BQ2597x answered again (VBUS 5053 mV,
+VBAT 4453 mV, IBUS/IBAT 0 mA), and APSD said **SDP** this time -- ICL max 10
+(500 mA at 50 mA a step), where the earlier look had CDP and 30 (1.5 A). QC stayed at
+5 V, and the monitor saw the charger go from terminate to fast at about 50 s.
+
+So the resident UEFI stack does not negotiate PD: the PHY is disabled and no frame
+has been through it. The port is at best classified as a computer's port, which
+holds the input limit to 500 mA.
+
+## Recommendation after it
+
+Do not enable or drive the PD PHY from HakiOS yet. The PHY being ours and disabled
+does not make a PD client safe: a half stack that acknowledges a source's
+capabilities with no charger policy behind it can make the source hard-reset, and a
+full PD contract would still have nowhere to go while the UEFI charger stack owns
+SMB5's limits, JEITA and PMIC GLINK.
+
+The cheaper and safer next question is why the port is classified SDP (500 mA) here
+and DCP in Android -- a factor of three in input current at 5 V, with no PD at all.
+A monitor run with the charger attached from cold boot, the same figures from
+Android's power supply, and the loader's USB state would say whether it is a
+boot-chain leftover (the gadget's pull-up) or a Type-C/CC difference. That is a run
+of the payloads already built (chgprobe=2 or 3), not a new driver.
+
+If fast charging from HakiOS is wanted later, it is a charger takeover, as above.
+
