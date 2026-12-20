@@ -67,6 +67,8 @@ static const char *
 object_text(id object);
 static const char *
 error_text(id error);
+static void say_class_methods(Class cls, const char *label);
+static void say_ivars(id object, const char *label);
 static void preview_path(void);
 static uintptr_t cache_slide(void);
 
@@ -1386,7 +1388,14 @@ state_getter(id self, const char *name)
 static void
 set_preview_sink_enabled(id self, SEL sel, BOOL value)
 {
+	static bool told;
+
 	say("hakios: cameracaptured: preview sink enabled set %d\n", (int)value);
+	if (!told) {
+		told = true;
+		say_class_methods(object_getClass(self), "the preview sink pipeline:");
+		say_ivars(self, "its");
+	}
 	original_set_preview_sink_enabled(self, sel, value);
 	say("hakios: cameracaptured:   now enabled %d, running %d, notified %d\n", (int)state_getter(self, "previewSinkEnabled"),
 	    (int)state_getter(self, "previewRunning"), (int)state_getter(self, "imageQueueUpdatedNotificationSent"));
@@ -1411,6 +1420,12 @@ static void
 dump_graph(id graph)
 {
 	id nodes = attribute_of(graph, "nodes");
+
+	if (nodes == NULL) {
+		Ivar ivar = class_getInstanceVariable(object_getClass(graph), "_nodes");
+
+		nodes = ivar != NULL ? object_getIvar(graph, ivar) : NULL;
+	}
 	long count = nodes != NULL ? ((long (*)(id, SEL))objc_msgSend)(nodes, sel_registerName("count")) : -1;
 
 	say("hakios: cameracaptured: the graph %s has %ld node(s):\n", object_text(graph), count);
@@ -1459,6 +1474,71 @@ say_methods(id object)
 		}
 	}
 	free(methods);
+}
+
+/* every method of a class and its superclasses, and the ivars of an object with their values */
+static void
+say_class_methods(Class cls, const char *label)
+{
+	for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(c, &count);
+
+		say("hakios: cameracaptured: %s %s, %u method(s):\n", label, class_getName(c), count);
+		for (unsigned i = 0; i < count; i++) {
+			say("hakios: cameracaptured:   -%s type %s\n", sel_getName(method_getName(methods[i])),
+			    method_getTypeEncoding(methods[i]));
+		}
+		free(methods);
+	}
+}
+
+static void
+say_ivars(id object, const char *label)
+{
+	for (Class c = object_getClass(object); c != Nil && c != class_getSuperclass(objc_getClass("NSObject"));
+	    c = class_getSuperclass(c)) {
+		unsigned count = 0;
+		Ivar *ivars = class_copyIvarList(c, &count);
+
+		say("hakios: cameracaptured: %s %s, %u ivar(s):\n", label, class_getName(c), count);
+		for (unsigned i = 0; i < count; i++) {
+			const char *name = ivar_getName(ivars[i]);
+			const char *type = ivar_getTypeEncoding(ivars[i]);
+			ptrdiff_t offset = ivar_getOffset(ivars[i]);
+
+			if (type[0] == '@') {
+				say("hakios: cameracaptured:   %s %s: %s\n", name, type, object_text(object_getIvar(object, ivars[i])));
+			} else if (type[0] == 'i' || type[0] == 'I') {
+				say("hakios: cameracaptured:   %s %s: %d\n", name, type,
+				    (int)*(int *)((char *)object + offset));
+			} else if (type[0] == 'B' || type[0] == 'c') {
+				say("hakios: cameracaptured:   %s %s: %d\n", name, type,
+				    (int)*(char *)((char *)object + offset));
+			} else if (type[0] == 'q' || type[0] == 'Q') {
+				say("hakios: cameracaptured:   %s %s: %lld\n", name, type,
+				    (long long)*(long long *)((char *)object + offset));
+			} else {
+				say("hakios: cameracaptured:   %s %s: (not read)\n", name, type);
+			}
+		}
+		free(ivars);
+	}
+}
+
+static void (*original_set_consumer)(id, SEL, id);
+
+static void
+set_consumer(id self, SEL sel, id consumer)
+{
+	static unsigned told;
+
+	if (told++ < 60) {
+		say("hakios: cameracaptured: output %s %s gets consumer %s %s\n", object_getClassName(self),
+		    object_text(attribute_of(self, "name")), consumer != NULL ? object_getClassName(consumer) : "nil",
+		    object_text(consumer));
+	}
+	original_set_consumer(self, sel, consumer);
 }
 
 static void
@@ -2857,6 +2937,18 @@ camera_init(void)
 			say("hakios: cameracaptured: BWGraph -addNode:error: hooked\n");
 		} else {
 			say("hakios: cameracaptured: no BWGraph -addNode:error: of type B@:@^@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWNodeOutput");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("setConsumer:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_consumer = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_consumer);
+			say("hakios: cameracaptured: BWNodeOutput -setConsumer: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWNodeOutput -setConsumer: of type v@:@ (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 	}
