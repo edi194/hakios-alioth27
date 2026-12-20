@@ -578,8 +578,18 @@ static NSArray *
 ui_specifiers(id self, SEL _cmd)
 {
 	static int times;
+	static int reloaded;
 	NSArray *result = ui_orig_specifiers(self, _cmd);
 
+	if (boot_arg("ui_force_dualsim", 0) != 0 && !reloaded) {
+		reloaded = 1;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if ([self respondsToSelector:sel_registerName("reloadSpecifiers")]) {
+				((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("reloadSpecifiers"));
+				say("ui-cell: reloaded the specifiers once with ui_force_dualsim=1\n");
+			}
+		});
+	}
 	if (times++ < 3) {
 		say("ui-cell: -[PSUICellularController specifiers] -> %u specifier(s)\n", (unsigned)result.count);
 		ui_log_ivars(self, "specifiers");
