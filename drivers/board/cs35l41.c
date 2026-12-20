@@ -833,9 +833,8 @@ hakios_cs35l41_probe(void)
 		if (ok) {
 			unsigned f = pin_function_scan();
 
-			say("cs35l41: the SE3 branch CBCR %#x, SE4's %#x; the wrapper's version %#x\n",
-			    rd(gcc + board->cs35l41.se_clock), rd(gcc + board->touch.se_clock),
-			    board->touch.wrapper != 0 ? rd(ml_io_map(board->touch.wrapper, 0x1000) + 0x4) : 0);
+			say("cs35l41: the SE3 branch CBCR %#x, SE4's %#x\n", rd(gcc + board->cs35l41.se_clock),
+			    rd(gcc + board->touch.se_clock));
 			if (f != 0) {
 				gpio_configure(bus.sda, f, PULL_NONE, 2, false);
 				gpio_configure(bus.scl, f, PULL_NONE, 2, false);
