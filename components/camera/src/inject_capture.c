@@ -1322,6 +1322,24 @@ session_running_status(id self, SEL selector, int status, int error)
 	original_running_status(self, selector, status, error);
 }
 
+/* the preview sink pipeline's init: the image queue sink node it is given (nil is the question) */
+typedef id (*preview_full_fn)(id, SEL, id, id, id, id, id, id, id, id, id, id, id, id, id);
+static preview_full_fn original_preview_full;
+
+static id
+preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_raw, id hue_map, id image_queue_sink,
+    id graph, id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
+{
+	say("hakios: cameracaptured: preview pipeline init: image queue sink node %s, source preview %s, stills %s\n",
+	    object_text(image_queue_sink), object_text(source_preview), object_text(stills));
+	id made = original_preview_full(self, sel, configuration, source_preview, sensor_raw, hue_map, image_queue_sink,
+	    graph, name, scheduler, device, tap, zoom, personal, stills);
+
+	say("hakios: cameracaptured:   made %s, its image queue sink node %s\n", object_text(made),
+	    object_text(attribute_of(made, "imageQueueSinkNode")));
+	return made;
+}
+
 /* the pipeline init chain the thumbnail pipeline is made by: which of them comes back nil */
 typedef id (*pipeline_init_fn)(id, SEL, id, id, id);
 typedef id (*pipeline_init2_fn)(id, SEL, id, id);
@@ -2970,6 +2988,19 @@ camera_init(void)
 				say("hakios: cameracaptured: no FigCaptureSessionPreviewSinkPipeline -%s of type v@:B (%s)\n",
 				    setters[i].name, m != NULL ? method_getTypeEncoding(m) : "none");
 			}
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCapturePreviewSinkPipeline");
+		Method m = cls != NULL ? class_getInstanceMethod(cls,
+		    sel_registerName("initWithConfiguration:sourcePreviewOutput:sourceSensorRawPreviewOutput:sourceHueMapPreviewOutput:imageQueueSinkNode:graph:name:inferenceScheduler:captureDevice:previewTapDelegate:zoomPIPOverlayDelegate:personalPhotographerCaptureDelegate:sourceStillImageOutputsByPortType:")) : NULL;
+
+		if (m != NULL && types_are(m, "@@:@@@@@@@@@@@@@")) {
+			original_preview_full = (preview_full_fn)method_setImplementation(m, (IMP)preview_full);
+			say("hakios: cameracaptured: FigCapturePreviewSinkPipeline init (with image queue sink node) hooked\n");
+		} else {
+			say("hakios: cameracaptured: no FigCapturePreviewSinkPipeline init of 13 objects (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 	}
 	{

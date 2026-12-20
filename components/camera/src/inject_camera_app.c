@@ -367,6 +367,21 @@ add_connection(id self, SEL sel, id connection)
 }
 
 /* the layer's image queue, when the session gives it one: the slot and the queue are what fills its contents */
+/* the slot the image queue is in: 0 or an odd value would say there is none */
+static unsigned (*original_image_queue_slot)(id, SEL);
+
+static unsigned
+image_queue_slot(id self, SEL sel)
+{
+	unsigned slot = original_image_queue_slot(self, sel);
+	static unsigned told;
+
+	if (told++ < 12) {
+		say("hakios: Camera: preview layer %s imageQueueSlot = %u\n", object_getClassName(self), slot);
+	}
+	return slot;
+}
+
 typedef struct { double width, height; } layer_size;
 static void (*original_did_update)(id, SEL, unsigned, id, double, layer_size);
 
@@ -425,7 +440,9 @@ set_session(id self, SEL sel, id session)
 		for (unsigned i = 0; i < count; i++) {
 			const char *name = sel_getName(method_getName(methods[i]));
 
-			if (strstr(name, "onnection") != NULL || strstr(name, "ession") != NULL || strstr(name, "ontents") != NULL) {
+			if (strstr(name, "onnection") != NULL || strstr(name, "ession") != NULL || strstr(name, "ontents") != NULL ||
+			    strstr(name, "ueue") != NULL || strstr(name, "ink") != NULL || strstr(name, "ode") != NULL ||
+			    strstr(name, "revie") != NULL) {
 				say("hakios: Camera:   -%s type %s\n", name, method_getTypeEncoding(methods[i]));
 			}
 		}
@@ -519,6 +536,13 @@ hook_layout(void)
 		c = objc_getClass("AVSpatialOverCaptureVideoPreviewLayer");
 		if (c == Nil) {
 			c = objc_getClass("AVCaptureVideoPreviewLayer");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("imageQueueSlot")) : NULL;
+		if (m != NULL && types_are(m, "I@:")) {
+			original_image_queue_slot = (unsigned (*)(id, SEL))method_setImplementation(m, (IMP)image_queue_slot);
+			say("hakios: %s -imageQueueSlot hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -imageQueueSlot of type I@: (%s)\n", m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = c != Nil ? class_getInstanceMethod(c,
 		    sel_registerName("didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:")) : NULL;
