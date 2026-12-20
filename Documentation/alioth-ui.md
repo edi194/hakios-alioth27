@@ -238,3 +238,40 @@ root26-ui-savant-settings-r4b.apfs
 1a22e7c87fdfcffa540a527b9ab43635e42ef7f654c78dfd77b8b66067ab9e36, kernel
 356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4. Test 130 s,
 screenshots 60/90/115.
+
+## 2026-12-20: cellular10d -- dual SIM in the UI (closed)
+
+cellular10d (fe42da1f..., root r4b, 130 s) shows the dual-SIM Cellular page:
+Cellular Data -> Primary, Default Voice Line -> Primary, and SIMs with Primary
+(+48 453 109 744) On and Travel On (the second line, Play).
+
+Preferences[325] logs "setUpCellularListGroup: showing dual sim cellular plans
+list group" (9415), a Regular plan item with selected/activeData/defaultVoice
+and carrier Orange (9419), and a plan item with activeData 0, defaultVoice 0 and
+carrier Play (9422), then "setUpDefaultVoiceGroup",
+"setUpCellularDataOptionsGroup" and "plan items count is non-zero; continuing
+with normal specifier layout".
+
+The difference from 10c is ui_stub_cpd=0: the real CellularPlanDaemon answered
+("ui-xpc: the plan daemon is not stubbed", 6763) and gave two plan items. The
+ui_force_dualsim hook did not run (ui-cell still only says the classes were not
+loaded before the dumps), so the dual layout came from the real plan data, not
+from the force.
+
+The Wallet alert was gone, the plan ran from wait 30, and the Cellular row tap
+opened the page. 0 CommCenter/MAD crashes (PID 41), phase 2 4000 ms after phase
+1, no WDS wedge. Two PMX55 HARD resets remain with the frozen modem v3 kernel
+(356d0326); the integration should use modem v5 e44d1754.
+
+## Final state of the UI thread (2026-12-20)
+
+- About opens and draws (3u); Cellular is dual SIM in the UI (10d), Primary and
+  Travel from the real plan daemon.
+- MAD fc9717fc: the activation state is read by type, no "iPhone is not
+  Activated" alert.
+- CommCenter: needToLaunchSetUpeSIM answered NO; the SIM toolkit handler is
+  stubbed; the patched page is restored to RX after the write (the SIGBUS).
+- The joint job unlocks, touches the Wallet alert away, taps the Cellular row,
+  and opens About by URL; the plan dumps after 30 s, scrolls, and dumps About.
+- Use modem v5 (e44d1754) with this UI in the integration; v3 still hard-resets
+  the modem.
