@@ -1580,6 +1580,9 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	say_when("the tone begins");
 	ok = play(seconds * 1000, level >= 3);
 	say_when("the tone has ended");
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		hakios_cs35l41_after_tone();   /* what the amplifiers latched of it */
+	}
 	space_faults();
 out:
 	if (acf != NULL) {

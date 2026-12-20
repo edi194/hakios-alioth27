@@ -158,6 +158,7 @@ read32(uint8_t address, uint32_t reg, uint32_t *value)
 #define CS35L41_PWR_CTRL2        0x00002018u
 #define CS35L41_IRQ1_STATUS1     0x00010010u
 #define CS35L41_AMP_DIG_VOL_CTRL 0x00006000u
+#define CS35L41_AMP_OUT_MUTE    0x00002024u
 #define CS35L41_PUP_DONE         0x01000000u
 
 /* one 32-bit register of one amplifier written (4 bytes of address, then 4 of data) */
@@ -221,10 +222,57 @@ amp_start(uint8_t address)
 	say("cs35l41: %#x: IRQ1_STATUS1 %#x: the amplifier %s\n", address, status,
 	    (status & CS35L41_PUP_DONE) ? "IS UP (PUP_DONE)" : "did not come up in 100 ms");
 	if (status & CS35L41_PUP_DONE) {
+		uint32_t pwr1 = 0, pwr2 = 0, mute = 0, vol = 0, fmt = 0, pll = 0, dac = 0, irq = 0;
+
 		(void)write32(address, CS35L41_IRQ1_STATUS1, CS35L41_PUP_DONE);         /* cleared */
 		(void)write32(address, CS35L41_AMP_DIG_VOL_CTRL, 0x8000);               /* 0 dB, the chip's own default */
+		(void)read32(address, CS35L41_PWR_CTRL1, &pwr1);
+		(void)read32(address, CS35L41_PWR_CTRL2, &pwr2);
+		(void)read32(address, CS35L41_AMP_OUT_MUTE, &mute);
+		(void)read32(address, CS35L41_AMP_DIG_VOL_CTRL, &vol);
+		(void)read32(address, CS35L41_SP_FORMAT, &fmt);
+		(void)read32(address, CS35L41_PLL_CLK_CTRL, &pll);
+		(void)read32(address, CS35L41_DAC_PCM1_SRC, &dac);
+		(void)read32(address, CS35L41_IRQ1_STATUS1, &irq);
+		say("cs35l41: %#x after PUP: PWR_CTRL1 %#x, PWR_CTRL2 %#x, OUT_MUTE %#x, VOL %#x, SP_FORMAT %#x, PLL %#x, DAC_SRC %#x, IRQ1 %#x\n",
+		    address, pwr1, pwr2, mute, vol, fmt, pll, dac, irq);
+		if (mute & 1u) {
+			(void)write32(address, CS35L41_AMP_OUT_MUTE, mute & ~1u);
+			(void)read32(address, CS35L41_AMP_OUT_MUTE, &mute);
+			say("cs35l41: %#x: the output unmuted: OUT_MUTE %#x\n", address, mute);
+		}
 	}
 	return (status & CS35L41_PUP_DONE) != 0;
+}
+
+/* After the tone: what the amplifiers latch of it -- the PLL, clock and data errors show in IRQ1's words. */
+void
+hakios_cs35l41_after_tone(void)
+{
+	const struct hakios_board *board = hakios_board();
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("cs35l41", &on, sizeof(on)) || on == 0 || !hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		return;
+	}
+	bus.sda = board->cs35l41.sda;
+	bus.scl = board->cs35l41.scl;
+	bus.careful = true;
+	for (unsigned i = 0; i < 2; i++) {
+		uint8_t address = board->cs35l41.address[i];
+		uint32_t s1 = 0, s2 = 0, s3 = 0, s4 = 0, mute = 0, vol = 0;
+
+		if (!read32(address, CS35L41_IRQ1_STATUS1, &s1)) {
+			say("cs35l41: after the tone, %#x does not answer\n", address);
+			continue;
+		}
+		(void)read32(address, 0x00010014u, &s2);
+		(void)read32(address, 0x00010018u, &s3);
+		(void)read32(address, 0x0001001cu, &s4);
+		(void)read32(address, CS35L41_AMP_OUT_MUTE, &mute);
+		(void)read32(address, CS35L41_AMP_DIG_VOL_CTRL, &vol);
+		say("cs35l41: after the tone, %#x: IRQ1 %#x %#x %#x %#x, OUT_MUTE %#x, VOL %#x\n", address, s1, s2, s3, s4, mute, vol);
+	}
 }
 
 #define CS35L41_OTP_STATUS     0x0001001cu     /* bit 1: the OTP boot is done (the 16.5 driver waits on it) */

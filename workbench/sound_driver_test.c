@@ -205,6 +205,7 @@ void hakios_speaker_stop(void) { speaker_stops++; }
 void hakios_speaker_quiesce(void) { }
 uint32_t hakios_speaker_monitor(bool tell __unused) { return 0; }
 void hakios_cs35l41_probe(void) { }        /* the CS35L41 amplifiers' probe after the MI2S start (board/cs35l41.c) */
+void hakios_cs35l41_after_tone(void) { }   /* ... and what they latched of the tone */
 void hakios_guard_configure(bool hpf __unused, uint32_t gain __unused) { }
 /* the level the guard was last told; a period in the guard can be held there until the guard is told it is silent */
 static volatile uint32_t guard_attenuation;
