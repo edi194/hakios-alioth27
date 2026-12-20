@@ -212,13 +212,14 @@ static uint8_t bb_wds_bind_sub[14] = {
 static uint32_t bb_last_host_sub = 1;
 // One WDS Start Network to the X55 at a time: its WDS blocks on the first start (no answer at all) and answers the ones
 // behind it "device not ready" (0x1a); several in flight ended with the modem resetting. Starts of other clients wait
-// here, in order, until the one in flight is answered (or a Stop on its port is). After 30 s without an answer the
-// waiting ones are answered here instead of sent. wds_serial=0 turns it off.
+// here, in order, until the one in flight is answered (or a Stop on its port is). After 15 s without an answer the
+// gate is given up and the waiting ones are answered here instead of sent (a Start timeout never restarts the
+// modem). wds_serial=0 turns it off.
 #define BB_WDS_HELD 8u
 #define BB_WDS_HELD_BYTES 192u
-#define BB_WDS_START_MS 30000u
-#define BB_WDS_STOP_MS 10000u    /* a Stop without an answer this long is a wedge (measured: 4.6 s with error 3) */
-#define BB_WDS_START_WEDGE_MS 10000u /* and a Start without an answer this long (measured: 6.0 and 6.2 s with error 3) */
+#define BB_WDS_START_MS 15000u
+#define BB_WDS_STOP_MS 10000u    /* a Stop without an answer this long is a wedge, and the modem is restarted
+                                 * (measured: the X55 answered in 4.6 s with error 3, once even in 1 s) */
 #define BB_WDS_WEDGE_MS 1000u
 struct bb_wds_held_entry { uint8_t used, channel; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
 static struct bb_wds_held_entry bb_wds_held[BB_WDS_HELD];
@@ -868,11 +869,16 @@ bb_wds_start_hold(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 static void
 bb_wds_start_release(uint32_t port, uint16_t txn, const char *why)
 {
-  if (!bb_wds_start_busy || port != bb_wds_start_port || (txn && txn != bb_wds_start_txn))
+  if (!bb_wds_start_busy)
+    return;
+  // A Start answer is identified by its transaction id (the port it comes back on can differ: the client
+  // was seen reallocated under a pending Start); a Stop answer has no txn here and matches the port.
+  if (txn ? txn != bb_wds_start_txn : port != bb_wds_start_port)
     return;
   static uint32_t said;
   if (said++ < 16)
-    BB_LOG("WDS start gate: txn %u %s after %u ms\n", bb_wds_start_txn, why, bb_now_ms() - bb_wds_start_at);
+    BB_LOG("WDS start gate: txn %u %s after %u ms%s\n", bb_wds_start_txn, why, bb_now_ms() - bb_wds_start_at,
+           port != bb_wds_start_port ? " (on another port)" : "");
   bb_wds_start_busy = false;
   bb_wds_start_go = true;
 }
@@ -3425,16 +3431,13 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
       }
     }
   }
-  // A Start the X55 leaves unanswered for 10 s (a healthy one takes milliseconds) is a wedge too: the modem
-  // was seen dying about 8 s after such a Start. 5 s was too short: the X55 answered at 6.0 and 6.2 s (error 3).
-  if (bb_wds_wedged_at == 0 && bb_wds_start_busy && bb_now_ms() - bb_wds_start_at >= BB_WDS_START_WEDGE_MS) {
-    bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
-    BB_LOG("WDS wedged: the Start txn %u of port 0x%x has no answer in %u ms; the modem is restarted in %u ms\n",
-           bb_wds_start_txn, bb_wds_start_port, BB_WDS_START_WEDGE_MS, BB_WDS_WEDGE_MS);
-  }
+  // A Start the X55 leaves unanswered is NOT a reason to restart the modem: in every observed case the X55
+  // answered 4.6-8 s late (error 3), and one restart in cellular10 was declared while the answer to that very
+  // txn had already arrived. After BB_WDS_START_MS the gate is given up instead: the waiting starts are
+  // answered here so the host's own retry decides. A Stop with no answer still restarts (below).
   if (bb_wds_start_busy && bb_now_ms() - bb_wds_start_at >= BB_WDS_START_MS) {
-    // The X55 never answered the start in flight: do not hand it another one (it is what ended in the modem
-    // resetting); answer the waiting ones here so the host's own retry can decide.
+    // The X55 never answered the start in flight: do not hand it another one yet; answer the waiting
+    // ones here so the host's own retry can decide. No modem restart follows from this.
     BB_LOG("WDS start gate: no answer in %u ms; %u waiting starts answered here, not sent\n", BB_WDS_START_MS, bb_wds_held_count);
     bb_wds_start_busy = false;
     bb_wds_start_go = false;
