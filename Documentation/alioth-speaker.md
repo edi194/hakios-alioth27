@@ -4,26 +4,26 @@ The speaker half of alioth's audio, on branch `speaker-savant` from `80f1b890`. 
 half (WCD938x, SoundWire, AFE capture) is another agent's work on `audio-research`; this document
 does not repeat it. The full phone picture is `Documentation/alioth-audio.md` on that branch.
 
-## Status (2026-12-19)
+## Status (2026-12-20, final for this branch)
 
-- alioth's two speaker amplifiers are Cirrus CS35L41 (rev B2), at I2C addresses 0x40 (left /
-  "RCV", frame slot 0) and 0x41 (right / "SPK", slot 1), sharing reset GPIO114, with interrupts
-  GPIO113 and GPIO112.
-- The 27.2 tree has no CS35L41 driver: `drivers/board/speaker.c` is the Awinic AW88261 one.
-- The 16.5 port for the same phone has a working driver: I2C, OTP trims, HALO protection
-  firmware, WMDR tuning, DSP boot, health and volume. It is the reference for the port.
-- On this branch: `include/board/cs35l41.h` (the chip's constants and the volume encoding) and
-  `workbench/cs35l41_test.c` (1637 checks of the encoding, 0 failed).
-- On the phone, probe payloads of `speaker-savant` (each 110 s):
-  - **probe6**: no panic; PM8150 SMPS4 (`smpa4`) voted at 1800 mV through RPMh: "RPMh said done".
-    The amplifiers still NACK their address (0x40 to 0x43), with external pull-ups working and
-    the interrupt lines high once pulled up.
-  - **probe7**: all four bit-bang combinations NACK too: the two lines each way round (SDA
-    GPIO119/SCL GPIO120 and the reverse), each at 100 kHz and 25 kHz. So it is not the lines'
-    order or the bit-bang's speed.
-  - **probe8**: the real I2C engine of QUP SE3 instead of the bit-bang: its GCC clocks voted on,
-    the rate generator at the crystal, GPIO119/120 to function qup3, GENI I2C at 100 kHz
-    (`board/geni_i2c.h`), then the chip IDs and the strap addresses through it.
+- alioth's two speaker amplifiers are Cirrus CS35L41 (rev B2), at I2C addresses `0x40` (left /
+  "RCV") and `0x41` (right / "SPK"), sharing reset GPIO114, with interrupts GPIO113 and
+  GPIO112; the bus is bit-banged on GPIO119 (SDA) and GPIO120 (SCL).
+- The HALO v3 protection firmware and the WMDR tuning are loaded from `/fw` of the root
+  (`root26-darwin.apfs`), the protection DSP is booted, and the protected output plays:
+  **the speakers work**. Probe28 (0 dB) was confirmed by ear, and probe30's ramp
+  -40 dB -> -20 dB was confirmed by the user as audible and good.
+- The sound path is `board/sound.c`: MI2S port `0x1004` (tertiary MI2S RX), bit clock
+  `0x104` at 1.536 MHz, 16-bit stereo at 48 kHz, GPIO133/135/137. The CS35L41 set-up is called
+  once (firmware) and the output is started and stopped for each playback through
+  `hakios_cs35l41_*()`.
+- The per-unit calibration `cs35l41_cal*.bin` is not in the image (it lives on Android's
+  persist partition): the fallback `R=8392` is used, `CAL_R_SELECTED` is not set by the
+  firmware, and the default ceiling stays -30 dB unless `sound_below` is explicit.
+- Not done: the Darwin / `AVAudioPlayer` path has no test; the OTP trims of the 16.5 port are
+  not ported; suspend/resume is an API without a sleep hook in this kernel.
+- The branch's code is in `drivers/board/cs35l41.c`, `drivers/board/sound.c` and
+  `include/board/audio.h`; the final HEAD is the commit that carries this document.
 
 ## Hardware
 
@@ -41,7 +41,8 @@ ADSP -- TERT MI2S RX (AFE port 0x1004, clock 0x104)
 
 The register protocol is 32-bit big-endian address then data. Register 0 reads
 `0x00035a40` (chip ID), register 4 reads `0xb2` (rev B2). Digital volume is `0x6000`, an
-11-bit attenuation field in eighths of a dB, 0 dB at code 2048, at most 816 (-102 dB).
+11-bit signed field at bits 13:3 in eighths of a dB: 0 is 0 dB, negative values attenuate,
+`0x4cf` is mute, and the largest attenuation that is a level is 816 (-102 dB).
 
 The amplifiers' supplies are PM8150 S4A (1.8 V, VA) and VPH_PWR (VP), always-on rails of the
 phone; PM8150B GPIO5 (`vdd_boost_vreg`) is the haptics' boost, not theirs (mainline alioth's
@@ -49,7 +50,7 @@ CS35L41 uses no GPIO for power). After a reset the chip NACKs for about 100 ms w
 boots: the probe keeps asking for 300 ms, then waits for bit 1 of `0x1001c` (OTP boot done), as
 Linux's `cs35l41` driver and the 16.5 port do, before it reads the chip ID.
 
-## What the driver needs
+## What the driver needed (history, before probe28)
 
 1. **A board schema.** `speaker-cs35l41 { }`: `sda`, `scl`, `reset`, `addresses` (slot 0
    first), `interrupts`, plus the sound pins already used by the MI2S profile. A feature bit
@@ -68,7 +69,7 @@ Linux's `cs35l41` driver and the 16.5 port do, before it reads the chip ID.
    already has the MI2S profile (port 0x1004) from the audio branch; the amplifier is the
    missing half.
 
-## Order
+## Order as planned (history)
 
 1. Probe only: reset pulse, chip ID and revision at 0x40/0x41, nothing else. Boot arg
    `cs35l41_probe=1`; the host model answers the IDs and fails one of them.
@@ -87,16 +88,21 @@ and a firmware blob made of a valid WMFW header and one memory record.
 
 Phone (the main agent only): first the probe payload, then firmware, then a quiet tone. Each run
 70-110 s, stop and reboot at once. Success at the probe: both chips answer `0x00035a40` /
-`0xb2`; at the tone: the protection error word stays 0 and the tone is audible at -40 dB.
+`0xb2`; at the tone: the protection error word stays 0 and the tone is audible. Probe28
+(0 dB) and probe30 (the -40 -> -20 dB ramp) were confirmed by ear; probe29 was built but not
+tested separately.
 
-## Risks
+## What remains
 
-- The reset/power sequence: the CS35L41 nodes in alioth's tree name no supplies, so the rails
-  are whatever the boot chain left. Read-only probes first.
-- The I2C timing the 16.5 port documents (misframed reads on the old timing).
-- The calibration files are not in the handoff firmware.
+- **Per-unit calibration:** `cs35l41_cal.bin` / `cs35l41_cal_right.bin` are not in the image
+  (only on Android's persist). The fallback `R=8392` is not per-unit, and on probe30
+  `CAL_R_SELECTED` read 0: the default ceiling is -30 dB unless `sound_below` is explicit.
+  Put a 4-byte little-endian value (2000..30000) in `/fw` or `/fw/cs35l41` and the driver uses it.
+- **OTP trims:** the 16.5 port's OTP trim tables are not ported; the chip runs untrimmed.
+- **Darwin / AVAudioPlayer:** no test. The DSU has only haptic WAVs and the repo has no
+  `AVAudioPlayer` harness; the kernel path (`sound=3`) is what was tested.
+- **suspend/resume:** implemented in the driver, but this kernel has no sleep hook to call it.
 - The protection firmware and coefficients are Cirrus's, not ours: private, never committed.
-- The MI2S half must be integrated from `audio-research` before the amplifier can be heard.
 
 ## probe28: the protection firmware, and the first sound (2026-12-20)
 
@@ -189,8 +195,19 @@ Built through the queue, not tested on the phone yet:
 The volume codes of the range: -12 dB `0x3d04`, -20 dB `0x3b04`, -30 dB `0x3884`, -40 dB
 `0x3604`, -60 dB `0x3104` (11-bit signed field at bits 13:3; 0 is 0 dB, `0x4cf` is mute).
 
-Built through the queue (not tested on the phone yet): `run27-speaker-savant-probe30.bin`
-sha256 `2648024ceaef74202565160e087619d7563c6844f8e6c6319d0a43f62f879439`
+Tested on the phone (110 s; log
+`C:\Users\misia\AppData\Local\Temp\opencode\audio-test\logdump-speaker-probe30.bin`): the user
+heard the ramp from -40 dB to -20 dB and judged it good. The log has: masks
+`0xffffffff 0xffffffff 0xffff87ff 0xfeffffff`; calibration fallback `R=8392`,
+`CAL_R 0x20c8 CAL_STATUS 0x1 CAL_CHECKSUM 0x20c9 CAL_R_SELECTED 0 CAL_SET_STATUS 0: NOT accepted`;
+`the protected output started (... -40 dB, unmuted)` and `the digital volume of both:
+-20.000 dB (0x3b04)`; the tone from 19:46:55.7 to 19:46:59.8 UTC; after it `HALO heartbeat 6497 /
+6493`, `CSPL state 0`, `protection error 0`, `PUP_DONE 1 OTP_BOOT_DONE 1 PLL_LOCK 1`,
+`faults STATUS1 & 0x800281c0 = 0`, `OTP_BOOT_ERR 0`, `VOL 0x3b04`, `PWR_CTRL2 0x3321`,
+`AMP_GAIN 0x253`; then `outputs muted, mailbox 1, GLOBAL_EN off`.
+
+Payload: `run27-speaker-savant-probe30.bin` sha256
+`2648024ceaef74202565160e087619d7563c6844f8e6c6319d0a43f62f879439`
 (kernel `b7f3983dc2ae12ca122249fb1da0a5a0c89641286c4cd1a75e4be1c7cadb6c6d`); root/ramdisk
 `/home/build/work/ios27/root26-darwin.apfs`; cmdline
 `adsp=1 sound=3 sound_secs=4 sound_sweep=2000 sound_below=160 cs35l41=1`.
