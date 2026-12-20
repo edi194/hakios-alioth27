@@ -34,7 +34,7 @@ typedef struct { double x, y, w, h; } rect;
 static void
 say(const char *format, ...)
 {
-	char line[300];
+	char line[1024];
 	va_list ap;
 	int fd, n;
 
@@ -102,11 +102,37 @@ text_of(id object)
 	return buffer;
 }
 
+/* any object as a line, by its -description (a dictionary, an array, an error's user info) */
+static const char *
+desc_of(id object)
+{
+	static char buffers[4][800];
+	static unsigned n;
+	char *buffer = buffers[n++ % 4];
+	SEL description_sel = sel_registerName("description");
+
+	if (object == nil) {
+		return "nil";
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), description_sel)) {
+		id described = ((id (*)(id, SEL))objc_msgSend)(object, description_sel);
+		const char *text = described != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(described,
+		    sel_registerName("respondsToSelector:"), sel_registerName("UTF8String")) ?
+		    ((const char *(*)(id, SEL))objc_msgSend)(described, sel_registerName("UTF8String")) : NULL;
+
+		if (text != NULL) {
+			strlcpy(buffer, text, sizeof(buffers[0]));
+			return buffer;
+		}
+	}
+	return text_of(object);
+}
+
 /* an NSError as a line: domain, code, description and its user info */
 static const char *
 error_text(id error)
 {
-	static char buffers[2][400];
+	static char buffers[2][900];
 	static unsigned n;
 	char *buffer = buffers[n++ % 2];
 	SEL domain_sel = sel_registerName("domain"), code_sel = sel_registerName("code");
@@ -123,7 +149,8 @@ error_text(id error)
 		description = ((id (*)(id, SEL))objc_msgSend)(error, description_sel);
 		info = ((id (*)(id, SEL))objc_msgSend)(error, info_sel);
 	}
-	snprintf(buffer, sizeof(buffers[0]), "%s %lld (%s) %.250s", text_of(domain), code, text_of(description), text_of(info));
+	snprintf(buffer, sizeof(buffers[0]), "%s %lld (%s) user info %s", text_of(domain), code, desc_of(description),
+	    desc_of(info));
 	return buffer;
 }
 
@@ -344,7 +371,19 @@ static void (*original_handle_notification)(id, SEL, id, id);
 static void
 handle_notification(id self, SEL sel, id name, id payload)
 {
-	say("hakios: Camera: AVCaptureSession notification %s payload %.220s\n", text_of(name), text_of(payload));
+	say("hakios: Camera: AVCaptureSession notification %s payload %s\n", text_of(name), desc_of(payload));
+	if (payload != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(payload, sel_registerName("respondsToSelector:"),
+	    sel_registerName("allKeys"))) {
+		id keys = ((id (*)(id, SEL))objc_msgSend)(payload, sel_registerName("allKeys"));
+		long count = keys != nil ? ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count")) : 0;
+
+		for (long i = 0; i < count && i < 10; i++) {
+			id key = ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i);
+
+			say("hakios: Camera:   %s = %s\n", text_of(key),
+			    desc_of(((id (*)(id, SEL, id))objc_msgSend)(payload, sel_registerName("objectForKey:"), key)));
+		}
+	}
 	original_handle_notification(self, sel, name, payload);
 }
 
@@ -353,7 +392,7 @@ static id (*original_error_for_status)(id, SEL, int, id);
 static id
 error_for_status(id self, SEL sel, int status, id userInfo)
 {
-	say("hakios: Camera: AVCaptureSession error for status %d, user info %.220s\n", status, text_of(userInfo));
+	say("hakios: Camera: AVCaptureSession error for status %d, user info %s\n", status, desc_of(userInfo));
 	id error = original_error_for_status(self, sel, status, userInfo);
 
 	say("hakios: Camera:   made %s\n", error_text(error));
