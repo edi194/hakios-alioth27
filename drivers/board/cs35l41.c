@@ -272,6 +272,15 @@ hakios_cs35l41_after_tone(void)
 		(void)read32(address, CS35L41_AMP_OUT_MUTE, &mute);
 		(void)read32(address, CS35L41_AMP_DIG_VOL_CTRL, &vol);
 		say("cs35l41: after the tone, %#x: IRQ1 %#x %#x %#x %#x, OUT_MUTE %#x, VOL %#x\n", address, s1, s2, s3, s4, mute, vol);
+		/* the frame sync monitor and the ASP configuration read back: did it see frames, and is it what we set? */
+		{
+			uint32_t fs_mon = 0, rx_wl = 0, rx_slot = 0;
+
+			(void)read32(address, 0x00002d10u, &fs_mon);
+			(void)read32(address, CS35L41_SP_RX_WL, &rx_wl);
+			(void)read32(address, CS35L41_SP_FRAME_RX_SLOT, &rx_slot);
+			say("cs35l41: after the tone, %#x: FS_MON0 %#x, SP_RX_WL %#x, SP_FRAME_RX_SLOT %#x\n", address, fs_mon, rx_wl, rx_slot);
+		}
 		/* the raw words and the masks: a status bit whose mask bit is 0 is no error of the driver's */
 		{
 			uint32_t raw[4] = { 0 }, mask[4] = { 0 };
