@@ -70,6 +70,8 @@ say_raw(const char *msg)
 	(void)write(STDERR_FILENO, msg, strlen(msg));
 }
 
+static void stub_sim_toolkit(void);
+
 static void
 report_fault(int sig, siginfo_t *info, void *opaque)
 {
