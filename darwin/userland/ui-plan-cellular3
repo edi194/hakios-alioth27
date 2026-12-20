@@ -1,8 +1,8 @@
-# Dump Cellular (the job opens it), scroll it, then dump About (the job opens it).
-wait 25
+# Dump Cellular (tapped by the job), scroll it, then dump About (opened by URL).
+wait 30
 dump
 scroll 1
 dump
-wait 12
+wait 8
 dump
-wait 5
+wait 3

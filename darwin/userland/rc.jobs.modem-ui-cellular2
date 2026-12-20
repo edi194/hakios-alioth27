@@ -1,4 +1,4 @@
-# Joint modem+UI test, 130 s: unlock, dismiss Wallet's alert, then Cellular and About by URL.
+# Joint modem+UI test, 130 s: unlock, dismiss Wallet, tap Cellular, then About by URL.
 /hakios/bin/oslog --boot &
 /bin/ps -A
 /hakios/bin/net_test wifi
@@ -11,11 +11,9 @@
 /hakios/bin/rwtouch open com.apple.Preferences wait 3
 /hakios/bin/rwtouch wait 15
 /hakios/bin/rwtouch tap 0.28 0.596
-/hakios/bin/rwtouch wait 3
-/hakios/bin/rwtouch tap 0.28 0.596
-/hakios/bin/rwtouch wait 1
-/hakios/bin/rwtouch url prefs:root=MOBILE_DATA_SETTINGS_ID
-/hakios/bin/rwtouch wait 15
+/hakios/bin/rwtouch wait 2
+/hakios/bin/rwtouch tap 0.5 0.669
+/hakios/bin/rwtouch wait 8
 /hakios/bin/rwtouch url 'prefs:root=General&path=About'
 /hakios/bin/rwtouch wait 30
 /bin/ps -A
