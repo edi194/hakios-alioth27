@@ -472,6 +472,10 @@ se_clocks_on(void)
 		return false;
 	}
 	gcc_cc.base = gcc;
+	say("cs35l41: before the votes: %#x reads %#x; SE3 RCG %#x/%#x, SE4's %#x/%#x\n", board->cs35l41.vote_register,
+	    rd(gcc + board->cs35l41.vote_register), rd(gcc + board->cs35l41.se_clock), rd(gcc + board->cs35l41.se_clock + 0x04),
+	    board->touch.se_clock != 0 ? rd(gcc + board->touch.se_clock) : 0,
+	    board->touch.se_clock != 0 ? rd(gcc + board->touch.se_clock + 0x04) : 0);
 	(void)hakios_cc_votes_on(&gcc_journal, &gcc_cc, board->cs35l41.vote_register, group, "qup wrapper");
 	/* the engine's rate from us, not its preset table, and the crystal undivided: 19.2 MHz */
 	wr(gcc + board->cs35l41.se_clock + 0x18, rd(gcc + board->cs35l41.se_clock + 0x18) & ~1u);
@@ -578,6 +582,17 @@ geni_unstick(void)
 		{ "CGC_CTRL 0x7f", GENI_SE_CGC_CTRL, 0x7f },
 	};
 
+	/* the recovery Linux's driver does on a timeout, first: cancel, then abort, then the status cleared */
+	hakios_geni_se_wr(&geni.se, GENI_SE_M_CMD_CTRL, 1u << 2);
+	spin_us(50);
+	say("cs35l41: after the cancel       : status %#x, M_CMD0 %#x, M_IRQ %#x\n", hakios_geni_se_rd(&geni.se, GENI_SE_STATUS),
+	    hakios_geni_se_rd(&geni.se, GENI_SE_M_CMD0), hakios_geni_se_rd(&geni.se, GENI_SE_M_IRQ_STATUS));
+	hakios_geni_se_wr(&geni.se, GENI_SE_M_CMD_CTRL, 1u << 1);
+	spin_us(50);
+	say("cs35l41: after the abort        : status %#x, M_CMD0 %#x, M_IRQ %#x\n", hakios_geni_se_rd(&geni.se, GENI_SE_STATUS),
+	    hakios_geni_se_rd(&geni.se, GENI_SE_M_CMD0), hakios_geni_se_rd(&geni.se, GENI_SE_M_IRQ_STATUS));
+	hakios_geni_se_wr(&geni.se, GENI_SE_M_IRQ_CLEAR, 0xffffffffu);
+	hakios_geni_se_wr(&geni.se, GENI_SE_M_CMD_CTRL, 0);
 	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
 		hakios_geni_se_wr(&geni.se, steps[i].reg, steps[i].value);
 		spin_us(20);
@@ -605,6 +620,10 @@ engine_registers(const char *who, vm_offset_t base)
 		{ 0x810, "RX watermark" }, { 0x814, "RX RFR watermark" },
 		{ 0x908, "IOS" }, { 0x910, "M GP length" }, { 0x914, "S GP length" },
 		{ 0xe1c, "IRQ en" }, { 0xe24, "HW param 0" }, { 0xe28, "HW param 1" },
+		/* the top-level block (the research names these; Linux's geni-se.h does not): the clock select, the
+		 * DMA interface, the FIFO interface */
+		{ 0x2000, "clk ctrl" }, { 0x2004, "DMA IF en" }, { 0x2008, "FIFO IF disable" },
+		{ 0x200c, "top 200c" }, { 0x2010, "top 2010" }, { 0x2014, "top 2014" },
 	};
 
 	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
