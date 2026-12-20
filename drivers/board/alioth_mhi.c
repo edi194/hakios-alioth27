@@ -754,6 +754,18 @@ alioth_mhi_poll(struct alioth_mhi *host)
 	if (status == UINT32_MAX || (status & STATUS_SYSERR)) {
 		say(host, "MHI: SYSTEM ERROR (or the link is down): status, execution environment", status,
 		    rd(host, host->bhi + BHI_EXECENV), 0);
+		say(host, "MHI:   control, config, BHI error code", rd(host, MHICTRL), rd(host, MHICFG), rd(host, host->bhi + BHI_ERRCODE));
+		say(host, "MHI:   BHI debug 1, 2, 3", rd(host, host->bhi + BHI_ERRDBG1), rd(host, host->bhi + BHI_ERRDBG1 + 4),
+		    rd(host, host->bhi + BHI_ERRDBG1 + 8));
+		for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+			const struct alioth_mhi_channel *c = &host->open[i];
+
+			if (!c->open) {
+				continue;
+			}
+			say(host, "MHI:   channel, wp, rp", c->number, (uint32_t)c->ring.wp, (uint32_t)c->ring.rp);
+			say(host, "MHI:   channel done, failed", c->number, c->done, c->failed);
+		}
 		host->poisoned = true;
 		return EIO;
 	}

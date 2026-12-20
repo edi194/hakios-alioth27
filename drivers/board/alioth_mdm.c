@@ -1032,14 +1032,24 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 	 * reset and nothing of it can still be using them, and the addresses the run before was given
 	 * stay out of the way (an X55 that died on one of them is not handed it again). */
 	if (replaying && replay_at < replay_count) {
-		const struct mdm_allocation *a = &replay_source[replay_at];
+		uint32_t find = replay_at;
 
-		if (a->size == size) {
+		/* The same pieces, by size: a piece this bring-up did not ask for (a channel that did not
+		 * open) is skipped so the ones after it still find the memory of their own. */
+		while (find < replay_count && replay_source[find].size != size) {
+			find++;
+		}
+		if (find < replay_count) {
+			const struct mdm_allocation *a = &replay_source[find];
+
+			if (find != replay_at) {
+				say("mdm: dma: %u pieces the bring-up did not ask for skipped (mdm_dma_reuse)\n", find - replay_at);
+			}
 			if (window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
 				lck_mtx_unlock(&mdm_dma_lock);
 				return ENOMEM;
 			}
-			replay_at++;
+			replay_at = find + 1;
 			physical = a->physical;
 			uncached = a->bytes;
 			memset((void *)uncached, 0, size);
@@ -1060,8 +1070,7 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 			lck_mtx_unlock(&mdm_dma_lock);
 			return 0;
 		}
-		say("mdm: dma: this bring-up asks %lu KB where the one before had %lu KB: new memory from here\n",
-		    (unsigned long)(size >> 10), (unsigned long)(a->size >> 10));
+		say("mdm: dma: no %lu KB piece left to replay: new memory from here\n", (unsigned long)(size >> 10));
 		replaying = false;
 	}
 	if (window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
@@ -1101,7 +1110,7 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 static void
 mdm_dma_begin(void)
 {
-	uint32_t reuse = 1;
+	uint32_t reuse = 1, window = 1;
 
 	PE_parse_boot_argn("mdm_dma_reuse", &reuse, sizeof reuse);
 	lck_mtx_lock(&mdm_dma_lock);
@@ -1110,10 +1119,21 @@ mdm_dma_begin(void)
 	replay_at = 0;
 	replaying = reuse != 0 && replay_count != 0;
 	allocation_count = 0;
+	/* Start the window over: appending each bring-up after the one before ran it out. 2026-12-20: the
+	 * second bring-up already reached 0x3b48000 of the 64 MB, the third got ENOMEM opening IP_HW0 and
+	 * never recovered (ch 100 failed (12) over and over). The X55 is held in reset and the SMMU context
+	 * is rebuilt while this runs, so nothing of it can still use the old entries. mdm_window_reuse=0
+	 * keeps the old append-only addresses. */
+	if (PE_parse_boot_argn("mdm_window_reuse", &window, sizeof window) && window == 0) {
+		say("mdm: dma: the window is not reused (mdm_window_reuse=0), next address 0x%llx\n", (unsigned long long)window_next);
+	} else {
+		if (window_next != 0) say("mdm: dma: the window starts over (was at 0x%llx of 64 MB)\n", (unsigned long long)window_next);
+		window_next = 0;
+	}
 	lck_mtx_unlock(&mdm_dma_lock);
 	if (replay_count != 0) {
 		say("mdm: dma: the bring-up before's %u pieces are %s (mdm_dma_reuse)\n", replay_count,
-		    replaying ? "reused at new modem addresses" : "not reused");
+		    replaying ? "reused" : "not reused");
 	}
 }
 
