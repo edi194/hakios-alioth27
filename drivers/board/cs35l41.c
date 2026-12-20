@@ -434,6 +434,21 @@ static struct hakios_cc gcc_cc = { .name = "gcc" };
 static struct hakios_cc_journal gcc_journal;
 static struct hakios_geni_i2c geni;
 
+/* The engine's clock root: clk-rcg2's ROOT_EN (bit 1 of CMD_RCGR), ROOT_OFF (bit 31) cleared. A root the boot
+ * chain left off gives the branch nothing to pass, however its CBCR reads (probe12: it was off). */
+static void
+rcg_root_on(void)
+{
+	uint32_t cmd = rd(gcc + hakios_board()->cs35l41.se_clock + 0x04);
+
+	say("cs35l41: the serial engine's RCG command was %#x (root %s)\n", cmd,
+	    (cmd & 0x80000000u) ? "off" : (cmd & 2u) ? "on" : "neither said");
+	if ((cmd & 0x80000000u) || !(cmd & 2u)) {
+		wr(gcc + hakios_board()->cs35l41.se_clock + 0x04, (cmd & ~0x80000000u) | 2u);
+		say("cs35l41: the RCG root enabled: command now %#x\n", rd(gcc + hakios_board()->cs35l41.se_clock + 0x04));
+	}
+}
+
 static bool
 se_clocks_on(void)
 {
@@ -460,18 +475,7 @@ se_clocks_on(void)
 	(void)hakios_cc_votes_on(&gcc_journal, &gcc_cc, board->cs35l41.vote_register, group, "qup wrapper");
 	/* the engine's rate from us, not its preset table, and the crystal undivided: 19.2 MHz */
 	wr(gcc + board->cs35l41.se_clock + 0x18, rd(gcc + board->cs35l41.se_clock + 0x18) & ~1u);
-	{
-		/* the RCG's own command: [31] root off, [1] root enable (clk-rcg2.c): a root left off gives the
-		 * branch no clock to pass, however its CBCR reads */
-		uint32_t cmd = rd(gcc + board->cs35l41.se_clock + 0x04);
-
-		say("cs35l41: the serial engine's RCG command was %#x (root %s)\n", cmd,
-		    (cmd & 0x80000000u) ? "off" : (cmd & 2u) ? "on" : "neither said");
-		if (cmd & (0x80000000u | 2u)) {
-			wr(gcc + board->cs35l41.se_clock + 0x04, (cmd & ~0x80000000u) | 2u);
-			say("cs35l41: the RCG root enabled: command now %#x\n", rd(gcc + board->cs35l41.se_clock + 0x04));
-		}
-	}
+	rcg_root_on();
 	if (!hakios_cc_rcg_set(&gcc_journal, &gcc_cc, board->cs35l41.se_clock + 0x04, &xo, 8, "se")) {
 		say("cs35l41: the serial engine's rate generator does not take its configuration\n");
 		return false;
@@ -549,6 +553,17 @@ qup_reset(void)
 	wr(gcc + 0x17000, rd(gcc + 0x17000) & ~1u);
 	wait_ms(5);
 	say("cs35l41: QUP wrapper 0 reset: BCR now %#x\n", rd(gcc + 0x17000));
+}
+
+/* the engine's firmware: its revision said, and whether it speaks I2C (protocol 3) */
+static bool
+fw_ok(void)
+{
+	uint32_t revision = hakios_geni_se_rd(&geni.se, GENI_SE_FW_REVISION_RO);
+
+	say("cs35l41: the engine's firmware revision %#x: protocol %u%s\n", revision, revision >> 8 & 0xff,
+	    (revision >> 8 & 0xff) == GENI_SE_I2C ? " (I2C)" : " (not I2C)");
+	return (revision >> 8 & 0xff) == GENI_SE_I2C;
 }
 
 /* the engine's own view, said: its status, the lines it sees (GENI_IOS: [0] and [1] the I2C inputs), its
@@ -713,10 +728,18 @@ hakios_cs35l41_probe(void)
 	addresses_and_interrupts();
 	/* and the real engine, if the bit-bang was not believed: its clocks, the pins to its function, I2C set up */
 	if (se_clocks_on() && geni_map()) {
-		geni_dump("before the QUP reset");
-		qup_reset();
-		geni_dump("after the QUP reset");
-		{
+		bool ok = fw_ok();
+
+		if (!ok) {
+			/* the reset that the boot chain's state may need puts the engine's firmware away too (probe12):
+			 * only then, and the clock root is enabled again after it */
+			say("cs35l41: the engine's firmware is not there: the QUP wrapper reset, then its clock root again\n");
+			qup_reset();
+			rcg_root_on();
+			wait_ms(10);
+			ok = fw_ok();
+		}
+		if (ok) {
 			unsigned f = pin_function_scan();
 
 			if (f != 0) {
@@ -739,6 +762,8 @@ hakios_cs35l41_probe(void)
 					hakios_geni_i2c_release(&geni);
 				}
 			}
+		} else {
+			say("cs35l41: the engine's firmware does not come back; nothing more is tried through it\n");
 		}
 	}
 }
