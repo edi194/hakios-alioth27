@@ -1322,6 +1322,16 @@ session_running_status(id self, SEL selector, int status, int error)
 	original_running_status(self, selector, status, error);
 }
 
+/* is the image queue sink node made at all: an alloc override is added to its metaclass */
+static id (*original_alloc)(id, SEL);
+
+static id
+alloc_instead(id self, SEL selector)
+{
+	say("hakios: cameracaptured: %s alloc\n", class_getName((Class)self));
+	return original_alloc(self, selector);
+}
+
 /* the preview sink pipeline's init: the image queue sink node it is given (nil is the question) */
 typedef id (*preview_full_fn)(id, SEL, id, id, id, id, id, id, id, id, id, id, id, id, id);
 static preview_full_fn original_preview_full;
@@ -2987,6 +2997,19 @@ camera_init(void)
 			} else {
 				say("hakios: cameracaptured: no FigCaptureSessionPreviewSinkPipeline -%s of type v@:B (%s)\n",
 				    setters[i].name, m != NULL ? method_getTypeEncoding(m) : "none");
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+
+		if (cls != NULL) {
+			Class meta = object_getClass(cls);
+			Method inherited = class_getInstanceMethod(meta, sel_registerName("alloc"));
+
+			if (inherited != NULL && class_addMethod(meta, sel_registerName("alloc"), (IMP)alloc_instead, "@@:")) {
+				original_alloc = (id (*)(id, SEL))method_getImplementation(inherited);
+				say("hakios: cameracaptured: BWImageQueueSinkNode +alloc watched\n");
 			}
 		}
 	}

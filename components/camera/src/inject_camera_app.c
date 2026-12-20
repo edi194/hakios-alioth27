@@ -367,6 +367,28 @@ add_connection(id self, SEL sel, id connection)
 }
 
 /* the layer's image queue, when the session gives it one: the slot and the queue are what fills its contents */
+/* the layer's own init: whether it is to make its connection */
+static id (*original_init_with_session)(id, SEL, id, BOOL);
+
+static id
+init_with_session(id self, SEL sel, id session, BOOL make_connection)
+{
+	say("hakios: Camera: %s _initWithSession:%s makeConnection:%d\n", object_getClassName(self),
+	    object_getClassName(session), (int)make_connection);
+	return original_init_with_session(self, sel, session, make_connection);
+}
+
+/* and the image queue sink node's making, in the application too */
+static id (*original_queue_alloc)(id, SEL);
+static bool queue_alloc_watched;
+
+static id
+queue_alloc(id self, SEL sel)
+{
+	say("hakios: Camera: %s alloc\n", class_getName((Class)self));
+	return original_queue_alloc(self, sel);
+}
+
 /* the slot the image queue is in: 0 or an odd value would say there is none */
 static unsigned (*original_image_queue_slot)(id, SEL);
 
@@ -536,6 +558,14 @@ hook_layout(void)
 		c = objc_getClass("AVSpatialOverCaptureVideoPreviewLayer");
 		if (c == Nil) {
 			c = objc_getClass("AVCaptureVideoPreviewLayer");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_initWithSession:makeConnection:")) : NULL;
+		if (m != NULL && (types_are(m, "@@:@B") || types_are(m, "@@:@c"))) {
+			original_init_with_session = (id (*)(id, SEL, id, BOOL))method_setImplementation(m, (IMP)init_with_session);
+			say("hakios: %s -_initWithSession:makeConnection: hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -_initWithSession:makeConnection: of type @@:@B (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("imageQueueSlot")) : NULL;
 		if (m != NULL && types_are(m, "I@:")) {
@@ -850,6 +880,20 @@ install(void *context)
 		}
 	}
 	hook_session();
+	if (!queue_alloc_watched) {
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+
+		if (cls != Nil) {
+			Class meta = object_getClass(cls);
+			Method inherited = class_getInstanceMethod(meta, sel_registerName("alloc"));
+
+			if (inherited != NULL && class_addMethod(meta, sel_registerName("alloc"), (IMP)queue_alloc, "@@:")) {
+				original_queue_alloc = (id (*)(id, SEL))method_getImplementation(inherited);
+				queue_alloc_watched = true;
+				say("hakios: Camera: BWImageQueueSinkNode +alloc watched\n");
+			}
+		}
+	}
 	if (!devices_asked && objc_getClass("AVCaptureDevice") != Nil) {
 		devices_asked = true;
 		/* (a little later: the devices are registered by then, and the app has asked for them) */
