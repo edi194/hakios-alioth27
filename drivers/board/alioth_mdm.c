@@ -176,6 +176,62 @@ mdm_say(const char *format, ...)
 }
 #define say mdm_say
 
+/*
+ * The key lines of the run in a small ring, replayed every minute and at the end of every bring-up.
+ * The loader log keeps only its first 256 KB and last 1 MB, so a line from the middle of a 290 s run
+ * (an IP_HW0 open, the activation phases) is otherwise lost. Callers: this file and the CommCenter
+ * bridge (umi_baseband.h).
+ */
+static uint64_t since_reset_ms(void);
+static uint64_t mdm_now_ms(void);
+#define MDM_MILESTONES          64
+#define MDM_MILESTONE_LEN       176
+static char mdm_milestones[MDM_MILESTONES][MDM_MILESTONE_LEN];
+static uint32_t mdm_milestone_head, mdm_milestone_count;
+
+void
+mdm_milestone(const char *format, ...)
+{
+	char line[MDM_MILESTONE_LEN];
+	va_list list;
+	size_t n;
+
+	/* Each kept line carries the modem time it happened at, so the ring alone gives the order
+	 * and the durations even when the log around it is gone. */
+	const uint64_t at_ms = since_reset_ms();
+	int used = snprintf(line, sizeof(line), "[%llu ms] ", (unsigned long long)at_ms);
+
+	if (used < 0 || (size_t)used >= sizeof(line)) {
+		return;
+	}
+	va_start(list, format);
+	vsnprintf(line + used, sizeof(line) - (size_t)used, format, list);
+	va_end(list);
+	n = strlen(line);
+	while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+		line[--n] = 0;
+	}
+	if (n == 0) {
+		return;
+	}
+	mdm_milestone_head = (mdm_milestone_head + 1u) % MDM_MILESTONES;
+	memcpy(mdm_milestones[mdm_milestone_head], line, n + 1u);
+	if (mdm_milestone_count < MDM_MILESTONES) {
+		mdm_milestone_count++;
+	}
+}
+
+static void
+mdm_milestones_replay(void)
+{
+	say("mdm: milestones, %u kept, oldest first:\n", mdm_milestone_count);
+	for (uint32_t i = 0; i < mdm_milestone_count; i++) {
+		const uint32_t at = (mdm_milestone_head + MDM_MILESTONES - mdm_milestone_count + 1u + i) % MDM_MILESTONES;
+
+		say("mdm: > %s\n", mdm_milestones[at]);
+	}
+}
+
 /* ---- registers --------------------------------------------------------------------------------------- */
 
 #define GCC_PHYS        0x00100000UL
@@ -234,6 +290,9 @@ static volatile int mdm_link_state;
 /* 1 while the bring-up steps run (step_power .. step_cc), 0 while waiting for a restart request: an ABM
  * reset asked during a bring-up must not queue another restart. */
 static volatile uint32_t mdm_bringing_up;
+/* Restarts allowed per boot. Each is a full X55 bring-up, and the known cold-boot IP_HW0 fault uses one
+ * every boot; 4 was used up before the last MHI error of 2026-12-20, which then left the modem dead. */
+#define MDM_MAX_RESTARTS 10u
 static volatile uint32_t mdm_wake_seq, mdm_restart_req, mdm_restart_count;
 static uint32_t mdm_auto_restart_ms = 1000;    /* (mdm_auto_restart_ms=N overrides: 4000 was the old test value) */
 static uint32_t mdm_modem_node = 2;
@@ -251,6 +310,16 @@ since_reset_ms(void)
 		return 0;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - reset_at, &ns);
+	return ns / 1000000;
+}
+
+/* Milliseconds since the boot, for timing that must not follow the modem's resets. */
+static uint64_t
+mdm_now_ms(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000000;
 }
 
@@ -417,6 +486,11 @@ step_power(void)
 	say("mdm: 2: the PMX55's %s reset (type %u), then AP2MDM_STATUS high (Xiaomi's sdx55m %s)\n",
 	    type == PON_WARM_RESET ? "warm" : "HARD", type,
 	    mdm_restart_count > 0 ? "restart" : "first power-on");
+	say("mdm: 2: restart budget before this power-on %u/%u\n", mdm_restart_count, MDM_MAX_RESTARTS);
+	mdm_milestone("power-on, budget before it %u/%u", mdm_restart_count, MDM_MAX_RESTARTS);
+	/* The ring again at every power-on: the last power-on is near the log's end, so its copy is in
+	 * the part the loader keeps (the per-bring-up replay can fall in the dropped middle). */
+	mdm_milestones_replay();
 	if (!pon_put(PON_SW_RST_S2_CTL2, 0)) {
 		return false;
 	}
@@ -597,6 +671,7 @@ step_pcie2(void)
 	}
 	say("mdm: 3: THE LINK IS UP %llu ms after the reset: status %#x (Gen%u x%u)\n", since_reset_ms(), rd(dbi + 0x80),
 	    (rd(dbi + 0x80) >> 16) & 0xf, (rd(dbi + 0x80) >> 20) & 0x3f);
+	mdm_milestone("PCIe link up");
 	/* The link can report up at Gen1 and finish training to the target a moment later; MHI started in
 	 * between was seen to take the endpoint away (the first IP_HW0 open, MHISTATUS all ones). */
 	{
@@ -767,6 +842,7 @@ static vm_offset_t smmu, smmu_second, smmu_context, smmu_contexts[128], tables;
 static uint32_t smmu_match = ~0u, smmu_context_n, smmu_old_smr, smmu_old_s2cr;
 static bool smmu_on, dma_on, dma_cached, msi_page;
 static uint64_t window_next;
+static uint64_t window_base;    /* where the current bring-up started handing out the window */
 /* what mdm_allocate() handed out: where the modem sees it, where it is, and our view of it
  * (for smmu_translation_check() and mdm_dma_physical()) */
 struct mdm_allocation { uint64_t iova, physical, size; vm_offset_t bytes; };
@@ -1030,16 +1106,27 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 	}
 	/* A restart gets the memory of the bring-up before, at new modem addresses: the X55 was held in
 	 * reset and nothing of it can still be using them, and the addresses the run before was given
-	 * stay out of the way (an X55 that died on one of them is not handed it again). */
+	 * stay out of the way (an X55 that died on one of them is not handed it again, until the window
+	 * has to start over: mdm_dma_begin()). */
 	if (replaying && replay_at < replay_count) {
-		const struct mdm_allocation *a = &replay_source[replay_at];
+		uint32_t find = replay_at;
 
-		if (a->size == size) {
+		/* The same pieces, by size: a piece this bring-up did not ask for (a channel that did not
+		 * open) is skipped so the ones after it still find the memory of their own. */
+		while (find < replay_count && replay_source[find].size != size) {
+			find++;
+		}
+		if (find < replay_count) {
+			const struct mdm_allocation *a = &replay_source[find];
+
+			if (find != replay_at) {
+				say("mdm: dma: %u pieces the bring-up did not ask for skipped (mdm_dma_reuse)\n", find - replay_at);
+			}
 			if (window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
 				lck_mtx_unlock(&mdm_dma_lock);
 				return ENOMEM;
 			}
-			replay_at++;
+			replay_at = find + 1;
 			physical = a->physical;
 			uncached = a->bytes;
 			memset((void *)uncached, 0, size);
@@ -1060,8 +1147,7 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 			lck_mtx_unlock(&mdm_dma_lock);
 			return 0;
 		}
-		say("mdm: dma: this bring-up asks %lu KB where the one before had %lu KB: new memory from here\n",
-		    (unsigned long)(size >> 10), (unsigned long)(a->size >> 10));
+		say("mdm: dma: no %lu KB piece left to replay: new memory from here\n", (unsigned long)(size >> 10));
 		replaying = false;
 	}
 	if (window_next + size > MDM_WINDOW_SIZE - (msi_page ? 4096 : 0)) {
@@ -1101,19 +1187,33 @@ mdm_allocate(__unused void *context, size_t size, struct alioth_mhi_dma *dma)
 static void
 mdm_dma_begin(void)
 {
-	uint32_t reuse = 1;
+	uint32_t reuse = 1, window = 0;
+	const uint64_t used = window_next - window_base, limit = MDM_WINDOW_SIZE - (msi_page ? 4096 : 0);
 
 	PE_parse_boot_argn("mdm_dma_reuse", &reuse, sizeof reuse);
+	PE_parse_boot_argn("mdm_window_reuse", &window, sizeof window);
 	lck_mtx_lock(&mdm_dma_lock);
 	memcpy(replay_source, allocations, sizeof replay_source);
 	replay_count = allocation_count;
 	replay_at = 0;
 	replaying = reuse != 0 && replay_count != 0;
 	allocation_count = 0;
+	/* The addresses the bring-up before was given are not handed out again if there is room for
+	 * another set (the X55's DDR keeps its content across the PMX55 reset, so a fresh set is the
+	 * safer one), but appending forever runs the 64 MB out: 2026-12-20 the third bring-up got ENOMEM
+	 * opening IP_HW0. So it starts over only when the next set would not fit. mdm_window_reuse=1
+	 * starts over every time, =2 never does. */
+	if (window == 1 || (window != 2 && window_next != 0 && window_next + used > limit)) {
+		if (window_next != 0)
+			say("mdm: dma: the window starts over (was at 0x%llx of 64 MB, the bring-up used 0x%llx)\n",
+			    (unsigned long long)window_next, (unsigned long long)used);
+		window_next = 0;
+	}
+	window_base = window_next;
 	lck_mtx_unlock(&mdm_dma_lock);
 	if (replay_count != 0) {
 		say("mdm: dma: the bring-up before's %u pieces are %s (mdm_dma_reuse)\n", replay_count,
-		    replaying ? "reused at new modem addresses" : "not reused");
+		    replaying ? "reused" : "not reused");
 	}
 }
 
@@ -1533,6 +1633,44 @@ mdm_image(__unused void *context, uint64_t id, uint64_t *size)
 }
 
 /*
+ * ASPM off on both ends of PCIe2 before the first DMA. The r8q trees add no_aspm=true and
+ * pci_disable_link_state(PCIE_LINK_STATE_ALL), and alioth's stock tree says qcom,no-l0s-supported: a
+ * link that goes away on its first transfer is the classic L0s/L1 symptom. Only the ASPM enable bits
+ * are cleared (device control and link control, bits 0-1); nothing else in the config space changes.
+ */
+static void
+pcie_aspm_off(const char *when)
+{
+	uint32_t at = rd(conf + 0x34) & 0xfc, pcie = 0;
+
+	for (unsigned n = 0; at >= 0x40 && at < 0x100 && n < 32; n++) {
+		const uint32_t head = rd(conf + at);
+
+		if ((head & 0xff) == 0x10) {
+			pcie = at;
+			break;
+		}
+		at = (head >> 8) & 0xfc;
+	}
+	if (pcie != 0) {
+		const uint32_t device = rd(conf + pcie + 8), link = rd(conf + pcie + 0x10);
+
+		wr(conf + pcie + 8, device & ~3u);
+		wr(conf + pcie + 0x10, link & ~3u);
+		say("mdm: %s: endpoint ASPM off: device control %#x -> %#x, link control %#x -> %#x\n", when,
+		    device, rd(conf + pcie + 8), link, rd(conf + pcie + 0x10));
+	}
+	{
+		const uint32_t device = rd(dbi + 0x78), link = rd(dbi + 0x80);
+
+		wr(dbi + 0x78, device & ~3u);
+		wr(dbi + 0x80, link & ~3u);
+		say("mdm: %s: root ASPM off: device control %#x -> %#x, link control %#x -> %#x\n", when,
+		    device, rd(dbi + 0x78), link, rd(dbi + 0x80));
+	}
+}
+
+/*
  * Both ends' PCIe error state (did the modem's reads come back whole?): the endpoint's PCI Express capability (found
  * through its list: device control/status -- the correctable, non-fatal, fatal and unsupported-request flags, MPS,
  * MRRS -- and the link status) and its AER (extended capability 1: uncorrectable/correctable status, the header log
@@ -1588,6 +1726,22 @@ pcie_errors(const char *when)
 		    dev >> 16 & 1, dev >> 17 & 1, dev >> 18 & 1, dev >> 19 & 1, 128u << (dev >> 5 & 7), 128u << (dev >> 12 & 7),
 		    rd(dbi + 0x100), rd(dbi + 0x104), rd(dbi + 0x110), rd(dbi + 0x130));
 	}
+}
+
+/* Called by the MHI host (alioth_mhi.c) when the device stops answering or reports SYS_ERR: the PCIe link
+ * state tells an AP-side link loss (LTSSM down, endpoint gone) from a modem-side failure (link L0, endpoint
+ * there). One line, plus a milestone so it survives the log's truncation. */
+void
+mdm_mhi_link_down(const char *what)
+{
+	const uint32_t id = rd(conf), command = rd(conf + 4), link = rd(dbi + 0x80), ltssm = rd(parf + 0x24);
+	const int ap = gpio_in(GPIO_MDM2AP_STATUS), errfatal = gpio_in(GPIO_MDM2AP_ERRFATAL);
+
+	/* The values go into the milestone itself: the say line is in the part of the log that is
+	 * dropped, the replayed milestone is not. */
+	mdm_milestone("MHI %s: id %#x cmd %#x link %#x ltssm %#x ap %d errorfatal %d", what, id, command, link, ltssm, ap, errfatal);
+	say("mdm: MHI %s: endpoint id %#x command %#x; root link control/status %#x LTSSM %#x; MHISTATUS %#x; MDM2AP_STATUS %d ERRFATAL %d\n",
+	    what, id, command, link, ltssm, rd(bar + 0x48), ap, errfatal);
 }
 
 /*
@@ -1683,6 +1837,7 @@ step_mhi(void)
 		{ 2, ALIOTH_MHI_TO_DEVICE, 1 }, { 3, ALIOTH_MHI_FROM_DEVICE, 1 }, { 25, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 10, ALIOTH_MHI_TO_DEVICE, 1 }, { 11, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 20, ALIOTH_MHI_TO_DEVICE, 2 }, { 21, ALIOTH_MHI_FROM_DEVICE, 2 },
+		{ 18, ALIOTH_MHI_TO_DEVICE, 2 }, { 19, ALIOTH_MHI_FROM_DEVICE, 2 },   /* IP_CTRL: DTR/RTS */
 		{ 100, ALIOTH_MHI_TO_DEVICE, 4 }, { 101, ALIOTH_MHI_FROM_DEVICE, 5 },
 	};
 	uint64_t size = sbl_size;
@@ -1781,6 +1936,7 @@ step_mhi(void)
 				    "only its first 64 KB", corrupt == 4 ? 0x10000ull : at);
 			}
 		}
+		pcie_aspm_off("4: before BHI");
 		pcie_errors("4: before BHI");
 		say("mdm: 4: BHI %llu ms after the reset (Android: some 300)\n", since_reset_ms());
 		error = alioth_mhi_bhi(&mhi, image, (size_t)size, 2000);
@@ -1797,6 +1953,7 @@ step_mhi(void)
 	    gpio_in(GPIO_MDM2AP_ERRFATAL));
 	if (error == 0) {
 		umi_bb_bootstage(1);            /* SBL: ABM's stage between PBL (0) and AMSS (2) */
+		mdm_milestone("MHI ready, EE %u", mhi.ee);
 	}
 	if (error != 0) {
 		/* the link and both ends' PCI status (bits 28/29: a target/master abort received, 27 signalled, 30 SERR):
@@ -1818,6 +1975,7 @@ step_sahara(void)
 	say("mdm: 5: %s (%d): execution environment %u; MDM2AP_STATUS %d, MDM2AP_ERRFATAL %d; %u events, %u link requests\n",
 	    error ? "SAHARA STOPPED" : "THE MODEM IS IN MISSION MODE", error, mhi.ee, gpio_in(GPIO_MDM2AP_STATUS),
 	    gpio_in(GPIO_MDM2AP_ERRFATAL), mhi.events, mhi.bandwidth_requests);
+	mdm_milestone(error ? "sahara stopped (%d)" : "mission mode", error);
 	smmu_faults();
 	return error == 0;
 }
@@ -3860,6 +4018,42 @@ static uint8_t iphw_rx_buf[IPHW_PACKET], iphw_tx_buf[IPHW_PACKET];
 static uint32_t iphw_rx_partial;
 static bool iphw_rx_skip;
 
+/* IP_CTRL, channels 18/19: the host's DTR/RTS state to the modem (Linux mhi_wwan_ctrl). */
+#define IPCTL_TO_DEVICE         18u
+#define IPCTL_FROM_DEVICE       19u
+#define IPCTL_EVENT_RING        2u
+#define IPCTL_ELEMENTS          16u
+#define IPCTL_SLOT              256u
+static bool ipctl_tx_open, ipctl_rx_open;
+static uint32_t ipctl_rx_count;
+
+static void
+ipctl_received(__unused void *context, __unused unsigned channel, __unused const uint8_t *bytes, __unused uint32_t length,
+    __unused bool end)
+{
+	ipctl_rx_count++;
+}
+
+/* struct mhi_dtr_ctrl_msg (Linux mhi_wwan_ctrl.c): preamble 'CTRL', host-state id 0x10, the data
+ * channel's UL id, size 4, and the TIOCM bits mapped to DTR bit 0 / RTS bit 1. */
+static int
+ipctl_dtr(uint32_t bits)
+{
+	uint8_t msg[20];
+	const uint32_t words[5] = { 0x4C525443u, 0x10u, IPHW_TO_DEVICE, 4u, bits };
+
+	if (!ipctl_tx_open) {
+		return -1;
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		msg[i * 4] = (uint8_t)words[i];
+		msg[i * 4 + 1] = (uint8_t)(words[i] >> 8);
+		msg[i * 4 + 2] = (uint8_t)(words[i] >> 16);
+		msg[i * 4 + 3] = (uint8_t)(words[i] >> 24);
+	}
+	return alioth_mhi_send(&mhi, IPCTL_TO_DEVICE, msg, sizeof msg, true, 0);
+}
+
 static struct {
 	uint16_t primary_gw, secondary_gw;
 	unsigned card_present;
@@ -3890,7 +4084,7 @@ umi_modem_bringing_up(void)
 int
 umi_modem_restart(void)
 {
-	if (!mdm_cc || umi_modem_state() != 2 || mdm_restart_count >= 4 || mdm_quiescing) {
+	if (!mdm_cc || umi_modem_state() != 2 || mdm_restart_count >= MDM_MAX_RESTARTS || mdm_quiescing) {
 		return 0;
 	}
 	__atomic_store_n(&mdm_restart_req, 1, __ATOMIC_RELEASE);
@@ -4721,18 +4915,24 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 				    IPHW_PACKET, iphw_received, NULL);
 				if (err != 0) {
 					say("mdm: cc: IP_HW0 ch 101 failed (%d)\n", err);
+					mdm_milestone("IP_HW0 RX start failed (%d)", err);
 					return err;
 				}
 				iphw_rx_open = true;
+				mdm_milestone("IP_HW0 RX open");
 			} else if (!rx && !iphw_tx_open) {
 				alioth_mhi_report_state(&mhi);
 				err = alioth_mhi_open(&mhi, IPHW_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPHW_TX_ER, elements,
 				    IPHW_PACKET, NULL, NULL);
 				if (err != 0) {
 					say("mdm: cc: IP_HW0 ch 100 failed (%d)\n", err);
+					mdm_milestone("IP_HW0 TX start failed (%d)", err);
 					return err;
 				}
 				iphw_tx_open = true;
+				mdm_milestone("IP_HW0 TX open");
+				if (ipctl_tx_open)
+					say("mdm: cc: IP_CTRL DTR/RTS sent (%d)\n", ipctl_dtr(3));
 			}
 		}
 		if (hw_late) {
@@ -4874,7 +5074,7 @@ step_cc(void)
 	uint32_t uim_node = 0, uim_port = 0, dms_node = 0, dms_port = 0, wda_node = 0, wda_port = 0, tmp_n, tmp_p;
 	bool dms_early_done = false, announced = false;
 	unsigned data_retries = 0;
-	uint64_t data_retry_ms = 0;
+	uint64_t data_retry_ms = 0, state_at = 0, replay_at = 60000;
 	int err;
 
 	loc_args();
@@ -4896,6 +5096,10 @@ step_cc(void)
 	iphw_rx_open = false;
 	iphw_rx_partial = 0;
 	iphw_rx_skip = false;
+	/* One line per step_cc call: the service loop's 30 s line never prints when IP_HW0 fails before
+	 * it, which is what a log that keeps only its ends made impossible to tell. */
+	say("mdm: cc: step_cc at %llu ms: restarts %u/%u, IP_HW0 starts from closed\n", since_reset_ms(),
+	    mdm_restart_count, MDM_MAX_RESTARTS);
 
 	err = alioth_mhi_open(&mhi, IPCR_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPCR_EVENT_RING, IPCR_ELEMENTS, IPCR_SLOT, NULL, NULL);
 	if (err == 0) {
@@ -4909,6 +5113,18 @@ step_cc(void)
 	(void)alioth_mhi_open(&mhi, EFS_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT, NULL, NULL);
 	efs.open = alioth_mhi_open(&mhi, EFS_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT,
 	    efs_received, NULL) == 0;
+	/* IP_CTRL/DTR only when asked for (mdm_ipctrl=1): it is the stock sequence, but not yet shown
+	 * to be needed, and the v16 run with it lost what v14 had. */
+	uint32_t ipctrl = 0;
+	if (PE_parse_boot_argn("mdm_ipctrl", &ipctrl, sizeof(ipctrl)) && ipctrl != 0) {
+		ipctl_tx_open = alioth_mhi_open(&mhi, IPCTL_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPCTL_EVENT_RING,
+		    IPCTL_ELEMENTS, IPCTL_SLOT, NULL, NULL) == 0;
+		ipctl_rx_open = alioth_mhi_open(&mhi, IPCTL_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPCTL_EVENT_RING,
+		    IPCTL_ELEMENTS, IPCTL_SLOT, ipctl_received, NULL) == 0;
+		if (!ipctl_tx_open || !ipctl_rx_open)
+			say("mdm: cc: IP_CTRL 18/19 not open (tx %d rx %d); no DTR/RTS to the modem\n",
+			    ipctl_tx_open ? 1 : 0, ipctl_rx_open ? 1 : 0);
+	}
 	/* sat-diag: satellite stays OFF here; armed late at first call conversation (voice_sat=1) */
 
 	/* Hello + wildcard lookup + early announcement */
@@ -5064,6 +5280,7 @@ step_cc(void)
 	}
 	if (mdm_quiescing || mhi.poisoned) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+		mdm_milestone("modem lost: %s", mdm_quiescing ? "quiesce before IP_HW0" : "MHI poisoned before IP_HW0");
 		umi_bb_modem_lost();
 		return false;
 	}
@@ -5080,12 +5297,25 @@ step_cc(void)
 			}
 		}
 	}
+	{
+		uint32_t m3 = 0;
+
+		/* The downstream tree suspends and resumes PCIe 200 ms after mission mode; this is the
+		 * MHI half of that (M3, 50 ms, M0), before the data path is configured. Off unless asked
+		 * for (mdm_m3=1): the v16 run that had it on lost the kProvisioned state v14 reached. */
+		if (PE_parse_boot_argn("mdm_m3", &m3, sizeof(m3)) && m3 != 0 && !mhi.poisoned) {
+			const int merr = alioth_mhi_m3_cycle(&mhi, 50);
+
+			say("mdm: cc: M3 cycle before IP_HW0: %s (%d)\n", merr == 0 ? "M3 entered and left" : "refused", merr);
+		}
+	}
 	if (cc_find_service(0x1au, &wda_node, &wda_port)) {
 		uint32_t dl_max = 0;
 		int derr;
 
 		derr = cc_data_link(wda_node, wda_port, &dl_max);
 		umi_bb_link(derr == 0 ? dl_max : 0);
+		mdm_milestone(derr == 0 ? "IP_HW0 up, dl_max %u" : "IP_HW0 deferred (%d)", derr == 0 ? dl_max : (uint32_t)derr);
 		if (derr != 0) {
 			data_retries = 1;
 			data_retry_ms = since_reset_ms() + 2000;
@@ -5094,6 +5324,7 @@ step_cc(void)
 	}
 	if (mhi.poisoned || mdm_quiescing) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+		mdm_milestone("modem lost: %s", mdm_quiescing ? "quiesce at IP_HW0" : "MHI poisoned at IP_HW0");
 		umi_bb_modem_lost();
 		return false;
 	}
@@ -5117,6 +5348,7 @@ step_cc(void)
 	bool sat_arm_tried = false;
 	cc_bb_active_ms = quiet_ms;
 	mhi.event_budget = mdm_irq_on ? IPCR_QUEUE / 2 : 0;
+	const char *lost_reason = "loop left";
 
 	while (!mdm_quiescing) {
 		unsigned did = 0;
@@ -5140,12 +5372,29 @@ step_cc(void)
 			} else {
 				say("mdm: cc: MHI fault (%d); stopping link\n", err);
 			}
+			lost_reason = wedged ? "WDS wedge" : "MHI fault";
 			break;
 		}
 		ev_delta = mhi.events - ev_before;
 		hit_budget = mhi.event_budget != 0 && ev_delta >= mhi.event_budget;
 		if (did != 0 || ev_delta != 0) {
 			quiet_ms = cc_bb_active_ms = since_reset_ms();
+		}
+		/* Every 30 s, so a log that keeps only its ends still shows how the run went: the data path,
+		 * the restart budget and the MHI event count at that moment. state_at is per step_cc call:
+		 * since_reset_ms() starts over at each bring-up, so a static one (set in a bring-up that lived
+		 * longer) hid the line in the next one. */
+		if (since_reset_ms() >= state_at) {
+			say("mdm: cc: state at %llu ms: IP_HW0 %s tx=%llu rx=%llu drop=%llu, restarts %u/%u, MHI events %u\n",
+			    since_reset_ms(), iphw_open ? "open" : "closed", iphw_tx_count, iphw_rx_count, iphw_drop_count,
+			    mdm_restart_count, MDM_MAX_RESTARTS, mhi.events);
+			state_at = since_reset_ms() + 30000;
+		}
+		/* The milestone ring again: the loader log keeps only its ends, so the last copy is the one
+		 * that survives. */
+		if (since_reset_ms() >= replay_at) {
+			mdm_milestones_replay();
+			replay_at = since_reset_ms() + 60000;
 		}
 		if (!iphw_open && data_retries < 8 && since_reset_ms() >= data_retry_ms &&
 		    cc_find_service(0x1au, &wda_node, &wda_port)) {
@@ -5155,6 +5404,7 @@ step_cc(void)
 			umi_bb_link(derr == 0 ? dl_max : 0);
 			if (derr == 0) {
 				say("mdm: cc: IP_HW0 up on retry #%u (dl_max=%u)\n", data_retries, dl_max);
+				mdm_milestone("IP_HW0 up on retry %u, dl_max %u", data_retries, dl_max);
 			} else {
 				data_retries++;
 				data_retry_ms = since_reset_ms() + 2000;
@@ -5215,6 +5465,7 @@ step_cc(void)
 	thread_wakeup((event_t)&mdm_sat_req);
 	hakios_adsp_mhi_sat_notify();
 	__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
+	mdm_milestone("modem lost: service loop ended (%s)", lost_reason);
 	umi_bb_modem_lost();
 	return false;
 }
@@ -5418,6 +5669,7 @@ alioth_mdm_quiesce(void)
 	if (dma_on || smmu_match != ~0u) {
 		mdm_stop(true);
 	}
+	mdm_milestones_replay();
 	if (mdm_kept_len != 0) {
 		for (const char *c = "mdm: what happened in this run, again (the log's middle is not kept):\n"; *c != 0; c++) {
 			loader_log_putc(*c);
@@ -5443,6 +5695,36 @@ alioth_mdm_quiesce(void)
 }
 
 /* ---- the steps ------------------------------------------------------------------------------------------ */
+
+/* Replays the milestone ring every 20 s whatever the bring-up thread does: when that thread stops
+ * logging (the 2026-12-20 run after its first QRTR packet) this still shows the last state, and the
+ * warning says how long nothing has moved. */
+static void
+mdm_watchdog_thread(__unused void *arg, __unused wait_result_t wr_result)
+{
+	uint32_t last_head = 0, last_count = 0, warned_ms = 0;
+	uint64_t last_change = mdm_now_ms();
+
+	for (;;) {
+		delay_for_interval(5, NSEC_PER_SEC);
+		const uint64_t now = mdm_now_ms();
+		const uint32_t head = mdm_milestone_head, count = mdm_milestone_count;
+
+		if (head != last_head || count != last_count) {
+			/* only when the ring changed: the replay is ~70 lines and filled the whole log in v22 */
+			mdm_milestones_replay();
+			last_head = head;
+			last_count = count;
+			last_change = now;
+			warned_ms = 0;
+		} else if (now - last_change >= 60000u && now - last_change - warned_ms >= 60000u) {
+			warned_ms = (uint32_t)(now - last_change);
+			say("mdm: cc: no new milestone for %u s (bring-up marked %u, link state %d, restarts %u)\n",
+			    warned_ms / 1000u, __atomic_load_n(&mdm_bringing_up, __ATOMIC_ACQUIRE),
+			    __atomic_load_n(&mdm_link_state, __ATOMIC_RELAXED), mdm_restart_count);
+		}
+	}
+}
 
 static void
 mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
@@ -5478,12 +5760,18 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 		}
 		ok = images_ready();
 	}
+	/* A link that went away once is first tried again without a power-on (the X55 may have reset
+	 * itself and be back in PBL): at most two such tries per boot, and they spend no restart. */
+	bool soft = false;
+	unsigned soft_tries = 0;
 	for (;;) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 		__atomic_store_n(&mdm_bringing_up, 1u, __ATOMIC_RELEASE);
-		if (ok && mdm_step >= 2) {
+		bool powered = false;
+		if (ok && mdm_step >= 2 && !soft) {
 			uint32_t twice = 0;
 
+			powered = true;
 			ok = step_power();
 			/* mdm_double_reset=1 (diagnosis): the first bring-up's IP_HW0 RX START failed and
 			 * worked after another reset; a second power-on sequence here tries that without
@@ -5506,14 +5794,33 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 			ok = mdm_cc ? step_cc() : step_qrtr();
 		}
 		if (mdm_step >= 3 && (!ok || mdm_step < 5 || !mdm_keep || mdm_cc)) {
+			uint32_t soft_arg = 1;
+
+			/* Before the PERST and the SMMU teardown: try the MHI bring-up again on the link as it
+			 * is. No power-on, no restart spent; if it fails the normal restart follows. */
+			/* Only when the MHI registers answer again: retrying on a dead BAR left the
+			 * 2026-12-20 run in a state where no later power-on brought the link back. */
+			if (!soft && soft_tries < 1 && mhi.poisoned && rd(bar + 0x48) != UINT32_MAX &&
+			    (!PE_parse_boot_argn("mdm_soft_recover", &soft_arg, sizeof(soft_arg)) || soft_arg != 0)) {
+				soft_tries++;
+				soft = true;
+				mdm_milestone("soft recovery %u, no power-on", soft_tries);
+				say("mdm: cc: soft recovery %u: the MHI bring-up again without a power-on\n", soft_tries);
+				ok = true;
+				continue;
+			}
+			soft = false;
 			mdm_stop(false);
 		}
+		mdm_milestones_replay();
 		__atomic_store_n(&mdm_bringing_up, 0u, __ATOMIC_RELEASE);
-		if (!mdm_cc || mdm_quiescing || mdm_restart_count >= 4) {
+		if (!mdm_cc || mdm_quiescing || mdm_restart_count >= MDM_MAX_RESTARTS) {
+			say("mdm: cc: not restarting: mdm_cc %d, quiescing %d, restarts %u/%u\n", mdm_cc, mdm_quiescing,
+			    mdm_restart_count, MDM_MAX_RESTARTS);
 			break;
 		}
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
-		say("mdm: cc: waiting for restart request (restarts %u/4%s)\n", mdm_restart_count,
+		say("mdm: cc: waiting for restart request (restarts %u/%u%s)\n", mdm_restart_count, MDM_MAX_RESTARTS,
 		    mdm_auto_restart_ms ? ", auto-restart armed" : "");
 		uint32_t waited_ms = 0;
 		while (!mdm_quiescing && __atomic_load_n(&mdm_restart_req, __ATOMIC_ACQUIRE) == 0) {
@@ -5536,7 +5843,14 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 			break;
 		}
 		__atomic_store_n(&mdm_restart_req, 0, __ATOMIC_RELEASE);
-		mdm_restart_count++;
+		/* Only a bring-up that actually powered the modem spends the budget. A missing image
+		 * (step_pon_find/images_ready false) used to burn one restart per second without any
+		 * reset, which is how a run reached 6/6 with a single power-on in its log. */
+		if (powered) {
+			mdm_restart_count++;
+		} else {
+			say("mdm: cc: no power-on ran; the restart budget stays at %u/%u\n", mdm_restart_count, MDM_MAX_RESTARTS);
+		}
 		ok = step_pon_find() && images_ready();
 	}
 	__atomic_store_n(&mdm_link_state, 0, __ATOMIC_RELEASE);
@@ -5578,6 +5892,10 @@ alioth_mdm_init(void)
 	}
 	if (kernel_thread_start(mdm_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "alioth_mdm:mdm_thread");
+		thread_deallocate(thread);
+	}
+	if (mdm_cc && kernel_thread_start(mdm_watchdog_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "alioth_mdm:watchdog");
 		thread_deallocate(thread);
 	}
 }

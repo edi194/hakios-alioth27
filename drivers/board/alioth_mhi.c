@@ -74,7 +74,7 @@
 #define CHANNEL_BURST_ON        (3u << 8)
 #define COMMAND_MS              5000    /* kona-mhi.dtsi: mhi,timeout (IP_HW0 may take >2s) */
 
-static const uint32_t event_elements[ALIOTH_MHI_EVENT_RINGS] = { 32, 256, 256, 32, 0, 1024, 2048 };
+static const uint32_t event_elements[ALIOTH_MHI_EVENT_RINGS] = { 128, 256, 256, 32, 0, 1024, 2048 };
 static const uint32_t event_vectors[ALIOTH_MHI_EVENT_RINGS] = { 1, 2, 3, 4, 0, 5, 6 };       /* mhi,msi (polled all the same) */
 
 static unsigned
@@ -411,8 +411,15 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 	for (ms = 0; ms < timeout_ms; ms++) {
 		status = rd(host, MHISTATUS);
 		control = rd(host, MHICTRL);
-		if (status == UINT32_MAX || control == UINT32_MAX || (status & STATUS_SYSERR)) {
-			say(host, "MHI: SYSTEM ERROR (or the link is down) waiting for READY: status, control", status, control, 0);
+		if (status == UINT32_MAX || control == UINT32_MAX || rd(host, host->bhi + BHI_VERSION_MAJOR) == UINT32_MAX) {
+			/* Not a device error: the endpoint does not answer (link down, or the X55 in reset). Linux
+			 * mhi_pci_is_alive() treats an all-ones vendor/device the same way, a dead endpoint. */
+			say(host, "MHI: the link is down (registers all ones) waiting for READY: status, control", status, control, 0);
+			host->poisoned = true;
+			return EIO;
+		}
+		if (status & STATUS_SYSERR) {
+			say(host, "MHI: SYS_ERR waiting for READY: status, control", status, control, 0);
 			host->poisoned = true;
 			return EIO;
 		}
@@ -571,6 +578,51 @@ alioth_mhi_enable_hw_events(struct alioth_mhi *host)
 	}
 	host->hw_events_ready = true;
 	return 0;
+}
+
+/*
+ * M3 -> M0 once (Linux mhi_pm_m3 / mhi_pm_m0: the MHICTRL state field to MHI_STATE_M3, then back to M0).
+ * The alioth downstream tree does a suspend/resume 200 ms after mission mode ("device switch to mission
+ * mode pcie phy settings") and this brings none. The device may refuse M3: M0 is written back either way
+ * and 0 is returned only when M3 was really entered (the caller goes on regardless).
+ */
+int
+alioth_mhi_m3_cycle(struct alioth_mhi *host, unsigned dwell_ms)
+{
+	uint32_t status = 0, control;
+	unsigned ms;
+	bool entered = false;
+
+	if (host == NULL || host->io == NULL || host->poisoned || !host->ready) {
+		return EINVAL;
+	}
+	control = rd(host, MHICTRL);
+	if (control == UINT32_MAX) {
+		return EIO;
+	}
+	wr(host, MHICTRL, (control & ~0xff00u) | 5u << 8);       /* MHI_STATE_M3 */
+	for (ms = 0; ms < 200; ms++) {
+		status = rd(host, MHISTATUS);
+		if (status != UINT32_MAX && STATE_OF(status) == 5u) {
+			entered = true;
+			break;
+		}
+		host->io->delay_us(host->io->context, 1000);
+	}
+	if (entered) {
+		host->io->delay_us(host->io->context, dwell_ms * 1000);
+	}
+	control = rd(host, MHICTRL);
+	wr(host, MHICTRL, (control & ~0xff00u) | STATE_M0 << 8); /* M0 again */
+	for (ms = 0; ms < 500; ms++) {
+		status = rd(host, MHISTATUS);
+		if (status != UINT32_MAX && STATE_OF(status) == STATE_M0) {
+			break;
+		}
+		host->io->delay_us(host->io->context, 1000);
+	}
+	say(host, "MHI: M3 cycle: entered, dwell ms, state after", entered ? 1u : 0u, dwell_ms, status);
+	return entered ? 0 : ETIMEDOUT;
 }
 
 /* an empty buffer for the device at the ring's write end: the slot of the same index */
@@ -740,8 +792,9 @@ alioth_mhi_poll(struct alioth_mhi *host)
 	}
 	status = rd(host, MHISTATUS);
 	if (status == UINT32_MAX) {
-		/* A single all-ones BAR read can be a transient link/endpoint state (see BHI note above). */
-		for (unsigned tries = 1; tries <= 50; tries++) {
+		/* A single all-ones BAR read can be a transient link/endpoint state (see BHI note above): give
+		 * the link a second before calling it down (was 50 ms). */
+		for (unsigned tries = 1; tries <= 2000; tries++) {
 			host->io->delay_us(host->io->context, 1000);
 			status = rd(host, MHISTATUS);
 			if (status != UINT32_MAX) {
@@ -751,9 +804,31 @@ alioth_mhi_poll(struct alioth_mhi *host)
 			}
 		}
 	}
-	if (status == UINT32_MAX || (status & STATUS_SYSERR)) {
-		say(host, "MHI: SYSTEM ERROR (or the link is down): status, execution environment", status,
-		    rd(host, host->bhi + BHI_EXECENV), 0);
+	if (status == UINT32_MAX) {
+		/* Not a device error: the endpoint does not answer at all (link down, or the X55 in reset). Linux
+		 * mhi_pci_is_alive() treats an all-ones vendor/device the same way; a real error is bit 2 of a
+		 * readable status. */
+		say(host, "MHI: the link is down (MHISTATUS all ones for 2000 ms): control, execution environment",
+		    rd(host, MHICTRL), rd(host, host->bhi + BHI_EXECENV), 0);
+		mdm_mhi_link_down("link down");
+		host->poisoned = true;
+		return EIO;
+	}
+	if (status & STATUS_SYSERR) {
+		say(host, "MHI: SYS_ERR: status, execution environment", status, rd(host, host->bhi + BHI_EXECENV), 0);
+		mdm_mhi_link_down("SYS_ERR");
+		say(host, "MHI:   control, config, BHI error code", rd(host, MHICTRL), rd(host, MHICFG), rd(host, host->bhi + BHI_ERRCODE));
+		say(host, "MHI:   BHI debug 1, 2, 3", rd(host, host->bhi + BHI_ERRDBG1), rd(host, host->bhi + BHI_ERRDBG1 + 4),
+		    rd(host, host->bhi + BHI_ERRDBG1 + 8));
+		for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+			const struct alioth_mhi_channel *c = &host->open[i];
+
+			if (!c->open) {
+				continue;
+			}
+			say(host, "MHI:   channel, wp, rp", c->number, (uint32_t)c->ring.wp, (uint32_t)c->ring.rp);
+			say(host, "MHI:   channel done, failed", c->number, c->done, c->failed);
+		}
 		host->poisoned = true;
 		return EIO;
 	}
@@ -777,7 +852,26 @@ command(struct alioth_mhi *host, unsigned type, unsigned number)
 {
 	uint64_t at = host->commands.wp, after = ring_next(&host->commands, at);
 	volatile uint32_t *tre = ring_element(&host->commands, at);
+	const uint32_t status = rd(host, MHISTATUS), control = rd(host, MHICTRL);
 
+	if (host->poisoned) {
+		return EIO;
+	}
+	/* Linux checks the device is alive (M0, READY, no SYS_ERR, EE AMSS) before it rings a command in. */
+	if (status == UINT32_MAX || control == UINT32_MAX) {
+		say(host, "MHI: a command with the link down: status, control", status, control, 0);
+		return EIO;
+	}
+	if ((status & STATUS_SYSERR) || STATE_OF(status) != STATE_M0 || (control & CTRL_RESET)) {
+		say(host, "MHI: a command with MHI not in M0: status, control", status, control, 0);
+		return EIO;
+	}
+	/* The Sahara boot channels 2 and 3 are started while the SBL runs (EE 1); everything after
+	 * mission mode, IP_HW0 included, is the AMSS's. */
+	if (number != 2 && number != 3 && host->ee != ALIOTH_MHI_EE_AMSS) {
+		say(host, "MHI: a command in execution environment", host->ee, 0, 0);
+		return EIO;
+	}
 	if (ring_room(&host->commands) == 0) {
 		return EBUSY;
 	}
@@ -818,7 +912,7 @@ command(struct alioth_mhi *host, unsigned type, unsigned number)
 	uint32_t st = rd(host, MHISTATUS);
 	say(host, "MHI: A COMMAND WAS NOT ANSWERED: type, channel, status", type, number, st);
 	/* Deferrable IP_HW0 channel startup should not poison a live M0 AMSS link if it timed out. */
-	if (((type == TYPE_START_CHANNEL && number >= 100) ||
+	if (((type == TYPE_START_CHANNEL && number >= 100) || number == 18 || number == 19 ||
 	    number == 50 || number == 51 || number == 70 || number == 71 || number == 80 || number == 81) &&
 	    st != UINT32_MAX && !(st & STATUS_SYSERR) && STATE_OF(st) == STATE_M0) {
 		host->commands.rp = after;
@@ -844,6 +938,8 @@ alioth_mhi_report_state(struct alioth_mhi *host)
 		say(host, "MHI: report: event base, len, wp", i, (uint32_t)mhi_get64(c, 3), (uint32_t)mhi_get64(c, 9));
 	}
 }
+
+static void channel_forget(struct alioth_mhi *host, unsigned number);
 
 int
 alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, unsigned event_ring, unsigned elements,
@@ -905,7 +1001,9 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 	/* as Linux: started empty, the buffers for the device's bytes given after */
 	if ((error = command(host, TYPE_START_CHANNEL, number)) != 0) {
 		say(host, "MHI: channel START failed, command code, error", number, (uint32_t)host->command_code, (uint32_t)error);
-		c->open = false;
+		/* As Linux mhi_deinit_chan_ctxt: not left ENABLED with a ring the device may still write to. */
+		channel_forget(host, number);
+		sync(host, &host->channel_contexts);
 		return error;
 	}
 	say(host, "MHI: channel START taken, command code, elements", number, (uint32_t)host->command_code, elements);

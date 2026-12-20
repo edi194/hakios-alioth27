@@ -247,6 +247,8 @@ static bool bb_boot_image_sent, bb_hello_wanted, bb_modem_ready;
 static void bb_set_bootstage(int32_t stage, bool notify);
 static void bb_announce_ready(void);
 static void bb_reset_detected_notify(unsigned delay_ms);
+// Who asked for the 0xE3FF8000 reset event, for the milestone (the details are lost with the log).
+static const char *bb_reset_reason = "unknown";
 // The X55's transport died (umi_bb_modem_lost) and has not come back (umi_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -943,6 +945,11 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
     if (said++ < 8)
       BB_LOG("WDS start answer: cid %u mux %u family %u handle %u\n", cid, c.mux, c.family, c.handle);
   }
+  // Every failed WDS answer is a milestone: after a Stop the X55 leaves unanswered, Start and the
+  // settings reads fail with 18 (kResourcesUnavailable) and the reason is only in these TLVs.
+  if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
+    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u", cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux,
+      c.family, c.active);
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     uint32_t reason_size = 0, verbose_size = 0;
@@ -973,6 +980,7 @@ static void bb_wda_answer(const uint8_t *sdu, uint32_t n)
   bb_link_ok = llp == CBD_LLP_RAW_IP && ul == CBD_DAP_QMAP && dl == CBD_DAP_QMAP && size && size <= BB_QMAP_MAX;
   BB_LOG("data format now link %d uplink %d downlink %d size %d: %s\n", (int)llp, (int)ul, (int)dl, (int)size,
     bb_link_ok ? "QMAP, data path kept" : "not basic QMAP, data path stopped");
+  mdm_milestone("WDA format ul %u dl %u size %u", ul, dl, size);
 }
 // WDA Set Data Format TLV 0x12/0x13 (u32): rewrite what the X55 sees (basic QMAP 5) and what ABM is answered.
 static bool bb_wda_dap(uint8_t *sdu, uint32_t n, uint32_t ul, uint32_t dl)
@@ -1001,6 +1009,8 @@ static uint8_t bb_iccid[2][CBD_ICCID_BYTES], bb_imsi[2][CBD_IMSI_BYTES], bb_icci
 static uint8_t bb_slot_prov_ready[2];
 static uint32_t bb_iccid_time[2];
 static uint32_t bb_act_phase1_ms;   // when the last phase 1 indication was sent
+static uint32_t bb_act_phase2_ms;   // when phase 2 was last sent
+static uint8_t bb_act_phase2_sent;  // phase 2 indications since phase 1 (it is repeated once: one can be lost)
 static uint8_t bb_act_dirty;        // phase 2 owes an update (phase 1 sent, or an ICCID read since the last one)
 // UIM session to physical slot (1, 4, 6 and 0 are slot one; 2, 3, 5, 7 slot two): the provisioning session of the
 // secondary GW is 2, so 0 and 2 alone are not enough.
@@ -1021,8 +1031,15 @@ static void bb_activation_indicate(bool include_sim_identity)
   if (!n) return;
   bb_push(bb_act_channel, bb_out, n);
   const uint32_t now = bb_now_ms();
-  if (include_sim_identity) bb_act_dirty = 0;
-  else { bb_act_phase1_ms = now ? now : 1u; bb_act_dirty = 1; }
+  if (include_sim_identity) {
+    bb_act_dirty = 0;
+    bb_act_phase2_ms = now;
+    if (bb_act_phase2_sent < 255) bb_act_phase2_sent++;
+  } else {
+    bb_act_phase1_ms = now ? now : 1u;
+    bb_act_phase2_sent = 0;
+    bb_act_dirty = 1;
+  }
   static uint32_t sent;
   if (sent++ < 8) {
     if (include_sim_identity)
@@ -1031,6 +1048,7 @@ static void bb_activation_indicate(bool include_sim_identity)
     else
       BB_LOG("activation indication sent: phase 1 (base only), no 0x4f/0x50/0x51\n");
   }
+  mdm_milestone("activation %s, slot1 %u slot2 %u", include_sim_identity ? "phase 2" : "phase 1", s0 ? 1u : 0u, s1 ? 1u : 0u);
 }
 
 // Phase 2 for a slot whose ICCID was read 4 s ago, and only 4 s after phase 1: the activation must be
@@ -1044,8 +1062,12 @@ static void bb_activation_prov_poll(uint32_t now)
     bb_act_dirty = 1;
     BB_LOG("slot %u activation provisioning released after %u ms\n", s + 1u, now - bb_iccid_time[s]);
   }
-  if (!bb_act_dirty || !bb_act_phase1_ms || now - bb_act_phase1_ms < 4000u) return;
+  if (!bb_act_phase1_ms || now - bb_act_phase1_ms < 4000u) return;
   if (!bb_slot_prov_ready[0] && !bb_slot_prov_ready[1]) return;
+  if (!bb_act_dirty) {
+    // the first phase 2 may have been lost while CommCenter reset its BSP client: repeat it once
+    if (bb_act_phase2_sent != 1 || now - bb_act_phase2_ms < 6000u) return;
+  }
   bb_activation_indicate(true);
 }
 
@@ -2149,9 +2171,14 @@ public:
         BB_LOG("AppleBaseband selector %u (reset or power) recorded; the X55 is NOT running; full bring-up %s; %u QMI clients of ABM pooled, %u data calls stopped, %u restarts so far\n",
                selector, restart ? "requested" : bringing ? "already in progress" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
                freed, stopped, umi_modem_restarts());
+      mdm_milestone("ABM selector %u: %s", selector,
+        restart ? "restart" : bringing ? "bring-up in progress" : transport ? "refused" : "impossible");
     }
     IOLockUnlock(bb_lock);
-    if (reset_event) bb_reset_detected_notify(10);
+    if (reset_event) {
+      bb_reset_reason = "ABM selector";
+      bb_reset_detected_notify(10);
+    }
     if (result == CBC_UNSUPPORTED) BB_LOG("AppleBaseband selector %u unsupported\n", selector);
     // Every board call while ABM boots: what it asked and what it was told (scalars only).
     static uint32_t logged;
@@ -2730,7 +2757,8 @@ bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
   bb_control.in_reset = 1;
   IOLockUnlock(bb_lock);
   (void)bb_nub_service->messageClients(0xE3FF8000u, nullptr, 0);
-  BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent\n");
+  BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent (%s)\n", bb_reset_reason);
+  mdm_milestone("reset event 0xE3FF8000 (%s)", bb_reset_reason);
 }
 
 static void
@@ -3105,6 +3133,7 @@ extern "C" void umi_bb_modem_lost(void)
   IOLockUnlock(bb_lock);
   bb_set_bootstage(0, true);   /* PBL: to ABM the baseband is down again */
   bb_set_baseband_state(0);
+  bb_reset_reason = "X55 transport lost";
   bb_reset_detected_notify(10);   /* AppleBaseband 0xE3FF8000 reset detected */
   BB_LOG("X55 transport lost: %u QMI services and %u clients dropped, %u requests answered here, %u queued frames dropped\n",
          servers, freed, answered, queued);
@@ -3397,6 +3426,7 @@ extern "C" void umi_bb_link(uint32_t dl_max_size)
   bb_link_ok = dl_max_size && dl_max_size <= BB_QMAP_MAX;
   IOLockUnlock(bb_lock);
   BB_LOG("data link: IP_HW0 raw IP over QMAP %s (downlink aggregate %u bytes)\n", bb_link_ok ? "ready" : "NOT ready", dl_max_size);
+  mdm_milestone("data link %s, aggregate %u", bb_link_ok ? "ready" : "NOT ready", dl_max_size);
 }
 
 extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
@@ -3434,9 +3464,14 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   if (bb_wds_wedged_at == 0) {
     for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
       if (bb_pdp_clients[i].stop_pending && bb_now_ms() - bb_wds_stop_at[i] >= BB_WDS_STOP_MS) {
-        bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
-        BB_LOG("WDS wedged: the Stop of port 0x%x has no answer in %u ms; the modem is restarted in %u ms\n",
-               CBQ_PORT_BASE + i, BB_WDS_STOP_MS, BB_WDS_WEDGE_MS);
+        // Not a modem restart any more: the cycle that got here had activation and registration, and the
+        // restart threw them away. The host is answered (the Stop's own txn) and the client let go; a link
+        // that is really gone is caught by the MHI poll separately.
+        BB_LOG("WDS Stop of port 0x%x still unanswered after %u ms: answered here, the modem is left running\n",
+               CBQ_PORT_BASE + i, BB_WDS_STOP_MS);
+        mdm_milestone("WDS Stop unanswered %u ms, no restart", BB_WDS_STOP_MS);
+        bb_answer_error(0, CBD_SVC_WDS, bb_qmux.client[i].cid, bb_pdp_clients[i].stop_txn, CBP_STOP, 0x0fu, "X55 silent");
+        bb_pdp_clients[i].stop_pending = 0;
         break;
       }
     }
@@ -3512,11 +3547,10 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
            late.txn, late.cid, late.logical_port);
     if (cbq_client_find(&bb_qmux, late.channel, late.service, late.cid) == (int)(late.logical_port - CBQ_PORT_BASE))
       bb_answer_error(late.channel, late.service, late.cid, late.txn, late.message, UBP_ERR_INTERNAL, "X55 silent");
-    // A Stop that is never answered is the wedge: a Start can be slow (attach), a Stop cannot.
-    if (late.service == CBD_SVC_WDS && late.message == CBP_STOP && bb_wds_wedged_at == 0) {
-      bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
-      BB_LOG("WDS wedged: no answer to the Stop txn %u cid %u; the modem is restarted in %u ms\n", late.txn, late.cid,
-             BB_WDS_WEDGE_MS);
+    // A Stop that is never answered no longer restarts the modem: the cycles that reached activation and
+    // registration were thrown away by it. The host has its answer (above); a dead link is the MHI poll's.
+    if (late.service == CBD_SVC_WDS && late.message == CBP_STOP) {
+      mdm_milestone("WDS Stop txn %u unanswered, no restart", late.txn);
     }
   }
   IOLockUnlock(bb_lock);

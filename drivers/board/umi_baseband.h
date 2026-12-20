@@ -46,6 +46,9 @@ int umi_modem_state(void);
 int umi_modem_bringing_up(void);
 /* The AppleBaseband bootstage the driver sees (0 PBL, 1 SBL, 2 AMSS), published for ABM. */
 void umi_bb_bootstage(int32_t stage);
+/* A key line of the run, kept in a small ring and replayed every minute and at the end of a bring-up:
+ * the loader log keeps only its first 256 KB and last 1 MB. */
+void mdm_milestone(const char *format, ...);
 /* Ask for a real bring-up after a fault (PERST cycle, PCIe retrain, MHI/Sahara, QRTR discovery). 1 when taken, 0 when
  * refused: kill switch off (kern.hakios.umi_mdm_restart), per-boot cap reached, link live, or no thread. */
 int umi_modem_restart(void);
