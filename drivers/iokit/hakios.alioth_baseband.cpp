@@ -2164,6 +2164,8 @@ public:
         BB_LOG("AppleBaseband selector %u (reset or power) recorded; the X55 is NOT running; full bring-up %s; %u QMI clients of ABM pooled, %u data calls stopped, %u restarts so far\n",
                selector, restart ? "requested" : bringing ? "already in progress" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
                freed, stopped, umi_modem_restarts());
+      mdm_milestone("ABM selector %u: %s", selector,
+        restart ? "restart" : bringing ? "bring-up in progress" : transport ? "refused" : "impossible");
     }
     IOLockUnlock(bb_lock);
     if (reset_event) bb_reset_detected_notify(10);

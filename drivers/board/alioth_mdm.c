@@ -468,6 +468,9 @@ step_power(void)
 	    mdm_restart_count > 0 ? "restart" : "first power-on");
 	say("mdm: 2: restart budget before this power-on %u/%u\n", mdm_restart_count, MDM_MAX_RESTARTS);
 	mdm_milestone("power-on, budget before it %u/%u", mdm_restart_count, MDM_MAX_RESTARTS);
+	/* The ring again at every power-on: the last power-on is near the log's end, so its copy is in
+	 * the part the loader keeps (the per-bring-up replay can fall in the dropped middle). */
+	mdm_milestones_replay();
 	if (!pon_put(PON_SW_RST_S2_CTL2, 0)) {
 		return false;
 	}
