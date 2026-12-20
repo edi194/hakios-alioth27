@@ -219,3 +219,22 @@ and last 1 MB).
   (getSIMToolkitMenuForContext and friends; the main thread stuck 30 s), with no explicit kill
   reason in the log; the new instance did not register a BSP client again, so no fresh activation
   indication was exchanged after the restart.
+
+## 2026-12-20: the WDS wedge fix verified, no modem restart in the run
+
+- `e44d1754`: a Start answer releases the one-Start gate by its transaction id (the port it comes back
+  on can differ), and a Start timeout no longer restarts the modem at all -- after 15 s the gate gives up
+  and answers the waiting starts with an error. A Stop with no answer still restarts it.
+- Why: in `cellular10-r3w` (`1f960b58`) the X55 answered the Start of cid 23 txn 16 with error 3 after
+  8.0 s, but the gate never released (port mismatch), so the 10 s Start wedge restarted the modem anyway.
+  Both Starts and the Stop of the earlier runs were answered by the X55 4.6-8 s late with error 3.
+- Verified on the phone 2026-12-20 (`cellular11-r3w`, `e44d1754`, payload
+  `745f999d33d663adad52893ecc98cc468686931b68ceec604b263e10c9492c23`, 150 s): 0 WDS wedges, no modem
+  restart (the only HARD reset is the first power-on), 0 crashes. Activation: phase 1, then phase 2 4000 ms
+  later; `Service provisioned` kUnknown -> kProvisioned for both slots, no revert, `fisDataAttached: true`,
+  `kRegisteredHome` MCC 260 MNC 03 (LTE), SMS/VVM started, AttachAPN has settings for both slots. A
+  transient `Not handling service provisioned change` / `Service Provisioned changed to false` right after
+  phase 1 is self-corrected by phase 2 -- expected, phase 2 must not move earlier.
+- Still open: BSP 0x6603 and 0x0008 answered NOT_SUPPORTED by the X55 (emulate them locally if the schema
+  is ever found), the second SIM in the UI (a UI matter, not the modem), and a data transmission test
+  (a PDP context has come up, but payload traffic over it has not been shown).
