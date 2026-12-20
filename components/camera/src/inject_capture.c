@@ -1646,6 +1646,53 @@ resolve_connection(id self, SEL selector)
 		resolved = original_resolve_connection(self, selector);
 		resolving_output_format = previous;
 	}
+	/*
+	 * What the resolver cannot do is done here: an output format is taken (the output's
+	 * own, resolved or from its primary properties) and given to the input, whose
+	 * passthrough is taken away, and the connection is said to have resolved. The
+	 * requirements it was given had no dimensions and no pixel format at all (v61),
+	 * and no dimension given to one of them helped.
+	 */
+	if (!resolved) {
+		id output_format = attribute_of(output, "format");
+
+		if (output_format == NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(output, sel_registerName("respondsToSelector:"),
+		    sel_registerName("mediaPropertiesForAttachedMediaKey:"))) {
+			id properties = ((id (*)(id, SEL, id))objc_msgSend)(output,
+			    sel_registerName("mediaPropertiesForAttachedMediaKey:"), (id)CFSTR("PrimaryFormat"));
+
+			if (properties != NULL) {
+				output_format = attribute_of(properties, "resolvedVideoFormat");
+				if (output_format == NULL) {
+					output_format = attribute_of(properties, "resolvedFormat");
+				}
+			}
+		}
+		if (output_format != NULL && input != NULL) {
+			int input_passthrough = -1;
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("passthroughMode"))) {
+				input_passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(input, sel_registerName("passthroughMode"));
+			}
+			if (input_passthrough != 0 && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(input,
+			    sel_registerName("respondsToSelector:"), sel_registerName("setPassthroughMode:"))) {
+				((void (*)(id, SEL, int))objc_msgSend)(input, sel_registerName("setPassthroughMode:"), 0);
+			}
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("setFormat:"))) {
+				id was = attribute_of(input, "format");
+
+				((void (*)(id, SEL, id))objc_msgSend)(input, sel_registerName("setFormat:"), output_format);
+				say("hakios: cameracaptured: the resolution forced: input's %s -> %s (the output's format), passthrough %d -> 0; YES\n",
+				    object_text(was), object_text(attribute_of(input, "format")), input_passthrough);
+				resolved = YES;
+			}
+		} else {
+			say("hakios: cameracaptured: nothing to force: output format %s, input %s\n", object_text(output_format),
+			    object_text(input));
+		}
+	}
 	if (passthrough > 0) {
 		/* (only on the same configuration: resolution may have replaced it, and then it has been freed) */
 		if (attribute_of(output, "primaryMediaConfiguration") == configuration && !resolved) {
