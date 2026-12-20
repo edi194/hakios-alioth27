@@ -945,6 +945,11 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
     if (said++ < 8)
       BB_LOG("WDS start answer: cid %u mux %u family %u handle %u\n", cid, c.mux, c.family, c.handle);
   }
+  // Every failed WDS answer is a milestone: after a Stop the X55 leaves unanswered, Start and the
+  // settings reads fail with 18 (kResourcesUnavailable) and the reason is only in these TLVs.
+  if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
+    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u", cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux,
+      c.family, c.active);
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     uint32_t reason_size = 0, verbose_size = 0;
