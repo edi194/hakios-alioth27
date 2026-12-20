@@ -272,6 +272,18 @@ hakios_cs35l41_after_tone(void)
 		(void)read32(address, CS35L41_AMP_OUT_MUTE, &mute);
 		(void)read32(address, CS35L41_AMP_DIG_VOL_CTRL, &vol);
 		say("cs35l41: after the tone, %#x: IRQ1 %#x %#x %#x %#x, OUT_MUTE %#x, VOL %#x\n", address, s1, s2, s3, s4, mute, vol);
+		/* the raw words and the masks: a status bit whose mask bit is 0 is no error of the driver's */
+		{
+			uint32_t raw[4] = { 0 }, mask[4] = { 0 };
+
+			for (unsigned w = 0; w < 4; w++) {
+				(void)read32(address, 0x00010090u + 4 * w, &raw[w]);
+				(void)read32(address, 0x00010110u + 4 * w, &mask[w]);
+			}
+			say("cs35l41: after the tone, %#x: IRQ1 raw %#x %#x %#x %#x, mask %#x %#x %#x %#x (unmasked: %#x %#x %#x %#x)\n",
+			    address, raw[0], raw[1], raw[2], raw[3], mask[0], mask[1], mask[2], mask[3], raw[0] & ~mask[0],
+			    raw[1] & ~mask[1], raw[2] & ~mask[2], raw[3] & ~mask[3]);
+		}
 	}
 }
 
