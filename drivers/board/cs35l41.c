@@ -522,6 +522,22 @@ geni_setup(void)
 	return true;
 }
 
+/* The QUP wrapper's block reset (GCC reset 0x17000, bit 0: gcc-sm8250.c's GCC_QUPV3_WRAPPER_0_BCR): a
+ * sequencer left in a bad state by the boot chain or a failed command starts over. Every SE of the wrapper
+ * is reset with it, so nothing else of the QUP may run (this payload starts no touch and no Bluetooth). */
+static void
+qup_reset(void)
+{
+	uint32_t bcr = rd(gcc + 0x17000);
+
+	say("cs35l41: QUP wrapper 0 reset: BCR %#x; asserted\n", bcr);
+	wr(gcc + 0x17000, bcr | 1u);
+	spin_us(5);
+	wr(gcc + 0x17000, rd(gcc + 0x17000) & ~1u);
+	spin_us(50);
+	say("cs35l41: QUP wrapper 0 reset: BCR now %#x\n", rd(gcc + 0x17000));
+}
+
 /* the engine's own view, said: its status, the lines it sees (GENI_IOS: [0] and [1] the I2C inputs), its
  * interrupts, the command and the FIFOs */
 static void
@@ -683,27 +699,30 @@ hakios_cs35l41_probe(void)
 	}
 	addresses_and_interrupts();
 	/* and the real engine, if the bit-bang was not believed: its clocks, the pins to its function, I2C set up */
-	if (se_clocks_on() && geni_map()) {
-		unsigned f = pin_function_scan();
+	if (se_clocks_on()) {
+		qup_reset();
+		if (geni_map()) {
+			unsigned f = pin_function_scan();
 
-		if (f != 0) {
-			gpio_configure(bus.sda, f, PULL_NONE, 2, false);
-			gpio_configure(bus.scl, f, PULL_NONE, 2, false);
-			say("cs35l41: gpio%u/%u given to the serial engine (function %u)\n", bus.sda, bus.scl, f);
-			if (geni_setup()) {
-				geni_dump("before the first command");
-				geni_try("an address only at 0x40", 4);
-				geni_try("a bus clear", 6);
-				(void)probe_amps_geni("through the I2C engine, ");
-				geni_dump("after it");
-				for (uint8_t address = 0x40; address <= 0x43; address++) {
-					uint32_t id = 0;
+			if (f != 0) {
+				gpio_configure(bus.sda, f, PULL_NONE, 2, false);
+				gpio_configure(bus.scl, f, PULL_NONE, 2, false);
+				say("cs35l41: gpio%u/%u given to the serial engine (function %u)\n", bus.sda, bus.scl, f);
+				if (geni_setup()) {
+					geni_dump("before the first command");
+					geni_try("an address only at 0x40", 4);
+					geni_try("a bus clear", 6);
+					(void)probe_amps_geni("through the I2C engine, ");
+					geni_dump("after it");
+					for (uint8_t address = 0x40; address <= 0x43; address++) {
+						uint32_t id = 0;
 
-					if (geni_read32(address, CS35L41_DEVID_REG, &id)) {
-						say("cs35l41: through the I2C engine, address %#x answers: chip ID %#x\n", address, id);
+						if (geni_read32(address, CS35L41_DEVID_REG, &id)) {
+							say("cs35l41: through the I2C engine, address %#x answers: chip ID %#x\n", address, id);
+						}
 					}
+					hakios_geni_i2c_release(&geni);
 				}
-				hakios_geni_i2c_release(&geni);
 			}
 		}
 	}
