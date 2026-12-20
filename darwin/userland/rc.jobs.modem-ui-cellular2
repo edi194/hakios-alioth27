@@ -1,12 +1,16 @@
-# Joint modem+UI test, 130 s: Cellular and About by URL; ui-plan-cellular3 dumps both (and Cellular after scrolling).
+# Joint modem+UI test, 130 s: unlock, then Cellular and About by URL; ui-plan-cellular3 dumps both.
 /hakios/bin/oslog --boot &
 /bin/ps -A
 /hakios/bin/net_test wifi
 /hakios/bin/net_test waitaddr en0 60
-/hakios/bin/rwtouch wait 30
-/hakios/bin/rwtouch open com.apple.Preferences wait 20
+/hakios/bin/rwtouch wait 70
+/hakios/bin/rwtouch swipe 0.5 0.985 0.5 0.3 200
+/hakios/bin/rwtouch wait 8
+/hakios/bin/rwtouch swipe 0.5 0.985 0.5 0.3 200
+/hakios/bin/rwtouch wait 5
+/hakios/bin/rwtouch open com.apple.Preferences wait 3
 /hakios/bin/rwtouch url prefs:root=Cellular
-/hakios/bin/rwtouch wait 25
+/hakios/bin/rwtouch wait 12
 /hakios/bin/rwtouch url 'prefs:root=General&path=About'
-/hakios/bin/rwtouch wait 50
+/hakios/bin/rwtouch wait 30
 /bin/ps -A

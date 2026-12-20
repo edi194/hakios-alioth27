@@ -687,10 +687,18 @@ ui_devdual(id self, SEL _cmd)
 static void
 ui_cellular_hooks(void)
 {
-	static int controller_done, cache_done;
+	static int controller_done, cache_done, said_controller, said_cache;
 	Class controller = objc_getClass("PSUICellularController");
 	Class cache = objc_getClass("PSUICellularPlanManagerCache");
 
+	if (controller == Nil && !said_controller) {
+		said_controller = 1;
+		say("ui-cell: PSUICellularController is not loaded yet; the hooks wait\n");
+	}
+	if (cache == Nil && !said_cache) {
+		said_cache = 1;
+		say("ui-cell: PSUICellularPlanManagerCache is not loaded yet; the hooks wait\n");
+	}
 	if (controller != Nil && !controller_done) {
 		controller_done = 1;
 		ui_hook(controller, "specifiers", (IMP)ui_specifiers, (IMP *)&ui_orig_specifiers);
