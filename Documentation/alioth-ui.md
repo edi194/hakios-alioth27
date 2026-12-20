@@ -186,3 +186,28 @@ ebf8ff8aff59080a60cf1f31464631c566da915c0bd37e89c52405590377fd46, kernel
 356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4, libhakios-ui
 c3345c7ca2ab6d7a596e2f893e91013efbe3dfab68ffe03bc488f401ff7ecdd1. Test 130 s,
 screenshots 60/90/115.
+
+## 2026-12-20: cellular10b, the Wallet alert, and cellular10c
+
+cellular10b (ab1996a8...) ran its plan fully (line 2 wait 6 through line 10
+wait 15), and the STK stub worked, but Settings never opened Cellular: the
+Wallet notification alert is SpringBoard's, not in Preferences' tree, so
+ui-plan's "tap Allow" found nothing (no Allow of 165 elements), and the
+ui-ax dumps were the Settings sidebar. libhakios-ui said once that
+PSUICellularController and the plan cache were not loaded yet, and then no
+ui-cell line followed. The URL prefs:root=Cellular was asked of SpringBoard but
+left Settings on its sidebar. CommCenter stayed PID 41 (no crash) and reported
+2 plans. The unlock swipes worked; the alert was the blocker.
+
+d485bdcd fixes the test: the job taps Don't Allow twice at 0.28/0.596 after
+Settings is up, opens Cellular with prefs:root=MOBILE_DATA_SETTINGS_ID (the URL
+the earlier Cellular job used), and the plan dumps 25 s after launch, scrolls and
+dumps About 12 s later.
+
+cellular10c is built and not run: run27-modem-savant-ui-cellular10c.bin
+4d8473704cb72e80ce988cecd41d55d0a71abfe2c3bbf2e17413a0757db9a6fb, root
+root26-ui-savant-settings-r4a.apfs
+abc1ee059ecb727dc3949cbb59d8e6b34a7c2fa4c8d225859e5a2b5a55c96b10, kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4. It also has
+ui_stub_cpd=0, so the real CellularPlanDaemon is asked instead of the stub (the
+plan cache was empty with the stub). Test 130 s, screenshots 60/90/115.
