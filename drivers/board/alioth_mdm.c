@@ -183,6 +183,7 @@ mdm_say(const char *format, ...)
  * bridge (umi_baseband.h).
  */
 static uint64_t since_reset_ms(void);
+static uint64_t mdm_now_ms(void);
 #define MDM_MILESTONES          64
 #define MDM_MILESTONE_LEN       176
 static char mdm_milestones[MDM_MILESTONES][MDM_MILESTONE_LEN];
@@ -309,6 +310,16 @@ since_reset_ms(void)
 		return 0;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - reset_at, &ns);
+	return ns / 1000000;
+}
+
+/* Milliseconds since the boot, for timing that must not follow the modem's resets. */
+static uint64_t
+mdm_now_ms(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000000;
 }
 
@@ -660,6 +671,7 @@ step_pcie2(void)
 	}
 	say("mdm: 3: THE LINK IS UP %llu ms after the reset: status %#x (Gen%u x%u)\n", since_reset_ms(), rd(dbi + 0x80),
 	    (rd(dbi + 0x80) >> 16) & 0xf, (rd(dbi + 0x80) >> 20) & 0x3f);
+	mdm_milestone("PCIe link up");
 	/* The link can report up at Gen1 and finish training to the target a moment later; MHI started in
 	 * between was seen to take the endpoint away (the first IP_HW0 open, MHISTATUS all ones). */
 	{
@@ -1941,6 +1953,7 @@ step_mhi(void)
 	    gpio_in(GPIO_MDM2AP_ERRFATAL));
 	if (error == 0) {
 		umi_bb_bootstage(1);            /* SBL: ABM's stage between PBL (0) and AMSS (2) */
+		mdm_milestone("MHI ready, EE %u", mhi.ee);
 	}
 	if (error != 0) {
 		/* the link and both ends' PCI status (bits 28/29: a target/master abort received, 27 signalled, 30 SERR):
@@ -5670,27 +5683,27 @@ alioth_mdm_quiesce(void)
 static void
 mdm_watchdog_thread(__unused void *arg, __unused wait_result_t wr_result)
 {
-	uint32_t last_head = 0, last_count = 0, quiet_s = 0, warned = 0;
+	uint32_t last_head = 0, last_count = 0, warned_ms = 0;
+	uint64_t last_change = mdm_now_ms();
 
 	for (;;) {
-		delay(20 * 1000);
-		mdm_milestones_replay();
+		delay_for_interval(5, NSEC_PER_SEC);
+		const uint64_t now = mdm_now_ms();
 		const uint32_t head = mdm_milestone_head, count = mdm_milestone_count;
 
-		if (head == last_head && count == last_count) {
-			quiet_s += 20;
-			if (quiet_s >= 120 && quiet_s != warned) {
-				warned = quiet_s;
-				say("mdm: cc: no new milestone for %u s (bring-up marked %u, link state %d, restarts %u)\n",
-				    quiet_s, __atomic_load_n(&mdm_bringing_up, __ATOMIC_ACQUIRE),
-				    __atomic_load_n(&mdm_link_state, __ATOMIC_RELAXED), mdm_restart_count);
-			}
-		} else {
-			quiet_s = 0;
-			warned = 0;
+		if (head != last_head || count != last_count) {
+			/* only when the ring changed: the replay is ~70 lines and filled the whole log in v22 */
+			mdm_milestones_replay();
+			last_head = head;
+			last_count = count;
+			last_change = now;
+			warned_ms = 0;
+		} else if (now - last_change >= 60000u && now - last_change - warned_ms >= 60000u) {
+			warned_ms = (uint32_t)(now - last_change);
+			say("mdm: cc: no new milestone for %u s (bring-up marked %u, link state %d, restarts %u)\n",
+			    warned_ms / 1000u, __atomic_load_n(&mdm_bringing_up, __ATOMIC_ACQUIRE),
+			    __atomic_load_n(&mdm_link_state, __ATOMIC_RELAXED), mdm_restart_count);
 		}
-		last_head = head;
-		last_count = count;
 	}
 }
 
@@ -5766,7 +5779,9 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 
 			/* Before the PERST and the SMMU teardown: try the MHI bring-up again on the link as it
 			 * is. No power-on, no restart spent; if it fails the normal restart follows. */
-			if (!soft && soft_tries < 2 && mhi.poisoned &&
+			/* Only when the MHI registers answer again: retrying on a dead BAR left the
+			 * 2026-12-20 run in a state where no later power-on brought the link back. */
+			if (!soft && soft_tries < 1 && mhi.poisoned && rd(bar + 0x48) != UINT32_MAX &&
 			    (!PE_parse_boot_argn("mdm_soft_recover", &soft_arg, sizeof(soft_arg)) || soft_arg != 0)) {
 				soft_tries++;
 				soft = true;
