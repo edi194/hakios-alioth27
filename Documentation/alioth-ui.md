@@ -129,3 +129,35 @@ matter, not a ui-savant change.
   pattern as needToLaunchSetUpeSIM), so Preferences does not wait on CommCenter.
 - cellular9b (plan logging, ui_stub_cpd=0 option, dualsim=1, frozen modem kernel
   13a6cebd) is queued, not built yet: no payload SHA.
+
+## 2026-12-20: cellular9b, the SIGBUS and the second SIM
+
+cellular9b (run27-modem-savant-ui-cellular9.bin, c2dbaabe..., root r3x, kernel 13a6cebd, dualsim=1):
+
+- CT returned SlotOne and SlotTwo (SIM present, good, exposed, voice+data); CommCenter
+  showed Orange_pl (kOne) and Play_pl (kTwo). Preferences still logged "showing single sim
+  specifiers" at 22:21:20.008 and the subscription menus group was given only SlotOne,
+  while DataSpecifier saw 2 subscription contexts and 0 plan items.
+- In SettingsCellularUI (extracted from the dyld shared cache with ipsw),
+  -[PSUICellularController deviceIsDualSIMCapableAndPlansExist] checks the plan, carrier
+  and remote plan arrays; the CellularPlanDaemon stub leaves them empty. libhakios-ui now
+  logs the controller and plan-cache ivars and, with ui_force_dualsim=1, answers YES and
+  reloads the specifiers once.
+- CommCenter[41] ended with SIGBUS (signal 10) at pc 100b9819c = CommCenter+0x96019c,
+  a function prologue on the same 16 KB page as the needToLaunch patch at 0x960420.
+  cap_make_writable asked for RW|COPY without EXECUTE and never restored the page; code
+  now gets EXECUTE and the page is restored to RX after the write.
+- getSIMToolkitMenuForContext was the last request before the watchdog-like restart in
+  cellular8-r3w. libhakios-commcenter scans the class list for it and, for a void
+  (context, block) method, answers the block with an empty NSArray.
+
+cellular10 is built and not run: run27-modem-savant-ui-cellular10.bin
+eaadaa43b4a90be8abb4aff3deed9cba67f29bc8539f4dd20f197ee36306116c, root
+root26-ui-savant-settings-r3y.apfs
+c154b3c59c08bda2a73a62542369ad258b3cd2e9e47056eced78b1ebd40629f0, frozen modem kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4 (modem-savant
+4a95b3fa). rc.jobs.modem-ui-cellular2 opens Cellular and About by URL, and
+ui-plan-cellular3 dumps Cellular, scrolls twice and dumps About. The cmdline has
+dualsim=1 ui_force_dualsim=1 ui_plan=ui-plan-cellular3. Test 130 s, screenshots
+60/90/115; look for "ui-plan: line ..." (now timestamped through oslog), the Orange and
+Play sections, and deviceIsDualSIMCapableAndPlansExist 1.
