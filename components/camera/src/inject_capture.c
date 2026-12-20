@@ -1489,6 +1489,8 @@ dump_connection(id connection)
 			continue;
 		}
 		keys = attribute_of(object, "specifiedAttachedMediaKeys");
+		say("hakios: cameracaptured:     %s specified media keys %s (%s)\n", side, object_text(keys),
+		    keys != NULL ? object_getClassName(keys) : "-");
 		if (keys != NULL) {
 			long count = ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
 
@@ -1513,6 +1515,7 @@ static BOOL
 resolve_connection(id self, SEL selector)
 {
 	id output = attribute_of(self, "output");
+	id input = attribute_of(self, "input");
 	id configuration = attribute_of(output, "primaryMediaConfiguration");
 	int passthrough = -1;
 	BOOL resolved;
@@ -1527,6 +1530,35 @@ resolve_connection(id self, SEL selector)
 			((void (*)(id, SEL, int))objc_msgSend)(configuration, sel_registerName("setPassthroughMode:"), 0);
 			say("hakios: cameracaptured: the passthrough of %s set 0 (was %d) for the resolution\n",
 			    object_text(output), passthrough);
+		}
+	}
+	/*
+	 * The other side of it: an input in passthrough with no driving input and no format of its
+	 * own cannot resolve one from [any] requirements (v57: Still Image Time Machine ->
+	 * Still Image Coordinator). The output's resolved format is given to it first, and its
+	 * passthrough taken away, as for the output above.
+	 */
+	{
+		id format = attribute_of(output, "format");
+		id input_format = attribute_of(input, "format");
+
+		if (format != NULL && input_format == NULL) {
+			int input_passthrough = -1;
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("passthroughMode"))) {
+				input_passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(input, sel_registerName("passthroughMode"));
+			}
+			if (input_passthrough != 0 && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(input,
+			    sel_registerName("respondsToSelector:"), sel_registerName("setPassthroughMode:"))) {
+				((void (*)(id, SEL, int))objc_msgSend)(input, sel_registerName("setPassthroughMode:"), 0);
+			}
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("setFormat:"))) {
+				((void (*)(id, SEL, id))objc_msgSend)(input, sel_registerName("setFormat:"), format);
+				say("hakios: cameracaptured: the input of %s given the output's format %s (its passthrough %d)\n",
+				    object_text(self), object_text(format), input_passthrough);
+			}
 		}
 	}
 	resolved = original_resolve_connection(self, selector);
