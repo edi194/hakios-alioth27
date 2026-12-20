@@ -1562,6 +1562,44 @@ mdm_image(__unused void *context, uint64_t id, uint64_t *size)
 }
 
 /*
+ * ASPM off on both ends of PCIe2 before the first DMA. The r8q trees add no_aspm=true and
+ * pci_disable_link_state(PCIE_LINK_STATE_ALL), and alioth's stock tree says qcom,no-l0s-supported: a
+ * link that goes away on its first transfer is the classic L0s/L1 symptom. Only the ASPM enable bits
+ * are cleared (device control and link control, bits 0-1); nothing else in the config space changes.
+ */
+static void
+pcie_aspm_off(const char *when)
+{
+	uint32_t at = rd(conf + 0x34) & 0xfc, pcie = 0;
+
+	for (unsigned n = 0; at >= 0x40 && at < 0x100 && n < 32; n++) {
+		const uint32_t head = rd(conf + at);
+
+		if ((head & 0xff) == 0x10) {
+			pcie = at;
+			break;
+		}
+		at = (head >> 8) & 0xfc;
+	}
+	if (pcie != 0) {
+		const uint32_t device = rd(conf + pcie + 8), link = rd(conf + pcie + 0x10);
+
+		wr(conf + pcie + 8, device & ~3u);
+		wr(conf + pcie + 0x10, link & ~3u);
+		say("mdm: %s: endpoint ASPM off: device control %#x -> %#x, link control %#x -> %#x\n", when,
+		    device, rd(conf + pcie + 8), link, rd(conf + pcie + 0x10));
+	}
+	{
+		const uint32_t device = rd(dbi + 0x78), link = rd(dbi + 0x80);
+
+		wr(dbi + 0x78, device & ~3u);
+		wr(dbi + 0x80, link & ~3u);
+		say("mdm: %s: root ASPM off: device control %#x -> %#x, link control %#x -> %#x\n", when,
+		    device, rd(dbi + 0x78), link, rd(dbi + 0x80));
+	}
+}
+
+/*
  * Both ends' PCIe error state (did the modem's reads come back whole?): the endpoint's PCI Express capability (found
  * through its list: device control/status -- the correctable, non-fatal, fatal and unsupported-request flags, MPS,
  * MRRS -- and the link status) and its AER (extended capability 1: uncorrectable/correctable status, the header log
@@ -1712,6 +1750,7 @@ step_mhi(void)
 		{ 2, ALIOTH_MHI_TO_DEVICE, 1 }, { 3, ALIOTH_MHI_FROM_DEVICE, 1 }, { 25, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 10, ALIOTH_MHI_TO_DEVICE, 1 }, { 11, ALIOTH_MHI_FROM_DEVICE, 1 },
 		{ 20, ALIOTH_MHI_TO_DEVICE, 2 }, { 21, ALIOTH_MHI_FROM_DEVICE, 2 },
+		{ 18, ALIOTH_MHI_TO_DEVICE, 2 }, { 19, ALIOTH_MHI_FROM_DEVICE, 2 },   /* IP_CTRL: DTR/RTS */
 		{ 100, ALIOTH_MHI_TO_DEVICE, 4 }, { 101, ALIOTH_MHI_FROM_DEVICE, 5 },
 	};
 	uint64_t size = sbl_size;
@@ -1810,6 +1849,7 @@ step_mhi(void)
 				    "only its first 64 KB", corrupt == 4 ? 0x10000ull : at);
 			}
 		}
+		pcie_aspm_off("4: before BHI");
 		pcie_errors("4: before BHI");
 		say("mdm: 4: BHI %llu ms after the reset (Android: some 300)\n", since_reset_ms());
 		error = alioth_mhi_bhi(&mhi, image, (size_t)size, 2000);
@@ -3875,6 +3915,42 @@ static uint8_t iphw_rx_buf[IPHW_PACKET], iphw_tx_buf[IPHW_PACKET];
 static uint32_t iphw_rx_partial;
 static bool iphw_rx_skip;
 
+/* IP_CTRL, channels 18/19: the host's DTR/RTS state to the modem (Linux mhi_wwan_ctrl). */
+#define IPCTL_TO_DEVICE         18u
+#define IPCTL_FROM_DEVICE       19u
+#define IPCTL_EVENT_RING        2u
+#define IPCTL_ELEMENTS          16u
+#define IPCTL_SLOT              256u
+static bool ipctl_tx_open, ipctl_rx_open;
+static uint32_t ipctl_rx_count;
+
+static void
+ipctl_received(__unused void *context, __unused unsigned channel, __unused const uint8_t *bytes, __unused uint32_t length,
+    __unused bool end)
+{
+	ipctl_rx_count++;
+}
+
+/* struct mhi_dtr_ctrl_msg (Linux mhi_wwan_ctrl.c): preamble 'CTRL', host-state id 0x10, the data
+ * channel's UL id, size 4, and the TIOCM bits mapped to DTR bit 0 / RTS bit 1. */
+static int
+ipctl_dtr(uint32_t bits)
+{
+	uint8_t msg[20];
+	const uint32_t words[5] = { 0x4C525443u, 0x10u, IPHW_TO_DEVICE, 4u, bits };
+
+	if (!ipctl_tx_open) {
+		return -1;
+	}
+	for (unsigned i = 0; i < 5; i++) {
+		msg[i * 4] = (uint8_t)words[i];
+		msg[i * 4 + 1] = (uint8_t)(words[i] >> 8);
+		msg[i * 4 + 2] = (uint8_t)(words[i] >> 16);
+		msg[i * 4 + 3] = (uint8_t)(words[i] >> 24);
+	}
+	return alioth_mhi_send(&mhi, IPCTL_TO_DEVICE, msg, sizeof msg, true, 0);
+}
+
 static struct {
 	uint16_t primary_gw, secondary_gw;
 	unsigned card_present;
@@ -4748,6 +4824,8 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 					return err;
 				}
 				iphw_tx_open = true;
+				if (ipctl_tx_open)
+					say("mdm: cc: IP_CTRL DTR/RTS sent (%d)\n", ipctl_dtr(3));
 			}
 		}
 		if (hw_late) {
@@ -4928,6 +5006,13 @@ step_cc(void)
 	(void)alioth_mhi_open(&mhi, EFS_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT, NULL, NULL);
 	efs.open = alioth_mhi_open(&mhi, EFS_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT,
 	    efs_received, NULL) == 0;
+	ipctl_tx_open = alioth_mhi_open(&mhi, IPCTL_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPCTL_EVENT_RING, IPCTL_ELEMENTS,
+	    IPCTL_SLOT, NULL, NULL) == 0;
+	ipctl_rx_open = alioth_mhi_open(&mhi, IPCTL_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPCTL_EVENT_RING, IPCTL_ELEMENTS,
+	    IPCTL_SLOT, ipctl_received, NULL) == 0;
+	if (!ipctl_tx_open || !ipctl_rx_open)
+		say("mdm: cc: IP_CTRL 18/19 not open (tx %d rx %d); no DTR/RTS to the modem\n", ipctl_tx_open ? 1 : 0,
+		    ipctl_rx_open ? 1 : 0);
 	/* sat-diag: satellite stays OFF here; armed late at first call conversation (voice_sat=1) */
 
 	/* Hello + wildcard lookup + early announcement */
@@ -5097,6 +5182,17 @@ step_cc(void)
 				(void)cc_service_drain(NULL);
 				delay_for_interval(100, NSEC_PER_MSEC);
 			}
+		}
+	}
+	{
+		uint32_t m3 = 1;
+
+		/* The downstream tree suspends and resumes PCIe 200 ms after mission mode; this is the
+		 * MHI half of that (M3, 50 ms, M0), before the data path is configured. */
+		if ((!PE_parse_boot_argn("mdm_m3", &m3, sizeof(m3)) || m3 != 0) && !mhi.poisoned) {
+			const int merr = alioth_mhi_m3_cycle(&mhi, 50);
+
+			say("mdm: cc: M3 cycle before IP_HW0: %s (%d)\n", merr == 0 ? "M3 entered and left" : "refused", merr);
 		}
 	}
 	if (cc_find_service(0x1au, &wda_node, &wda_port)) {

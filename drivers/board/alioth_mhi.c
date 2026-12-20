@@ -580,6 +580,51 @@ alioth_mhi_enable_hw_events(struct alioth_mhi *host)
 	return 0;
 }
 
+/*
+ * M3 -> M0 once (Linux mhi_pm_m3 / mhi_pm_m0: the MHICTRL state field to MHI_STATE_M3, then back to M0).
+ * The alioth downstream tree does a suspend/resume 200 ms after mission mode ("device switch to mission
+ * mode pcie phy settings") and this brings none. The device may refuse M3: M0 is written back either way
+ * and 0 is returned only when M3 was really entered (the caller goes on regardless).
+ */
+int
+alioth_mhi_m3_cycle(struct alioth_mhi *host, unsigned dwell_ms)
+{
+	uint32_t status = 0, control;
+	unsigned ms;
+	bool entered = false;
+
+	if (host == NULL || host->io == NULL || host->poisoned || !host->ready) {
+		return EINVAL;
+	}
+	control = rd(host, MHICTRL);
+	if (control == UINT32_MAX) {
+		return EIO;
+	}
+	wr(host, MHICTRL, (control & ~0xff00u) | 5u << 8);       /* MHI_STATE_M3 */
+	for (ms = 0; ms < 200; ms++) {
+		status = rd(host, MHISTATUS);
+		if (status != UINT32_MAX && STATE_OF(status) == 5u) {
+			entered = true;
+			break;
+		}
+		host->io->delay_us(host->io->context, 1000);
+	}
+	if (entered) {
+		host->io->delay_us(host->io->context, dwell_ms * 1000);
+	}
+	control = rd(host, MHICTRL);
+	wr(host, MHICTRL, (control & ~0xff00u) | STATE_M0 << 8); /* M0 again */
+	for (ms = 0; ms < 500; ms++) {
+		status = rd(host, MHISTATUS);
+		if (status != UINT32_MAX && STATE_OF(status) == STATE_M0) {
+			break;
+		}
+		host->io->delay_us(host->io->context, 1000);
+	}
+	say(host, "MHI: M3 cycle: entered, dwell ms, state after", entered ? 1u : 0u, dwell_ms, status);
+	return entered ? 0 : ETIMEDOUT;
+}
+
 /* an empty buffer for the device at the ring's write end: the slot of the same index */
 static void
 post_buffer(struct alioth_mhi_channel *c)
@@ -747,8 +792,9 @@ alioth_mhi_poll(struct alioth_mhi *host)
 	}
 	status = rd(host, MHISTATUS);
 	if (status == UINT32_MAX) {
-		/* A single all-ones BAR read can be a transient link/endpoint state (see BHI note above). */
-		for (unsigned tries = 1; tries <= 50; tries++) {
+		/* A single all-ones BAR read can be a transient link/endpoint state (see BHI note above): give
+		 * the link a second before calling it down (was 50 ms). */
+		for (unsigned tries = 1; tries <= 1000; tries++) {
 			host->io->delay_us(host->io->context, 1000);
 			status = rd(host, MHISTATUS);
 			if (status != UINT32_MAX) {
@@ -762,7 +808,7 @@ alioth_mhi_poll(struct alioth_mhi *host)
 		/* Not a device error: the endpoint does not answer at all (link down, or the X55 in reset). Linux
 		 * mhi_pci_is_alive() treats an all-ones vendor/device the same way; a real error is bit 2 of a
 		 * readable status. */
-		say(host, "MHI: the link is down (MHISTATUS all ones for 50 ms): control, execution environment",
+		say(host, "MHI: the link is down (MHISTATUS all ones for 1000 ms): control, execution environment",
 		    rd(host, MHICTRL), rd(host, host->bhi + BHI_EXECENV), 0);
 		host->poisoned = true;
 		return EIO;
@@ -864,7 +910,7 @@ command(struct alioth_mhi *host, unsigned type, unsigned number)
 	uint32_t st = rd(host, MHISTATUS);
 	say(host, "MHI: A COMMAND WAS NOT ANSWERED: type, channel, status", type, number, st);
 	/* Deferrable IP_HW0 channel startup should not poison a live M0 AMSS link if it timed out. */
-	if (((type == TYPE_START_CHANNEL && number >= 100) ||
+	if (((type == TYPE_START_CHANNEL && number >= 100) || number == 18 || number == 19 ||
 	    number == 50 || number == 51 || number == 70 || number == 71 || number == 80 || number == 81) &&
 	    st != UINT32_MAX && !(st & STATUS_SYSERR) && STATE_OF(st) == STATE_M0) {
 		host->commands.rp = after;

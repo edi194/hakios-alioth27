@@ -114,6 +114,8 @@ int alioth_mhi_close(struct alioth_mhi *, unsigned channel);
 int alioth_mhi_send(struct alioth_mhi *, unsigned channel, const void *, uint32_t, bool last, unsigned timeout_ms);
 /* Everything the device has reported so far (receive callbacks run from here; they must not call into the host). */
 int alioth_mhi_enable_hw_events(struct alioth_mhi *);
+/* M3 then M0 once (50 ms in M3): 0 when M3 was entered, ETIMEDOUT when refused; M0 is restored either way. */
+int alioth_mhi_m3_cycle(struct alioth_mhi *, unsigned dwell_ms);
 uint32_t alioth_mhi_tx_room(const struct alioth_mhi *, unsigned channel);
 int alioth_mhi_poll(struct alioth_mhi *);
 int alioth_mhi_wait_ee(struct alioth_mhi *, uint32_t ee, unsigned timeout_ms);
