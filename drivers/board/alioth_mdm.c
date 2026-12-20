@@ -1704,6 +1704,19 @@ pcie_errors(const char *when)
 	}
 }
 
+/* Called by the MHI host (alioth_mhi.c) when the device stops answering or reports SYS_ERR: the PCIe link
+ * state tells an AP-side link loss (LTSSM down, endpoint gone) from a modem-side failure (link L0, endpoint
+ * there). One line, plus a milestone so it survives the log's truncation. */
+void
+mdm_mhi_link_down(const char *what)
+{
+	const uint32_t id = rd(conf), command = rd(conf + 4), link = rd(dbi + 0x80), ltssm = rd(parf + 0x24);
+
+	mdm_milestone("MHI %s", what);
+	say("mdm: MHI %s: endpoint id %#x command %#x; root link control/status %#x LTSSM %#x; MDM2AP_STATUS %d ERRFATAL %d\n",
+	    what, id, command, link, ltssm, gpio_in(GPIO_MDM2AP_STATUS), gpio_in(GPIO_MDM2AP_ERRFATAL));
+}
+
 /*
  * mdm_msi=1: the GIC's SETSPI page put at the window's last page (a device's page, MAIR entry 2), then the endpoint's
  * MSI capability given that address and the data MDM_MSI_SPI, with every vector it offers, and switched on -- the
@@ -4864,6 +4877,7 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 					return err;
 				}
 				iphw_rx_open = true;
+				mdm_milestone("IP_HW0 RX open");
 			} else if (!rx && !iphw_tx_open) {
 				alioth_mhi_report_state(&mhi);
 				err = alioth_mhi_open(&mhi, IPHW_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPHW_TX_ER, elements,
@@ -4874,6 +4888,7 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 					return err;
 				}
 				iphw_tx_open = true;
+				mdm_milestone("IP_HW0 TX open");
 				if (ipctl_tx_open)
 					say("mdm: cc: IP_CTRL DTR/RTS sent (%d)\n", ipctl_dtr(3));
 			}

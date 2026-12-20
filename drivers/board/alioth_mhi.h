@@ -114,6 +114,8 @@ int alioth_mhi_close(struct alioth_mhi *, unsigned channel);
 int alioth_mhi_send(struct alioth_mhi *, unsigned channel, const void *, uint32_t, bool last, unsigned timeout_ms);
 /* Everything the device has reported so far (receive callbacks run from here; they must not call into the host). */
 int alioth_mhi_enable_hw_events(struct alioth_mhi *);
+/* The MHI host lost the device (all ones) or saw SYS_ERR: the board driver logs the PCIe link state. */
+void mdm_mhi_link_down(const char *what);
 /* M3 then M0 once (50 ms in M3): 0 when M3 was entered, ETIMEDOUT when refused; M0 is restored either way. */
 int alioth_mhi_m3_cycle(struct alioth_mhi *, unsigned dwell_ms);
 uint32_t alioth_mhi_tx_room(const struct alioth_mhi *, unsigned channel);

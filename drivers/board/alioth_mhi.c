@@ -794,7 +794,7 @@ alioth_mhi_poll(struct alioth_mhi *host)
 	if (status == UINT32_MAX) {
 		/* A single all-ones BAR read can be a transient link/endpoint state (see BHI note above): give
 		 * the link a second before calling it down (was 50 ms). */
-		for (unsigned tries = 1; tries <= 1000; tries++) {
+		for (unsigned tries = 1; tries <= 2000; tries++) {
 			host->io->delay_us(host->io->context, 1000);
 			status = rd(host, MHISTATUS);
 			if (status != UINT32_MAX) {
@@ -808,13 +808,15 @@ alioth_mhi_poll(struct alioth_mhi *host)
 		/* Not a device error: the endpoint does not answer at all (link down, or the X55 in reset). Linux
 		 * mhi_pci_is_alive() treats an all-ones vendor/device the same way; a real error is bit 2 of a
 		 * readable status. */
-		say(host, "MHI: the link is down (MHISTATUS all ones for 1000 ms): control, execution environment",
+		say(host, "MHI: the link is down (MHISTATUS all ones for 2000 ms): control, execution environment",
 		    rd(host, MHICTRL), rd(host, host->bhi + BHI_EXECENV), 0);
+		mdm_mhi_link_down("link down");
 		host->poisoned = true;
 		return EIO;
 	}
 	if (status & STATUS_SYSERR) {
 		say(host, "MHI: SYS_ERR: status, execution environment", status, rd(host, host->bhi + BHI_EXECENV), 0);
+		mdm_mhi_link_down("SYS_ERR");
 		say(host, "MHI:   control, config, BHI error code", rd(host, MHICTRL), rd(host, MHICFG), rd(host, host->bhi + BHI_ERRCODE));
 		say(host, "MHI:   BHI debug 1, 2, 3", rd(host, host->bhi + BHI_ERRDBG1), rd(host, host->bhi + BHI_ERRDBG1 + 4),
 		    rd(host, host->bhi + BHI_ERRDBG1 + 8));
