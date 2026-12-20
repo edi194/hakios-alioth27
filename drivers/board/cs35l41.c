@@ -142,6 +142,91 @@ read32(uint8_t address, uint32_t reg, uint32_t *value)
 	return answered;
 }
 
+/* ---- the amplifiers' start -------------------------------------------------------------------- */
+/* As Linux's include/sound/cs35l41.h names them, and as the working mainline alioth config has them. */
+#define CS35L41_SP_FORMAT        0x00004808u
+#define CS35L41_SP_RX_WL         0x00004840u
+#define CS35L41_GLOBAL_CLK_CTRL  0x00002c0cu
+#define CS35L41_PLL_CLK_CTRL     0x00002c04u
+#define CS35L41_DAC_PCM1_SRC     0x00004c00u
+#define CS35L41_SP_FRAME_RX_SLOT 0x00004820u
+#define CS35L41_BSTCVRT_COEFF    0x00003810u
+#define CS35L41_BSTCVRT_SLOPE_LBST 0x00003814u
+#define CS35L41_BSTCVRT_PEAK_CUR 0x00003808u
+#define CS35L41_VPBR_CFG         0x00006404u
+#define CS35L41_PWR_CTRL1        0x00002014u
+#define CS35L41_PWR_CTRL2        0x00002018u
+#define CS35L41_IRQ1_STATUS1     0x00010010u
+#define CS35L41_AMP_DIG_VOL_CTRL 0x00006000u
+#define CS35L41_PUP_DONE         0x01000000u
+
+/* one 32-bit register of one amplifier written (4 bytes of address, then 4 of data) */
+static bool
+write32(uint8_t address, uint32_t reg, uint32_t value)
+{
+	uint8_t bytes[8] = { (uint8_t)(reg >> 24), (uint8_t)(reg >> 16), (uint8_t)(reg >> 8), (uint8_t)reg,
+		(uint8_t)(value >> 24), (uint8_t)(value >> 16), (uint8_t)(value >> 8), (uint8_t)value };
+	bool answered;
+
+	if (!i2c_gpio_take(&bus)) {
+		return false;
+	}
+	i2c_gpio_start(&bus);
+	answered = i2c_gpio_write(&bus, (uint8_t)(address << 1));
+	for (unsigned i = 0; answered && i < sizeof(bytes); i++) {
+		answered = i2c_gpio_write(&bus, bytes[i]);
+	}
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	return answered;
+}
+
+static bool
+amp_update(uint8_t address, uint32_t reg, uint32_t mask, uint32_t value)
+{
+	uint32_t old = 0;
+
+	return read32(address, reg, &old) && write32(address, reg, (old & ~mask) | (value & mask));
+}
+
+/* The amplifier started, as mainline alioth has it working: I2S slave, 16-bit RX, 48 kHz, the PLL from
+ * SCLK at 1.536 MHz, the DAC from ASP RX1 on the two slots; its boost's limits; GLOBAL_EN and AMP_EN;
+ * PUP_DONE waited for (it NACKs until then) and cleared; 0 dB. */
+static bool
+amp_start(uint8_t address)
+{
+	uint32_t status = 0;
+
+	if (!amp_update(address, CS35L41_SP_FORMAT, 0xff000711u, 16u << 24 | 2u << 8) ||
+	    !amp_update(address, CS35L41_SP_RX_WL, 0x3fu, 16) ||
+	    !amp_update(address, CS35L41_GLOBAL_CLK_CTRL, 0x1fu, 3) ||            /* 48 kHz */
+	    !write32(address, CS35L41_PLL_CLK_CTRL, 0x370) ||                     /* refclk 0x1b = 1.536 MHz, SCLK, on */
+	    !write32(address, CS35L41_DAC_PCM1_SRC, 8) ||                         /* ASP RX1 */
+	    !write32(address, CS35L41_SP_FRAME_RX_SLOT, 0x100) ||
+	    !write32(address, CS35L41_BSTCVRT_COEFF, 0x2424) ||
+	    !write32(address, CS35L41_BSTCVRT_SLOPE_LBST, 0x7500) ||
+	    !write32(address, CS35L41_BSTCVRT_PEAK_CUR, 0x40) ||
+	    !write32(address, CS35L41_VPBR_CFG, 0x0200530e) ||
+	    !write32(address, CS35L41_PWR_CTRL1, 1) ||                            /* GLOBAL_EN */
+	    !write32(address, CS35L41_PWR_CTRL2, 0x21)) {                         /* AMP_EN */
+		say("cs35l41: %#x: a register of the start did not answer\n", address);
+		return false;
+	}
+	for (unsigned i = 0; i < 100; i++) {
+		if (read32(address, CS35L41_IRQ1_STATUS1, &status) && (status & CS35L41_PUP_DONE)) {
+			break;
+		}
+		wait_ms(1);
+	}
+	say("cs35l41: %#x: IRQ1_STATUS1 %#x: the amplifier %s\n", address, status,
+	    (status & CS35L41_PUP_DONE) ? "IS UP (PUP_DONE)" : "did not come up in 100 ms");
+	if (status & CS35L41_PUP_DONE) {
+		(void)write32(address, CS35L41_IRQ1_STATUS1, CS35L41_PUP_DONE);         /* cleared */
+		(void)write32(address, CS35L41_AMP_DIG_VOL_CTRL, 0x8000);               /* 0 dB, the chip's own default */
+	}
+	return (status & CS35L41_PUP_DONE) != 0;
+}
+
 #define CS35L41_OTP_STATUS     0x0001001cu     /* bit 1: the OTP boot is done (the 16.5 driver waits on it) */
 
 /* each amplifier's chip ID and revision, said; `when` goes before it ("after the boost enable, ").
@@ -882,6 +967,9 @@ hakios_cs35l41_probe(void)
 	interrupts_look();             /* the interrupt pins as the tree wires them, before the bus is tried */
 	i2c_trace(board->cs35l41.address[0]);
 	i2c_trace(board->cs35l41.address[1]);
+	/* the amplifiers started (the bit clock runs): the tone that sound=2 plays comes after this */
+	(void)amp_start(board->cs35l41.address[0]);
+	(void)amp_start(board->cs35l41.address[1]);
 	{
 		/* The pins' roles are the board's word (sda 119, scl 120): the SE3 group names them in no order, so
 		 * the other way round is tried too, as is a slower clock for the bus's rise time. */
