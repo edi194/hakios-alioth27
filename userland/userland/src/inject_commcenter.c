@@ -442,6 +442,24 @@ cap_make_writable(uintptr_t addr)
 	}
 }
 
+/* Give a patched text page its execute right back. vm_protect above passes no
+ * VM_PROT_EXECUTE, so a page that keeps running code (CommCenter+0x960000 holds both
+ * the needToLaunch call and the code the SIGBUS came from, 0x96019c) must be restored. */
+static void
+cap_make_executable(uintptr_t addr)
+{
+	vm_address_t page = (vm_address_t)addr & ~(vm_address_t)(vm_page_size - 1);
+	kern_return_t kr = vm_protect(mach_task_self(), page, (vm_size_t)vm_page_size, FALSE,
+	    VM_PROT_READ | VM_PROT_EXECUTE);
+
+	if (kr != KERN_SUCCESS) {
+		char b[128];
+		snprintf(b, sizeof(b), "hakios.commcenter: vm_protect RX(%p) failed (%d)\n",
+		    (void *)(uintptr_t)page, kr);
+		say_raw(b);
+	}
+}
+
 /* CommCenter's needToLaunchSetUpeSIMWithCompletion handler asks the plan controller, and that
  * call waits for the baseband's answer; in a RAM boot with no answer it never comes, so
  * CommCenter sends no reply and the synchronous caller in Settings hangs on it. The waiting
@@ -511,6 +529,7 @@ patch_need_to_launch(void)
 	cap_make_writable((uintptr_t)insn);
 	*insn = 0xd2800000U;            /* mov x0, #0 */
 	__sync_synchronize();
+	cap_make_executable((uintptr_t)insn);
 	/* (not __builtin___clear_cache: on arm64e it is a call to ___clear_cache, which libSystem does not export) */
 	sys_icache_invalidate(insn, sizeof(*insn));
 	snprintf(b, sizeof(b), "hakios.commcenter: needToLaunchSetUpeSIM call -> NO (%p)\n", (void *)insn);
@@ -566,6 +585,7 @@ hook_personality_create(void)
 	patch_should_boot();
 	cpms_install_fallback();
 	patch_need_to_launch();
+	stub_sim_toolkit();
 	if (dualsim_level() < 1) {
 		say_raw("hakios.commcenter: off (dualsim=1 with mdm_cc=1 turns it on)\n");
 		return;
@@ -886,6 +906,99 @@ cc_scan_labels(void)
 		free(methods);
 	}
 	free(classes);
+}
+
+/* --- the SIM toolkit menu: answer instead of waiting ----------------------------------------
+ *
+ * getSIMToolkitMenuForContext: was the last request CommCenter handled before it disappeared
+ * (watchdog restart, no reply). The handler is an Objective-C method in CommCenter; rather than
+ * an offset, the class list is scanned for its selector and, when the signature is the expected
+ * void (context, block), the implementation is replaced with one that calls the block with an
+ * empty menu. If the method is not there, the log says so and nothing changes.
+ */
+static void (*cc_orig_stk)(id, SEL, id, void (^)(id, id));
+static int cc_stk_tries;
+
+static void
+cc_stk_stub(id self, SEL _cmd, id context, void (^done)(id, id))
+{
+	static int said;
+
+	(void)self;
+	(void)_cmd;
+	(void)context;
+	if (said++ < 6) {
+		say_raw("hakios.commcenter: getSIMToolkitMenuForContext -> empty menu (stub)\n");
+	}
+	if (done != NULL) {
+		Class array = objc_getClass("NSArray");
+		id empty = array != Nil ? ((id (*)(id, SEL))objc_msgSend)((id)array, sel_registerName("array")) : nil;
+
+		done(empty, nil);
+	}
+}
+
+static void
+cc_scan_stk_class(Class cls, int hook)
+{
+	unsigned int count = 0, i;
+	Method *methods = class_copyMethodList(cls, &count);
+
+	for (i = 0; methods != NULL && i < count; i++) {
+		const char *name = sel_getName(method_getName(methods[i]));
+		const char *types;
+		unsigned args;
+		char line[300];
+
+		if (strncmp(name, "getSIMToolkitMenuForContext", 27) != 0) {
+			continue;
+		}
+		types = method_getTypeEncoding(methods[i]);
+		args = method_getNumberOfArguments(methods[i]);
+		snprintf(line, sizeof line, "hakios.commcenter: %s on %s types=%s args=%u\n",
+		    name, class_getName(cls), types != NULL ? types : "?", args);
+		say_raw(line);
+		if (hook && cc_orig_stk == NULL && args == 4 && types != NULL && types[0] == 'v' &&
+		    strstr(types, "@?") != NULL) {
+			cc_orig_stk = (void *)method_getImplementation(methods[i]);
+			method_setImplementation(methods[i], (IMP)cc_stk_stub);
+			say_raw("hakios.commcenter: getSIMToolkitMenuForContext stubbed\n");
+		}
+	}
+	free(methods);
+}
+
+static void
+stub_sim_toolkit(void)
+{
+	int total = objc_getClassList(NULL, 0), i;
+	Class *classes;
+	Class preferred = objc_getClass("CTXPCClientHandler");
+
+	if (total <= 0) {
+		return;
+	}
+	classes = calloc((size_t)total, sizeof(Class));
+	if (classes == NULL) {
+		return;
+	}
+	total = objc_getClassList(classes, total);
+	if (preferred != Nil) {
+		cc_scan_stk_class(preferred, 1);
+	}
+	for (i = 0; i < total; i++) {
+		if (classes[i] != preferred) {
+			cc_scan_stk_class(classes[i], cc_orig_stk == NULL ? 1 : 0);
+		}
+	}
+	free(classes);
+	if (cc_orig_stk == NULL) {
+		say_raw("hakios.commcenter: no getSIMToolkitMenuForContext method found\n");
+		if (cc_stk_tries++ < 2) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+			    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ stub_sim_toolkit(); });
+		}
+	}
 }
 
 __attribute__((constructor)) static void

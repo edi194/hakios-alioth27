@@ -1,0 +1,12 @@
+# Dump Cellular at the top, scrolled to its end, then About -- the job opens both by URL.
+wait 20
+tap Allow
+wait 1
+dump
+scroll 1
+dump
+scroll 2
+dump
+wait 25
+dump
+wait 40
