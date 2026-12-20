@@ -38,7 +38,10 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <execinfo.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -49,6 +52,8 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static int torch = -1;                  /* /dev/hakios-torch */
@@ -58,12 +63,19 @@ static unsigned level_said;
 
 static void
 say(const char *format, ...) __printflike(1, 2);
+static const char *
+object_text(id object);
+static const char *
+error_text(id error);
+static void say_class_methods(Class cls, const char *label);
+static void say_ivars(id object, const char *label);
 static void preview_path(void);
+static uintptr_t cache_slide(void);
 
 static void
 say(const char *format, ...)
 {
-	char line[256];
+	char line[1024];
 	va_list ap;
 	int n;
 
@@ -281,6 +293,41 @@ replace(const char *class_name, const char *selector, const char *types, IMP wit
 	return true;
 }
 
+/*
+ * The original kept before the replacement is set: a method called from every thread
+ * (stringByAppendingPathComponent:) is entered as soon as it is replaced, and its hook
+ * would call a NULL original in between.
+ */
+static bool
+replace_now(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
+{
+	Class cls = objc_getClass(class_name);
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (!types_are(m, types)) {
+		say("hakios: cameracaptured: no -[%s %s] of type %s: left alone\n", class_name, selector, types);
+		return false;
+	}
+	*original = method_getImplementation(m);
+	method_setImplementation(m, with);
+	return true;
+}
+
+static bool
+replace_class_now(const char *class_name, const char *selector, const char *types, IMP with, IMP *original)
+{
+	Class cls = objc_getClass(class_name);
+	Method m = cls ? class_getClassMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (!types_are(m, types)) {
+		say("hakios: cameracaptured: no +[%s %s] of type %s: left alone\n", class_name, selector, types);
+		return false;
+	}
+	*original = method_getImplementation(m);
+	method_setImplementation(m, with);
+	return true;
+}
+
 static void
 flashlight_init(void)
 {
@@ -460,14 +507,112 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
+/* the picture a four character code is */
+static const char *
+fourcc(unsigned code)
+{
+	static char buffers[4][8];
+	static unsigned n;
+	char *buffer = buffers[n++ % 4];
+
+	buffer[0] = (char)(code >> 24); buffer[1] = (char)(code >> 16); buffer[2] = (char)(code >> 8);
+	buffer[3] = (char)code; buffer[4] = 0;
+	return buffer;
+}
+
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
+/* the preview's way out: the image queue sink takes the buffers the window server shows */
+typedef void (*image_queue_render_fn)(id, SEL, void *, id);
+static image_queue_render_fn original_image_queue_render;
+
+static void
+image_queue_render(id self, SEL selector, void *sample_buffer, id input)
+{
+	static unsigned told;
+
+	if (sample_buffer != NULL && told < 20) {
+		CMSampleBufferRef sample = (CMSampleBufferRef)sample_buffer;
+		id image = (id)CMSampleBufferGetImageBuffer(sample);
+		size_t width = image != NULL ? CVPixelBufferGetWidth((CVPixelBufferRef)image) : 0;
+		size_t height = image != NULL ? CVPixelBufferGetHeight((CVPixelBufferRef)image) : 0;
+
+		told++;
+		say("hakios: cameracaptured: the image queue sink is given %zux%zu (image %s), input %s\n", width, height,
+		    image != NULL ? "yes" : "no", object_text(input));
+	}
+	original_image_queue_render(self, selector, sample_buffer, input);
+}
+
+typedef void (*ensure_image_queue_fn)(id, SEL);
+static ensure_image_queue_fn original_ensure_image_queue;
+
+static void
+ensure_image_queue(id self, SEL selector)
+{
+	static unsigned told;
+
+	if (told++ < 10) {
+		say("hakios: cameracaptured: the image queue sink makes its queue (slot %ld)\n",
+		    (long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("imageQueueSlot")));
+	}
+	original_ensure_image_queue(self, selector);
+}
+
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
 
 static void
 emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 {
+	static unsigned told, luma_told;
+
 	if (sample_buffer != NULL) {
+		if (told < 60) {
+			CMSampleBufferRef sample = (CMSampleBufferRef)sample_buffer;
+			id image = (id)CMSampleBufferGetImageBuffer(sample);
+			size_t width = image != NULL ? CVPixelBufferGetWidth((CVPixelBufferRef)image) : 0;
+			size_t height = image != NULL ? CVPixelBufferGetHeight((CVPixelBufferRef)image) : 0;
+			unsigned format = image != NULL ? CVPixelBufferGetPixelFormatType((CVPixelBufferRef)image) : 0;
+
+			{
+				id name = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
+				id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+				const char *text = name != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(name, sel_registerName("UTF8String")) : NULL;
+
+				told++;
+				say("hakios: cameracaptured: emitted from %s %s (%s): %zux%zu %s (image %s)\n", node != NULL ?
+				    object_getClassName(node) : "?", text != NULL ? text : "?", object_getClassName(self), width, height,
+				    fourcc(format), image != NULL ? "yes" : "no");
+				/* the preview's picture, read: is it black (the stream) or is it not shown (the layer)? */
+				if (image != NULL && text != NULL && strstr(text, "Preview") != NULL && luma_told < 6 &&
+				    CVPixelBufferLockBaseAddress((CVPixelBufferRef)image, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+					size_t plane_width = CVPixelBufferGetWidthOfPlane((CVPixelBufferRef)image, 0);
+					size_t plane_height = CVPixelBufferGetHeightOfPlane((CVPixelBufferRef)image, 0);
+					size_t stride = CVPixelBufferGetBytesPerRowOfPlane((CVPixelBufferRef)image, 0);
+					const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane((CVPixelBufferRef)image, 0);
+
+					if (base != NULL && stride != 0) {
+						unsigned long long sum = 0;
+						unsigned minimum = 255, maximum = 0, samples = 0;
+
+						for (size_t y = 0; y < plane_height; y += 8) {
+							for (size_t x = 0; x < plane_width; x += 8) {
+								unsigned value = base[y * stride + x];
+
+								sum += value;
+								samples++;
+								minimum = value < minimum ? value : minimum;
+								maximum = value > maximum ? value : maximum;
+							}
+						}
+						luma_told++;
+						say("hakios: cameracaptured:   its luma: average %.1f, minimum %u, maximum %u, %u samples\n",
+						    samples != 0 ? (double)sum / samples : 0.0, minimum, maximum, samples);
+					}
+					CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)image, kCVPixelBufferLock_ReadOnly);
+				}
+			}
+		}
 		original_emit(self, selector, sample_buffer);
 	}
 }
@@ -538,9 +683,9 @@ static attribute_getter original_device_type, original_position, original_source
 static const char *
 object_text(id object)
 {
-	static char buffers[4][128];
+	static char buffers[24][512];
 	static unsigned n;
-	char *buffer = buffers[n++ % 4];
+	char *buffer = buffers[n++ % 8];
 	const char *text = NULL;
 
 	if (object != NULL) {
@@ -548,6 +693,12 @@ object_text(id object)
 
 		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, utf8)) {
 			text = ((const char *(*)(id, SEL))objc_msgSend)(object, utf8);
+		} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, sel_registerName("description"))) {
+		id described = ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("description"));
+
+			if (described != NULL) {
+				text = ((const char *(*)(id, SEL))objc_msgSend)(described, utf8);
+			}
 		}
 	}
 	if (text == NULL) {
@@ -640,6 +791,2045 @@ hook_source_registration(void)
 	}
 }
 
+/*
+ * The source backings provider, where the sources of the capture stack are made: its input
+ * (source info dictionaries) and what it holds, said as they come. FigCaptureSourceBackingsProvider
+ * initWithSourceInfoDictionaries:commonSettings:
+ */
+typedef id (*object_init2)(id, SEL, id, id);
+typedef id (*object_get)(id, SEL);
+static object_init2 original_source_backings_init;
+static object_get original_source_backings;
+
+static id
+source_backings_init(id self, SEL selector, id dictionaries, id settings)
+{
+	long count = dictionaries != NULL && CFGetTypeID(dictionaries) == CFArrayGetTypeID() ? CFArrayGetCount(dictionaries) : -1;
+
+	say("hakios: cameracaptured: the source backings provider made from %ld dictionary/dictionaries\n", count);
+	if (count > 0) {
+		CFDictionaryRef first = CFArrayGetValueAtIndex(dictionaries, 0);
+		const void *keys[32], *values[32];
+		CFIndex n = CFDictionaryGetCount(first);
+
+		CFDictionaryGetKeysAndValues(first, keys, values);
+		for (CFIndex i = 0; i < n && i < 32; i++) {
+			say("hakios: cameracaptured:   source info key %s\n", object_text((id)keys[i]));
+		}
+	}
+	return original_source_backings_init(self, selector, dictionaries, settings);
+}
+
+static id
+source_backings_get(id self, SEL selector)
+{
+	id backings = original_source_backings(self, selector);
+	long count = backings != NULL ? ((long (*)(id, SEL))objc_msgSend)(backings, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured: the backings provider has %ld source backing(s)\n", count);
+	return backings;
+}
+
+/* the source manager and the provider of its backings: made where, with what */
+static id (*original_shared_provider)(id, SEL);
+static id (*original_shared_manager)(id, SEL);
+static id (*original_manager_backings)(id, SEL, id);
+static id (*original_copy_sources)(id, SEL, int);
+
+static id
+shared_provider(id self, SEL selector)
+{
+	id provider = original_shared_provider(self, selector);
+	id backings = provider != NULL ? ((id (*)(id, SEL))objc_msgSend)(provider, sel_registerName("sourceBackings")) : NULL;
+	long count = backings != NULL ? ((long (*)(id, SEL))objc_msgSend)(backings, sel_registerName("count")) : -1;
+
+	say("hakios: cameracaptured: the shared source backings provider is asked: %s, %ld backing(s)\n",
+	    provider != NULL ? object_getClassName(provider) : "nil", count);
+	return provider;
+}
+
+static id
+shared_manager(id self, SEL selector)
+{
+	id manager = original_shared_manager(self, selector);
+
+	say("hakios: cameracaptured: the shared source manager is asked: %s, copy sources %s\n",
+	    manager != NULL ? object_getClassName(manager) : "nil",
+	    manager != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, sel_registerName("respondsToSelector:"),
+	    sel_registerName("copySourcesWithType:")) ? "yes" : "no");
+	return manager;
+}
+
+static id
+manager_with_backings(id self, SEL selector, id backings)
+{
+	long count = backings != NULL ? ((long (*)(id, SEL))objc_msgSend)(backings, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured: the source manager is made with %ld backing(s)\n", count);
+	return original_manager_backings(self, selector, backings);
+}
+
+static id
+copy_sources(id self, SEL selector, int type)
+{
+	id sources = original_copy_sources(self, selector, type);
+	long count = sources != NULL ? ((long (*)(id, SEL))objc_msgSend)(sources, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured: %ld source(s) of type %d are copied out\n", count, type);
+	return sources;
+}
+
+static void
+hook_source_manager(void)
+{
+	IMP was;
+	bool init = false, getter = false, shared = false, manager = false, with_backings = false, copied = false;
+
+	if (replace("FigCaptureSourceBackingsProvider", "initWithSourceInfoDictionaries:commonSettings:", "@@:@@",
+	    (IMP)source_backings_init, &was)) {
+		original_source_backings_init = (object_init2)was;
+		init = true;
+	}
+	if (replace("FigCaptureSourceBackingsProvider", "sourceBackings", "@@:", (IMP)source_backings_get, &was)) {
+		original_source_backings = (object_get)was;
+		getter = true;
+	}
+	if (replace_class_method("FigCaptureSourceBackingsProvider", "sharedCaptureSourceBackingsProvider", "@@:",
+	    (IMP)shared_provider, &was)) {
+		original_shared_provider = (id (*)(id, SEL))was;
+		shared = true;
+	}
+	if (replace_class_method("FigCaptureSourceManager", "sharedCaptureSourceManager", "@@:", (IMP)shared_manager, &was)) {
+		original_shared_manager = (id (*)(id, SEL))was;
+		manager = true;
+	}
+	if (replace_class_method("FigCaptureSourceManager", "captureSourceManagerWithBackings:", "@@:@",
+	    (IMP)manager_with_backings, &was)) {
+		original_manager_backings = (id (*)(id, SEL, id))was;
+		with_backings = true;
+	}
+	if (replace("FigCaptureSourceManager", "copySourcesWithType:", "@@:i", (IMP)copy_sources, &was)) {
+		original_copy_sources = (id (*)(id, SEL, int))was;
+		copied = true;
+	}
+	say("hakios: cameracaptured: the source hooks: provider init %d, backings %d, shared provider %d, shared manager %d, "
+	    "manager with backings %d, copy sources %d\n", init, getter, shared, manager, with_backings, copied);
+}
+
+/*
+ * The model-specific camera plists. CMCapture makes the source info dictionaries from
+ * AVCaptureSession.plist of the phone's model (FigCaptureGetModelSpecificName, then NSBundle's
+ * URLForResource:withExtension: and flatPlistWithContentsOfURL:): the image has
+ * iOS/AVCaptureSession.plist (no AVCaptureDevices) and N104/AVCaptureSession.plist (with them), and
+ * no directory for this phone. Our copy in the small image is given instead, and every lookup said.
+ */
+#define CAMERA_PLIST_DIR        "/hakios/fw/camera"
+
+static CFURLRef
+camera_plist_url_named(const char *name)
+{
+	char path[128];
+	CFStringRef file;
+	CFURLRef url;
+
+	if (name == NULL || (strcmp(name, "AVCaptureSession") != 0 && strcmp(name, "CameraSetup") != 0)) {
+		return NULL;
+	}
+	snprintf(path, sizeof(path), "%s/%s.plist", CAMERA_PLIST_DIR, name);
+	file = CFStringCreateWithCString(NULL, path, kCFStringEncodingUTF8);
+	url = file != NULL ? CFURLCreateWithFileSystemPath(NULL, file, kCFURLPOSIXPathStyle, false) : NULL;
+	if (file != NULL) {
+		CFRelease(file);
+	}
+	say("hakios: cameracaptured: the camera plist given from %s\n", path);
+	return url;
+}
+
+static CFURLRef
+camera_plist_url(CFStringRef name, CFStringRef type)
+{
+	char n[64] = "", t[32] = "";
+
+	if (name != NULL) {
+		CFStringGetCString(name, n, sizeof(n), kCFStringEncodingUTF8);
+	}
+	if (type != NULL) {
+		CFStringGetCString(type, t, sizeof(t), kCFStringEncodingUTF8);
+	}
+	return strcmp(t, "plist") == 0 ? camera_plist_url_named(n) : NULL;
+}
+
+/* for a URL that is read: ours when it names one of the camera plists */
+static CFURLRef
+camera_plist_url_of(id url)
+{
+	id path = url != NULL ? ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path")) : NULL;
+	const char *text = path != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(path, sel_registerName("UTF8String")) : NULL;
+	char name[64] = "";
+	const char *base;
+
+	if (text == NULL) {
+		return NULL;
+	}
+	base = strrchr(text, '/');
+	base = base != NULL ? base + 1 : text;
+	strncpy(name, base, sizeof(name) - 1);
+	char *dot = strrchr(name, '.');
+
+	if (dot != NULL) {
+		*dot = 0;
+	}
+	return camera_plist_url_named(name);
+}
+
+/*
+ * The model-specific camera directory. CMCapture asks NSBundle for its resources and then appends
+ * <model>/AVCaptureSession.plist; the image has no directory for this phone, so CMCapture's bundle
+ * is given a resource path of ours instead (/private/var/tmp/hakios-camera), with every likely
+ * model's directory in it, the plists in each linked to the small image's (/hakios/fw/camera).
+ */
+static const char *
+string_text(id object)
+{
+    const char *text = object != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(object, sel_registerName("UTF8String")) : NULL;
+
+    return text != NULL ? text : "";
+}
+
+static id (*original_bundle_with_identifier)(id, SEL, id);
+
+static void
+camera_directory(const char *model)
+{
+    static const char *const plists[] = { "AVCaptureSession.plist", "CameraSetup.plist" };
+    char dir[160];
+
+    snprintf(dir, sizeof(dir), "/private/var/tmp/hakios-camera/%s", model);
+    mkdir(dir, 0755);
+    for (unsigned i = 0; i < sizeof(plists) / sizeof(plists[0]); i++) {
+        char file[192], from[192];
+
+        snprintf(file, sizeof(file), "%s/%s", dir, plists[i]);
+        snprintf(from, sizeof(from), "/hakios/fw/camera/%s", plists[i]);
+        if (symlink(from, file) != 0 && errno != EEXIST) {
+            say("hakios: cameracaptured: no link %s to %s (%s)\n", file, from, strerror(errno));
+        }
+    }
+}
+
+static id
+bundle_with_identifier(id self, SEL selector, id identifier)
+{
+    static const char *const models[] = { "N104", "D22", "D52p", "D53g", "D53p", "D54p", "D63", "D64", "D73", "D74", "D79", "D93", "D94" };
+    static __thread bool inside;
+    char hardware[64] = "";
+    size_t size = sizeof(hardware) - 1;
+    const char *text = string_text(identifier);
+    id bundle = original_bundle_with_identifier(self, selector, identifier), ours;
+
+    if (inside || strcmp(text, "com.apple.CMCapture") != 0) {
+        return bundle;
+    }
+    inside = true;
+    mkdir("/private/var/tmp/hakios-camera", 0755);
+    if (sysctlbyname("hw.model", hardware, &size, NULL, 0) == 0) {
+        char *ap = strstr(hardware, "AP");
+
+        if (ap != NULL) {
+            *ap = 0;
+        }
+    } else {
+        hardware[0] = 0;
+    }
+    if (hardware[0] != 0) {
+        camera_directory(hardware);
+    }
+    for (unsigned i = 0; i < sizeof(models) / sizeof(models[0]); i++) {
+        camera_directory(models[i]);
+    }
+    ours = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSBundle"), sel_registerName("bundleWithPath:"),
+        (id)CFSTR("/private/var/tmp/hakios-camera"));
+    if (ours == NULL) {
+        say("hakios: cameracaptured: no bundle at /private/var/tmp/hakios-camera: CMCapture keeps its own\n");
+    } else {
+        say("hakios: cameracaptured: CMCapture's bundle given as /private/var/tmp/hakios-camera (hw.model %s)\n",
+            hardware[0] != 0 ? hardware : "?");
+        bundle = ours;
+    }
+    inside = false;
+    return bundle;
+}
+
+typedef id (*bundle_url2_fn)(id, SEL, id, id);
+typedef id (*bundle_url3_fn)(id, SEL, id, id, id);
+typedef id (*url_read_fn)(id, SEL, id);
+static bundle_url2_fn original_bundle_url2;
+static bundle_url3_fn original_bundle_url3;
+static url_read_fn original_flat_plist, original_dictionary_url;
+
+static id
+bundle_url2(id self, SEL selector, id name, id type)
+{
+	CFURLRef mine = camera_plist_url((CFStringRef)name, (CFStringRef)type);
+
+	return mine != NULL ? (id)mine : original_bundle_url2(self, selector, name, type);
+}
+
+static id
+bundle_url3(id self, SEL selector, id name, id type, id subdir)
+{
+	CFURLRef mine = camera_plist_url((CFStringRef)name, (CFStringRef)type);
+
+	return mine != NULL ? (id)mine : original_bundle_url3(self, selector, name, type, subdir);
+}
+
+static id
+flat_plist(id self, SEL selector, id url)
+{
+	CFURLRef mine = camera_plist_url_of(url);
+
+	return original_flat_plist(self, selector, mine != NULL ? (id)mine : url);
+}
+
+static id
+dictionary_url(id self, SEL selector, id url)
+{
+	CFURLRef mine = camera_plist_url_of(url);
+
+	return original_dictionary_url(self, selector, mine != NULL ? (id)mine : url);
+}
+
+/*
+ * The preview sink pipeline's video thumbnail output: nil where the graph
+ * builds a thumbnail pipeline from it, which then asserts "Output can't be
+ * nil". Said, with the other outputs the pipeline has, to see what is there.
+ */
+static id (*original_thumbnail_output)(id, SEL);
+
+/*
+ * What the preview init was given, kept for the thumbnail output: the still image outputs
+ * by port type and the port the video thumbnail connection is for. The graph zeroed the
+ * stills, so the init's loop that maps them to the thumbnail output found nothing and the
+ * output stayed nil; if the stills have the thumbnail's port, that output is given here.
+ * Without it, the preview output, so the thumbnail pipeline's graph gets an output at all.
+ */
+static id saved_stills;
+static id saved_thumbnail_port;
+static id saved_preview_output;
+
+static id
+thumbnail_output(id self, SEL selector)
+{
+	id output = original_thumbnail_output(self, selector);
+	static const char *const others[] = { "videoOutput", "previewOutput", "stillImageOutput", "metadataOutput" };
+
+	say("hakios: cameracaptured: preview pipeline videoThumbnailSinkOutput %s %s\n", output != NULL ? "set" : "nil",
+	    object_text(output));
+	if (output == NULL) {
+		id candidate = NULL;
+
+		if (saved_stills != NULL && saved_thumbnail_port != NULL &&
+		    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(saved_stills, sel_registerName("respondsToSelector:"),
+		    sel_registerName("objectForKey:"))) {
+			candidate = ((id (*)(id, SEL, id))objc_msgSend)(saved_stills, sel_registerName("objectForKey:"),
+			    saved_thumbnail_port);
+			say("hakios: cameracaptured:   the stills' output for port %s: %s\n", object_text(saved_thumbnail_port),
+			    candidate != NULL ? object_text(candidate) : "nil");
+		}
+		if (candidate == NULL) {
+			candidate = saved_preview_output;
+			say("hakios: cameracaptured:   the preview output %s given instead\n", candidate != NULL ? "is" : "is nil too");
+		}
+		if (candidate != NULL) {
+			output = candidate;
+		}
+		for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+			SEL other = sel_registerName(others[i]);
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), other)) {
+				id value = ((id (*)(id, SEL))objc_msgSend)(self, other);
+
+				say("hakios: cameracaptured:   %s %s\n", others[i], value != NULL ? "set" : "nil");
+			}
+		}
+	}
+	return output;
+}
+
+/*
+ * The preview sink pipeline's init, with every source output it is given:
+ * initWithConfiguration:sourcePreviewOutput:sourceSensorRawPreviewOutput:sourceHueMapPreviewOutput:
+ * imageQueueSinkNode:graph:name:inferenceScheduler:captureDevice:previewTapDelegate:zoomPIPOverlayDelegate:
+ * personalPhotographerCaptureDelegate:sourceStillImageOutputsByPortType: -- logged before it runs, so the
+ * output the video thumbnail is made from is seen (it is nil now and the thumbnail pipeline asserts).
+ */
+typedef id (*preview_init_fn)(id, SEL, id, id, id, id, id, id, id, id, id, id, id, id, id);
+static preview_init_fn original_preview_init;
+
+static id
+preview_init(id self, SEL selector, id configuration, id preview, id raw_preview, id hue_preview, id image_queue, id graph,
+    id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
+{
+    static const char *const connections[] = {
+        "_videoPreviewSinkConnectionConfiguration", "_secondaryVideoPreviewSinkConnectionConfigurations",
+        "_videoThumbnailConnectionConfiguration", "_depthDataConnectionConfiguration",
+        "_previewTimeMachineConnectionConfiguration", "_sceneClassifierConnectionConfiguration",
+        "_sensitiveContentAnalyzerConnectionConfiguration", "_metadataObjectConnectionConfiguration",
+        "_stillImageConnectionConfiguration", "_previewSmartStyleCoefficientsTimeMachineConnectionConfiguration",
+    };
+
+    say("hakios: cameracaptured: preview init: source preview %s, raw preview %s, hue map %s, still image outputs %s\n",
+        object_text(preview), object_text(raw_preview), object_text(hue_preview), object_text(stills));
+    saved_preview_output = preview;
+    if (saved_stills != stills) {
+        if (saved_stills != NULL) {
+            CFRelease(saved_stills);
+        }
+        saved_stills = stills != NULL ? (id)CFRetain(stills) : NULL;
+    }
+    if (configuration != NULL) {
+        for (unsigned i = 0; i < sizeof(connections) / sizeof(connections[0]); i++) {
+            Ivar ivar = class_getInstanceVariable(object_getClass(configuration), connections[i]);
+            id connection = ivar != NULL ? object_getIvar(configuration, ivar) : NULL;
+            id port = connection != NULL ? attribute_of(connection, "portType") : NULL;
+
+            say("hakios: cameracaptured:   configuration %s: %s port %s\n", connections[i],
+                connection != NULL ? object_getClassName(connection) : "nil", object_text(port));
+            if (strcmp(connections[i], "_videoThumbnailConnectionConfiguration") == 0) {
+                saved_thumbnail_port = port;
+            }
+        }
+    }
+    if (stills != NULL) {
+        say("hakios: cameracaptured:   stills %s\n", object_text(stills));
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(stills, sel_registerName("respondsToSelector:"), sel_registerName("allKeys"))) {
+            id keys = ((id (*)(id, SEL))objc_msgSend)(stills, sel_registerName("allKeys"));
+            long count = ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
+
+            for (long k = 0; k < count && k < 12; k++) {
+                id key = ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), k);
+
+                say("hakios: cameracaptured:     stills key %s\n", object_text(key));
+            }
+        }
+    }
+    /*
+     * The still image outputs came as nil (the graph zeroes them), and the
+     * thumbnail pipeline then asserts on the nil output it makes from them.
+     * Given the preview output under the back camera's port instead: if the
+     * init maps it to the video thumbnail output, that output is no longer
+     * nil. An experiment: the log says what it is given.
+     */
+    CFDictionaryRef made = NULL;
+
+    if (stills == NULL && preview != NULL) {
+        const void *keys[] = { CFSTR("PortTypeBack") };
+        const void *values[] = { preview };
+
+        made = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        stills = (id)made;
+        say("hakios: cameracaptured: still image outputs were nil: { PortTypeBack: preview } given instead\n");
+    }
+    id result = original_preview_init(self, selector, configuration, preview, raw_preview, hue_preview, image_queue, graph, name,
+        scheduler, device, tap, zoom, personal, stills);
+
+    if (made != NULL) {
+        CFRelease(made);
+    }
+    return result;
+}
+
+/*
+ * The graph's connect: the output and the input it is given, and where it was called from
+ * when either is nil -- BWGraph throws NSInvalidArgumentException "Output can't be nil" (or
+ * the input's) from here, and the caller is what names the output that is missing.
+ */
+/*
+ * The AVFoundation session's start, stop and configuration, said: whether Camera
+ * asks for a running session at all, and where it stops. Forwarded untouched.
+ */
+typedef void (*session_fn)(id, SEL);
+static session_fn original_start_running, original_stop_running, original_begin_configuration, original_commit_configuration;
+
+static void
+start_running(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -startRunning\n");
+	original_start_running(self, selector);
+}
+
+static void
+stop_running(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -stopRunning\n");
+	original_stop_running(self, selector);
+}
+
+static void
+begin_configuration(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -beginConfiguration\n");
+	original_begin_configuration(self, selector);
+}
+
+static void
+commit_configuration(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -commitConfiguration\n");
+	original_commit_configuration(self, selector);
+}
+
+/* the daemon's own session object, if AVCaptureSession is only the application's */
+static session_fn original_fcs_start;
+
+static void
+fcs_start(id self, SEL selector)
+{
+	say("hakios: cameracaptured: FigCaptureSession -startRunning\n");
+	original_fcs_start(self, selector);
+}
+
+/*
+ * The session state manager's runtime error, said as it is given: the interruption error and the runtime error
+ * are the codes the configuration's commit ended with, and the one the application is told (-16401 there).
+ */
+/*
+ * The state manager's own methods (their names are listed by state_manager_probe): the interruption
+ * error and the runtime error of a session that stops, and the one a graph that fails to start has.
+ */
+typedef void (*two_errors_fn)(id, SEL, int, int);
+static two_errors_fn original_will_stop, original_did_stop, original_running_status;
+
+static void
+session_will_stop(id self, SEL selector, int interruption, int runtime)
+{
+	say("hakios: cameracaptured: the session will stop: interruption error %d, runtime error %d\n", interruption, runtime);
+	original_will_stop(self, selector, interruption, runtime);
+}
+
+static void
+session_did_stop(id self, SEL selector, int interruption, int runtime)
+{
+	say("hakios: cameracaptured: the session did stop running: interruption error %d, runtime error %d\n", interruption, runtime);
+	original_did_stop(self, selector, interruption, runtime);
+}
+
+static void
+session_running_status(id self, SEL selector, int status, int error)
+{
+	say("hakios: cameracaptured: the session running status %d, error %d\n", status, error);
+	original_running_status(self, selector, status, error);
+}
+
+/* is the image queue sink node made at all: an alloc override is added to its metaclass */
+static id (*original_alloc)(id, SEL);
+
+static id
+alloc_instead(id self, SEL selector)
+{
+	say("hakios: cameracaptured: %s alloc\n", class_getName((Class)self));
+	return original_alloc(self, selector);
+}
+
+/* the preview sink pipeline's init: the image queue sink node it is given (nil is the question) */
+typedef id (*preview_full_fn)(id, SEL, id, id, id, id, id, id, id, id, id, id, id, id, id);
+static preview_full_fn original_preview_full;
+
+static id
+preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_raw, id hue_map, id image_queue_sink,
+    id graph, id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
+{
+	say("hakios: cameracaptured: preview pipeline init: image queue sink node %s, source preview %s, stills %s\n",
+	    object_text(image_queue_sink), object_text(source_preview), object_text(stills));
+	id made = original_preview_full(self, sel, configuration, source_preview, sensor_raw, hue_map, image_queue_sink,
+	    graph, name, scheduler, device, tap, zoom, personal, stills);
+
+	say("hakios: cameracaptured:   made %s, its image queue sink node %s\n", object_text(made),
+	    object_text(attribute_of(made, "imageQueueSinkNode")));
+	return made;
+}
+
+/* the pipeline init chain the thumbnail pipeline is made by: which of them comes back nil */
+typedef id (*pipeline_init_fn)(id, SEL, id, id, id);
+typedef id (*pipeline_init2_fn)(id, SEL, id, id);
+static pipeline_init_fn original_sink_pipeline_init;
+static pipeline_init2_fn original_base_pipeline_init;
+
+static id
+sink_pipeline_init(id self, SEL selector, id graph, id name, id sink)
+{
+	id made = original_sink_pipeline_init(self, selector, graph, name, sink);
+
+	say("hakios: cameracaptured: -[FigCaptureSinkPipeline initWithGraph:%s name:%s sinkID:%s] = %s\n", object_text(graph),
+	    object_text(name), object_text(sink), object_text(made));
+	return made;
+}
+
+static id
+base_pipeline_init(id self, SEL selector, id graph, id name)
+{
+	id made = original_base_pipeline_init(self, selector, graph, name);
+
+	say("hakios: cameracaptured: -[FigCapturePipeline initWithGraph:%s name:%s] = %s\n", object_text(graph),
+	    object_text(name), object_text(made));
+	return made;
+}
+
+/* every node the graph is given: the preview sink node is one of them, or it is not */
+typedef BOOL (*add_node_fn)(id, SEL, id, id *);
+static add_node_fn original_add_node;
+
+static BOOL
+add_node(id self, SEL selector, id node, id *error)
+{
+	BOOL added = original_add_node(self, selector, node, error);
+	static unsigned told;
+
+	if (told++ < 200) {
+		say("hakios: cameracaptured: graph addNode %s: %d%s%s\n", object_getClassName(node), (int)added,
+		    error != NULL && *error != NULL ? " error " : "",
+		    error != NULL && *error != NULL ? error_text(*error) : "");
+	}
+	return added;
+}
+
+/* the preview sink pipeline's state: whether it is enabled, running and told of its queue */
+static void (*original_set_preview_sink_enabled)(id, SEL, BOOL);
+static void (*original_set_preview_running)(id, SEL, BOOL);
+static void (*original_set_image_queue_sent)(id, SEL, BOOL);
+static void (*original_set_upstream)(id, SEL, id);
+
+static BOOL
+state_getter(id self, const char *name)
+{
+	SEL sel;
+
+	if (self == NULL) {
+		return NO;
+	}
+	sel = sel_registerName(name);
+	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel) ?
+	    ((BOOL (*)(id, SEL))objc_msgSend)(self, sel) : NO;
+}
+
+static void
+set_preview_sink_enabled(id self, SEL sel, BOOL value)
+{
+	static bool told;
+
+	say("hakios: cameracaptured: preview sink enabled set %d\n", (int)value);
+	if (!told) {
+		told = true;
+		say_class_methods(object_getClass(self), "the preview sink pipeline:");
+		say_ivars(self, "its");
+	}
+	original_set_preview_sink_enabled(self, sel, value);
+	say("hakios: cameracaptured:   now enabled %d, running %d, notified %d\n", (int)state_getter(self, "previewSinkEnabled"),
+	    (int)state_getter(self, "previewRunning"), (int)state_getter(self, "imageQueueUpdatedNotificationSent"));
+}
+
+static void
+set_preview_running(id self, SEL sel, BOOL value)
+{
+	say("hakios: cameracaptured: preview running set %d\n", (int)value);
+	original_set_preview_running(self, sel, value);
+}
+
+static void
+set_image_queue_sent(id self, SEL sel, BOOL value)
+{
+	say("hakios: cameracaptured: image queue notification sent set %d\n", (int)value);
+	original_set_image_queue_sent(self, sel, value);
+}
+
+/* every node of the graph and what feeds each of its inputs */
+static void
+dump_graph(id graph)
+{
+	id nodes = attribute_of(graph, "nodes");
+
+	if (nodes == NULL) {
+		Ivar ivar = class_getInstanceVariable(object_getClass(graph), "_nodes");
+
+		nodes = ivar != NULL ? object_getIvar(graph, ivar) : NULL;
+	}
+	long count = nodes != NULL ? ((long (*)(id, SEL))objc_msgSend)(nodes, sel_registerName("count")) : -1;
+
+	say("hakios: cameracaptured: the graph %s has %ld node(s):\n", object_text(graph), count);
+	for (long i = 0; i < count && i < 40; i++) {
+		id node = ((id (*)(id, SEL, long))objc_msgSend)(nodes, sel_registerName("objectAtIndex:"), i);
+		id inputs = attribute_of(node, "inputs");
+		long n = inputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) : 0;
+
+		say("hakios: cameracaptured:   %s %s, %ld input(s)\n", object_getClassName(node),
+		    object_text(attribute_of(node, "name")), n);
+		for (long j = 0; j < n && j < 6; j++) {
+			id in = ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), j);
+			id connection = attribute_of(in, "connection");
+			id upstream = connection != NULL ? attribute_of(connection, "output") : NULL;
+			id upstream_node = upstream != NULL ? attribute_of(upstream, "node") : NULL;
+
+			say("hakios: cameracaptured:     input %ld %s: connection %s, from %s %s\n", j,
+			    object_text(in), object_text(connection),
+			    upstream_node != NULL ? object_getClassName(upstream_node) : "-",
+			    upstream != NULL ? object_text(attribute_of(upstream, "name")) : "-");
+		}
+	}
+}
+
+/* the methods of an object's class whose names say something of interest */
+static void
+say_methods(id object)
+{
+	Class cls = object != NULL ? object_getClass(object) : Nil;
+	unsigned count = 0;
+	Method *methods;
+
+	if (cls == Nil) {
+		return;
+	}
+	methods = class_copyMethodList(cls, &count);
+	say("hakios: cameracaptured: %s, %u method(s); the ones of a queue, a sink, a node, a graph or a start:\n",
+	    class_getName(cls), count);
+	for (unsigned i = 0; i < count; i++) {
+		const char *name = sel_getName(method_getName(methods[i]));
+
+		if (strstr(name, "ueue") != NULL || strstr(name, "ink") != NULL || strstr(name, "ode") != NULL ||
+		    strstr(name, "raph") != NULL || strstr(name, "tart") != NULL || strstr(name, "prev") != NULL ||
+		    strstr(name, "Prev") != NULL) {
+			say("hakios: cameracaptured:   -%s type %s\n", name, method_getTypeEncoding(methods[i]));
+		}
+	}
+	free(methods);
+}
+
+/* every method of a class and its superclasses, and the ivars of an object with their values */
+static void
+say_class_methods(Class cls, const char *label)
+{
+	for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(c, &count);
+
+		say("hakios: cameracaptured: %s %s, %u method(s):\n", label, class_getName(c), count);
+		for (unsigned i = 0; i < count; i++) {
+			say("hakios: cameracaptured:   -%s type %s\n", sel_getName(method_getName(methods[i])),
+			    method_getTypeEncoding(methods[i]));
+		}
+		free(methods);
+	}
+}
+
+static void
+say_ivars(id object, const char *label)
+{
+	for (Class c = object_getClass(object); c != Nil && c != class_getSuperclass(objc_getClass("NSObject"));
+	    c = class_getSuperclass(c)) {
+		unsigned count = 0;
+		Ivar *ivars = class_copyIvarList(c, &count);
+
+		say("hakios: cameracaptured: %s %s, %u ivar(s):\n", label, class_getName(c), count);
+		for (unsigned i = 0; i < count; i++) {
+			const char *name = ivar_getName(ivars[i]);
+			const char *type = ivar_getTypeEncoding(ivars[i]);
+			ptrdiff_t offset = ivar_getOffset(ivars[i]);
+
+			if (type[0] == '@') {
+				say("hakios: cameracaptured:   %s %s: %s\n", name, type, object_text(object_getIvar(object, ivars[i])));
+			} else if (type[0] == 'i' || type[0] == 'I') {
+				say("hakios: cameracaptured:   %s %s: %d\n", name, type,
+				    (int)*(int *)((char *)object + offset));
+			} else if (type[0] == 'B' || type[0] == 'c') {
+				say("hakios: cameracaptured:   %s %s: %d\n", name, type,
+				    (int)*(char *)((char *)object + offset));
+			} else if (type[0] == 'q' || type[0] == 'Q') {
+				say("hakios: cameracaptured:   %s %s: %lld\n", name, type,
+				    (long long)*(long long *)((char *)object + offset));
+			} else {
+				say("hakios: cameracaptured:   %s %s: (not read)\n", name, type);
+			}
+		}
+		free(ivars);
+	}
+}
+
+static void (*original_set_consumer)(id, SEL, id);
+
+static void
+set_consumer(id self, SEL sel, id consumer)
+{
+	static unsigned told;
+
+	if (told++ < 60) {
+		say("hakios: cameracaptured: output %s %s gets consumer %s %s\n", object_getClassName(self),
+		    object_text(attribute_of(self, "name")), consumer != NULL ? object_getClassName(consumer) : "nil",
+		    object_text(consumer));
+	}
+	original_set_consumer(self, sel, consumer);
+}
+
+static void
+set_upstream(id self, SEL sel, id output)
+{
+	static unsigned told;
+
+	say("hakios: cameracaptured: preview pipeline upstream output %s\n", object_text(output));
+	if (told++ < 2) {
+		say_methods(self);
+		dump_graph(attribute_of(self, "graph"));
+	}
+	original_set_upstream(self, sel, output);
+}
+
+/* the operation a graph waited too long for: it traps with this, and the names are in its arguments */
+typedef void (*timeout_fn)(id, SEL, id, id, id);
+static timeout_fn original_timeout;
+
+static void
+graph_timeout(id self, SEL selector, id description, id brief_reason, id offending_nodes)
+{
+	say("hakios: cameracaptured: the graph timed out: %s, %s, offending %s\n", object_text(description),
+	    object_text(brief_reason), object_text(offending_nodes));
+	original_timeout(self, selector, description, brief_reason, offending_nodes);
+}
+
+typedef BOOL (*graph_failed_fn)(id, SEL, int);
+static graph_failed_fn original_graph_failed;
+
+static BOOL
+session_graph_failed(id self, SEL selector, int error)
+{
+	say("hakios: cameracaptured: the session graph failed to start: error %d\n", error);
+	return original_graph_failed(self, selector, error);
+}
+
+/* the graph's error status: what BWGraph ended a start or a commit with, before the session makes it a code */
+typedef void (*status_fn)(id, SEL, int);
+static status_fn original_set_error_status;
+
+static void
+set_error_status(id self, SEL selector, int status)
+{
+	static unsigned told;
+
+	if (status != 0 && told < 80) {
+		told++;
+		say("hakios: cameracaptured: BWGraph error status %d\n", status);
+	}
+	original_set_error_status(self, selector, status);
+}
+
+/* an NSError as a line: its domain, code, description and user info */
+static const char *
+error_text(id error)
+{
+	static char buffers[2][600];
+	static unsigned n;
+	char *buffer = buffers[n++ % 2];
+	id domain = nil, description = nil, info = nil;
+	long long code = 0;
+
+	if (error == NULL) {
+		return "nil";
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(error, sel_registerName("respondsToSelector:"), sel_registerName("domain"))) {
+		domain = ((id (*)(id, SEL))objc_msgSend)(error, sel_registerName("domain"));
+		code = ((long long (*)(id, SEL))objc_msgSend)(error, sel_registerName("code"));
+		description = ((id (*)(id, SEL))objc_msgSend)(error, sel_registerName("localizedDescription"));
+		info = ((id (*)(id, SEL))objc_msgSend)(error, sel_registerName("userInfo"));
+	}
+	snprintf(buffer, sizeof(buffers[0]), "%s %lld (%s) %.400s", object_text(domain), code, object_text(description),
+	    object_text(info));
+	return buffer;
+}
+
+/* the graph's format resolution, the step that ends in the error the session reports */
+typedef BOOL (*resolve_formats_fn)(id, SEL, id *);
+static resolve_formats_fn original_resolve_formats;
+
+static BOOL
+resolve_formats(id self, SEL selector, id *error)
+{
+	id local = nil;
+	BOOL resolved;
+
+	say("hakios: cameracaptured: BWGraph -_resolveFormats:error: begins (the caller's error pointer %s)\n",
+	    error != NULL ? "given" : "none");
+	resolved = original_resolve_formats(self, selector, &local);
+	say("hakios: cameracaptured: BWGraph -_resolveFormats:error: %d, error %s\n", (int)resolved,
+	    local != NULL ? error_text(local) : "none");
+	if (error != NULL) {
+		*error = local;
+	}
+	return resolved;
+}
+
+/* the commit that turns format resolution's failure into the session's error status */
+typedef BOOL (*commit_fn)(id, SEL, long long, id *);
+static commit_fn original_commit;
+
+static BOOL
+graph_commit_configuration(id self, SEL selector, long long configuration, id *error)
+{
+	BOOL committed;
+
+	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error:, before\n", configuration);
+	committed = original_commit(self, selector, configuration, error);
+	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error: %d, error %s\n", configuration,
+	    (int)committed, error != NULL && *error != NULL ? error_text(*error) : "none");
+	return committed;
+}
+
+/* a connection's format resolution: which one has none */
+/* the one call every media key's resolution ends in: the requirements of both sides, and what comes of them */
+typedef id (*resolve_format_fn)(Class, SEL, id, BOOL);
+static resolve_format_fn original_format_by_resolving;
+
+/* the output's format, while its connection resolves: for requirements with no dimensions at all */
+static id resolving_output_format;
+
+/* a class in the object's chain */
+static bool
+is_class_named(id object, const char *wanted)
+{
+	for (Class c = object_getClass(object); c != Nil; c = class_getSuperclass(c)) {
+		const char *name = class_getName(c);
+
+		if (name != NULL && strcmp(name, wanted) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+static unsigned resolve_format_told;
+
+static id
+format_by_resolving(Class self, SEL selector, id requirements, BOOL print_errors)
+{
+	id format = original_format_by_resolving(self, selector, requirements, print_errors);
+
+	if (format == NULL) {
+		/*
+		 * Which of the requirements the others cannot meet: the array is resolved again with
+		 * one element's width and height changed to the other's (the element is put back
+		 * after). 1654x1240 (the preview) and 1440x1080 (the movie pipeline's plist format)
+		 * are the pair v55 found; either way round is tried.
+		 */
+		static const struct { long from_w, from_h, to_w, to_h; } swaps[] = {
+			{ 1440, 1080, 1654, 1240 },
+			{ 1654, 1240, 1440, 1080 },
+		};
+		id resolved = NULL;
+
+		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: NIL for %s (print errors %d)\n",
+		    object_text(requirements), (int)print_errors);
+		if (requirements != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements,
+		    sel_registerName("respondsToSelector:"), sel_registerName("objectAtIndex:"))) {
+			long count = ((long (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("count"));
+
+			for (unsigned k = 0; k < sizeof(swaps) / sizeof(swaps[0]) && resolved == NULL; k++) {
+				for (long i = 0; i < count && i < 8; i++) {
+					id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+					long width, height;
+
+					if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(one, sel_registerName("respondsToSelector:"),
+					    sel_registerName("setWidth:"))) {
+						continue;
+					}
+					width = (long)((long (*)(id, SEL))objc_msgSend)(one, sel_registerName("width"));
+					height = (long)((long (*)(id, SEL))objc_msgSend)(one, sel_registerName("height"));
+					if (width != swaps[k].from_w || height != swaps[k].from_h) {
+						continue;
+					}
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), swaps[k].to_w);
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), swaps[k].to_h);
+					resolved = original_format_by_resolving(self, selector, requirements, NO);
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), width);
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), height);
+					say("hakios: cameracaptured:   requirement %ld at %p resized %ldx%ld -> %ldx%ld: %s\n", i, one,
+					    swaps[k].from_w, swaps[k].from_h, swaps[k].to_w, swaps[k].to_h, object_text(resolved));
+					break;
+				}
+			}
+		}
+		if (resolved == NULL && requirements != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements,
+		    sel_registerName("respondsToSelector:"), sel_registerName("objectAtIndex:"))) {
+			/*
+			 * Every requirement [any] in width and height: there is no dimension for a video format.
+			 * The output's own format's dimensions are given to one requirement (the preview's,
+			 * 1654x1240, when there are none), and the array resolved again.
+			 */
+			long count = ((long (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("count"));
+			long width = 1654, height = 1240;
+			bool all_any = true;
+
+			if (resolving_output_format != NULL) {
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(resolving_output_format, sel_registerName("respondsToSelector:"),
+				    sel_registerName("width")) && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(resolving_output_format,
+				    sel_registerName("respondsToSelector:"), sel_registerName("height"))) {
+					width = (long)((long (*)(id, SEL))objc_msgSend)(resolving_output_format, sel_registerName("width"));
+					height = (long)((long (*)(id, SEL))objc_msgSend)(resolving_output_format, sel_registerName("height"));
+				}
+			}
+			for (long i = 0; i < count && i < 8; i++) {
+				id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(one, sel_registerName("respondsToSelector:"), sel_registerName("width")) &&
+				    (long)((long (*)(id, SEL))objc_msgSend)(one, sel_registerName("width")) != 0) {
+					all_any = false;
+				}
+			}
+			/*
+			 * A requirement replaced by the output's own format requirements (the whole
+			 * object, dimensions and pixel formats), the array resolved, and the old
+			 * requirement put back: the array is the caller's, and is left as it was.
+			 */
+			if (all_any && resolving_output_format != NULL &&
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(resolving_output_format, sel_registerName("respondsToSelector:"),
+			    sel_registerName("formatRequirements")) &&
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements, sel_registerName("respondsToSelector:"),
+			    sel_registerName("replaceObjectAtIndex:withObject:"))) {
+				id replacement = attribute_of(resolving_output_format, "formatRequirements");
+				id old_requirement = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), 0);
+
+				if (replacement != NULL && old_requirement != NULL) {
+					((id (*)(id, SEL))objc_msgSend)(old_requirement, sel_registerName("retain"));
+					((void (*)(id, SEL, long, id))objc_msgSend)(requirements,
+					    sel_registerName("replaceObjectAtIndex:withObject:"), 0, replacement);
+					resolved = original_format_by_resolving(self, selector, requirements, NO);
+					((void (*)(id, SEL, long, id))objc_msgSend)(requirements,
+					    sel_registerName("replaceObjectAtIndex:withObject:"), 0, old_requirement);
+					((void (*)(id, SEL))objc_msgSend)(old_requirement, sel_registerName("release"));
+					say("hakios: cameracaptured:   requirement 0 at %p replaced by the output's format requirements %s: %s\n",
+					    old_requirement, object_text(replacement), object_text(resolved));
+				}
+			}
+			for (long i = 0; i < count && i < 8 && all_any; i++) {
+				id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+
+				if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(one, sel_registerName("respondsToSelector:"), sel_registerName("setWidth:"))) {
+					continue;
+				}
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), width);
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), height);
+				resolved = original_format_by_resolving(self, selector, requirements, NO);
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), 0);
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), 0);
+				say("hakios: cameracaptured:   requirement %ld at %p given %ldx%ld (all [any]): %s\n", i, one, width, height,
+				    object_text(resolved));
+				break;
+			}
+		}
+		if (resolved != NULL) {
+			return resolved;        /* (the requirements are as they were; the format is the resolved one) */
+		}
+		if (requirements != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements,
+		    sel_registerName("respondsToSelector:"), sel_registerName("objectAtIndex:"))) {
+			long count = ((long (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("count"));
+
+			for (long i = 0; i < count && i < 8; i++) {
+				id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+				id subset = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSMutableArray"), sel_registerName("array"));
+
+				for (long j = 0; j < count; j++) {
+					if (j != i) {
+						((void (*)(id, SEL, id))objc_msgSend)(subset, sel_registerName("addObject:"),
+						    ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), j));
+					}
+				}
+				id without = original_format_by_resolving(self, selector, subset, NO);
+
+				say("hakios: cameracaptured:   requirement %ld at %p: %s; without it %s\n", i, one, object_text(one),
+				    object_text(without));
+			}
+		}
+	} else if (resolve_format_told < 30) {
+		resolve_format_told++;
+		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: %s -> %s\n", object_text(requirements),
+		    object_text(format));
+	}
+	return format;
+}
+
+typedef BOOL (*connection_format_fn)(id, SEL);
+static connection_format_fn original_resolve_connection;
+
+/* what one side of a connection has for a media key: its configuration and requirements */
+static void
+dump_media_configuration(const char *side, id object, id key, bool full)
+{
+	SEL configuration_sel = sel_registerName("mediaConfigurationForAttachedMediaKey:");
+	SEL properties_sel = sel_registerName("mediaPropertiesForAttachedMediaKey:");
+	id configuration = NULL, requirements = NULL, properties = NULL;
+
+	if (object == NULL) {
+		return;
+	}
+	int passthrough = -1, driving = -1;
+	id driving_key = NULL, format = NULL, video_format = NULL, live_format = NULL;
+
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), configuration_sel)) {
+		configuration = ((id (*)(id, SEL, id))objc_msgSend)(object, configuration_sel, key);
+		requirements = configuration != NULL ? attribute_of(configuration, "formatRequirements") : NULL;
+		if (configuration != NULL) {
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration, sel_registerName("respondsToSelector:"),
+			    sel_registerName("passthroughMode"))) {
+				passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("passthroughMode"));
+			}
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration, sel_registerName("respondsToSelector:"),
+			    sel_registerName("indexOfInputWhichDrivesThisOutput"))) {
+				driving = (int)(long)((long (*)(id, SEL))objc_msgSend)(configuration,
+				    sel_registerName("indexOfInputWhichDrivesThisOutput"));
+			}
+			driving_key = attribute_of(configuration, "attachedMediaKeyOfInputWhichDrivesThisOutput");
+		}
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), properties_sel)) {
+		properties = ((id (*)(id, SEL, id))objc_msgSend)(object, properties_sel, key);
+		if (!full) {
+		/* (the input side's objects are described by class only: their -description crashed, v59) */
+		say("hakios: cameracaptured:     %s, key %s: configuration %s (%p), requirements %s (%p), properties %s (%p)\n", side,
+		    object_text(key), object_getClassName(configuration), configuration, object_getClassName(requirements),
+		    requirements, object_getClassName(properties), properties);
+		return;
+	}
+	if (properties != NULL) {
+			format = attribute_of(properties, "resolvedFormat");
+			video_format = attribute_of(properties, "resolvedVideoFormat");
+			live_format = attribute_of(properties, "liveFormat");
+		}
+	}
+	say("hakios: cameracaptured:     %s, key %s: configuration %s (%p), requirements %s (%p), properties %s (%p); "
+	    "passthrough %d, driving input %d (%s), resolved format %s (%p), resolved video format %s (%p), live format %s (%p), "
+	    "format %s (%p), video format %s (%p)\n", side, object_text(key), object_text(configuration), configuration,
+	    object_text(requirements), requirements, object_getClassName(properties), properties, passthrough, driving,
+	    object_text(driving_key), object_text(format), format, object_text(video_format), video_format,
+	    object_text(live_format), live_format, object_text(attribute_of(object, "format")), attribute_of(object, "format"),
+	    object_text(attribute_of(object, "videoFormat")), attribute_of(object, "videoFormat"));
+}
+
+static void
+dump_connection(id connection)
+{
+	id output = attribute_of(connection, "output");
+	id input = attribute_of(connection, "input");
+
+	say("hakios: cameracaptured:   the connection that failed: %s\n", object_text(connection));
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(connection, sel_registerName("respondsToSelector:"),
+	    sel_registerName("_connectionDescription"))) {
+		id described = ((id (*)(id, SEL))objc_msgSend)(connection, sel_registerName("_connectionDescription"));
+
+		say("hakios: cameracaptured:   its description: %s\n", object_text(described));
+	}
+	say("hakios: cameracaptured:   output %s\n", object_text(output));
+	say("hakios: cameracaptured:   input %s\n", object_text(input));
+	for (int side = 0; side < 2; side++) {
+		id object = side == 0 ? output : input;
+		id keys;
+
+		if (object == NULL) {
+			continue;
+		}
+		keys = attribute_of(object, "specifiedAttachedMediaKeys");
+		say("hakios: cameracaptured:     %s specified media keys %s (%s)\n", side, object_text(keys),
+		    keys != NULL ? object_getClassName(keys) : "-");
+		if (keys != NULL) {
+			long count = ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
+
+			for (long i = 0; i < count && i < 6; i++) {
+				dump_media_configuration(side == 0 ? "output" : "input", object,
+				    ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i), side == 0);
+			}
+		}
+		dump_media_configuration(side == 0 ? "output" : "input", object, (id)CFSTR("PrimaryFormat"), side == 0);
+	}
+}
+
+/*
+ * The output of the connection whose format will not resolve is a passthrough
+ * output without a format (v56: passthrough 1, driving input 0, resolved format
+ * nil), and a passthrough output is refused without the driving input's format.
+ * The passthrough mode is taken away for the resolution, so that a format is
+ * resolved from the requirements instead; it is put back if that fails, and kept
+ * off if it succeeds (a passthrough without a format is no use to the graph).
+ */
+static BOOL
+resolve_connection(id self, SEL selector)
+{
+	id output = attribute_of(self, "output");
+	id input = attribute_of(self, "input");
+	id configuration = attribute_of(output, "primaryMediaConfiguration");
+	int passthrough = -1;
+	BOOL resolved;
+
+	if (configuration != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration,
+	    sel_registerName("respondsToSelector:"), sel_registerName("passthroughMode")) &&
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration, sel_registerName("respondsToSelector:"),
+	    sel_registerName("setPassthroughMode:"))) {
+		passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("passthroughMode"));
+		if (passthrough != 0) {
+			((id (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("retain"));
+			((void (*)(id, SEL, int))objc_msgSend)(configuration, sel_registerName("setPassthroughMode:"), 0);
+			say("hakios: cameracaptured: the passthrough of %s set 0 (was %d) for the resolution\n",
+			    object_text(output), passthrough);
+		}
+	}
+	/*
+	 * The other side of it: an input in passthrough with no driving input and no format of its
+	 * own cannot resolve one from [any] requirements (v57: Still Image Time Machine ->
+	 * Still Image Coordinator). The output's resolved format is given to it first, and its
+	 * passthrough taken away, as for the output above.
+	 */
+	{
+		id format = attribute_of(output, "format");
+		id input_format = attribute_of(input, "format");
+
+		if (format != NULL && input_format == NULL) {
+			int input_passthrough = -1;
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("passthroughMode"))) {
+				input_passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(input, sel_registerName("passthroughMode"));
+			}
+			if (input_passthrough != 0 && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(input,
+			    sel_registerName("respondsToSelector:"), sel_registerName("setPassthroughMode:"))) {
+				((void (*)(id, SEL, int))objc_msgSend)(input, sel_registerName("setPassthroughMode:"), 0);
+			}
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("setFormat:"))) {
+				((void (*)(id, SEL, id))objc_msgSend)(input, sel_registerName("setFormat:"), format);
+				say("hakios: cameracaptured: the input of %s given the output's format %s (its passthrough %d)\n",
+				    object_text(self), object_text(format), input_passthrough);
+			}
+		}
+	}
+	{
+		id previous = resolving_output_format;
+
+		resolving_output_format = attribute_of(output, "format");
+		resolved = original_resolve_connection(self, selector);
+		resolving_output_format = previous;
+	}
+	/*
+	 * What the resolver cannot do is done here: an output format is taken (the output's
+	 * own, resolved or from its primary properties) and given to the input, whose
+	 * passthrough is taken away, and the connection is said to have resolved. The
+	 * requirements it was given had no dimensions and no pixel format at all (v61),
+	 * and no dimension given to one of them helped.
+	 */
+	if (!resolved) {
+		id output_format = attribute_of(output, "format");
+
+		if (output_format == NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(output, sel_registerName("respondsToSelector:"),
+		    sel_registerName("mediaPropertiesForAttachedMediaKey:"))) {
+			id properties = ((id (*)(id, SEL, id))objc_msgSend)(output,
+			    sel_registerName("mediaPropertiesForAttachedMediaKey:"), (id)CFSTR("PrimaryFormat"));
+
+			if (properties != NULL) {
+				output_format = attribute_of(properties, "resolvedVideoFormat");
+				if (output_format == NULL) {
+					output_format = attribute_of(properties, "resolvedFormat");
+				}
+			}
+		}
+		if (output_format == NULL) {
+			/*
+			 * Nothing to take: a format is made here from one requirement of the
+			 * preview's kind of picture (1654x1240, 420f/420v), and given to both.
+			 */
+			Class requirements_class = objc_getClass("BWVideoFormatRequirements");
+			Class format_class = objc_getClass("BWVideoFormat");
+			id requirement = requirements_class != NULL ?
+			    ((id (*)(Class, SEL))objc_msgSend)(requirements_class, sel_registerName("formatRequirements")) : nil;
+
+			if (requirement != NULL) {
+				id formats = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSArray"),
+				    sel_registerName("arrayWithObject:"),
+				    ((id (*)(Class, SEL, unsigned))objc_msgSend)(objc_getClass("NSNumber"),
+				    sel_registerName("numberWithUnsignedInt:"), 0x34323066u));     /* '420f' */
+
+				((void (*)(id, SEL, long))objc_msgSend)(requirement, sel_registerName("setWidth:"), 1654);
+				((void (*)(id, SEL, long))objc_msgSend)(requirement, sel_registerName("setHeight:"), 1240);
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirement, sel_registerName("respondsToSelector:"),
+				    sel_registerName("setSupportedPixelFormats:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(requirement, sel_registerName("setSupportedPixelFormats:"), formats);
+				}
+				if (format_class != NULL) {
+					id array = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSArray"),
+					    sel_registerName("arrayWithObject:"), requirement);
+
+					output_format = ((id (*)(Class, SEL, id, BOOL))objc_msgSend)(format_class,
+					    sel_registerName("formatByResolvingRequirements:printErrors:"), array, NO);
+				}
+				say("hakios: cameracaptured: no format to take: one made (1654x1240 420f): %s\n", object_text(output_format));
+			}
+		}
+		if (output_format != NULL && !is_class_named(output_format, "BWVideoFormat")) {
+			say("hakios: cameracaptured: nothing to force: %s is no video format\n", object_text(output_format));
+			output_format = NULL;
+		}
+		if (output_format != NULL && input != NULL) {
+			int input_passthrough = -1;
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("passthroughMode"))) {
+				input_passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(input, sel_registerName("passthroughMode"));
+			}
+			if (input_passthrough != 0 && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(input,
+			    sel_registerName("respondsToSelector:"), sel_registerName("setPassthroughMode:"))) {
+				((void (*)(id, SEL, int))objc_msgSend)(input, sel_registerName("setPassthroughMode:"), 0);
+			}
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+			    sel_registerName("setFormat:"))) {
+				id was = attribute_of(input, "format");
+
+				((void (*)(id, SEL, id))objc_msgSend)(input, sel_registerName("setFormat:"), output_format);
+				say("hakios: cameracaptured: the resolution forced: input's %s -> %s (the output's format), passthrough %d -> 0; YES\n",
+				    object_text(was), object_text(attribute_of(input, "format")), input_passthrough);
+				if (attribute_of(output, "format") == NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(output,
+				    sel_registerName("respondsToSelector:"), sel_registerName("setFormat:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(output, sel_registerName("setFormat:"), output_format);
+					say("hakios: cameracaptured: the output's format set too: %s\n", object_text(attribute_of(output, "format")));
+				}
+				resolved = YES;
+			}
+		} else {
+			say("hakios: cameracaptured: nothing to force: output format %s, input %s\n", object_text(output_format),
+			    object_text(input));
+		}
+	}
+	if (passthrough > 0) {
+		/* (only on the same configuration: resolution may have replaced it, and then it has been freed) */
+		if (attribute_of(output, "primaryMediaConfiguration") == configuration && !resolved) {
+			((void (*)(id, SEL, int))objc_msgSend)(configuration, sel_registerName("setPassthroughMode:"), passthrough);
+			say("hakios: cameracaptured: the passthrough %d put back\n", passthrough);
+		} else {
+			say("hakios: cameracaptured: the passthrough %d kept off (resolution %d)\n", passthrough, (int)resolved);
+		}
+		((void (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("release"));
+	}
+	if (!resolved) {
+		/* (the name is in the line; the dump of the connection is left out: it crashed in v59 and v60) */
+		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
+	}
+	return resolved;
+}
+
+typedef id (*connection_media_fn)(id, SEL, id);
+static connection_media_fn original_resolve_connection_media;
+static unsigned connection_media_told;
+
+static id
+resolve_connection_media(id self, SEL selector, id key)
+{
+	id format = original_resolve_connection_media(self, selector, key);
+
+	if (connection_media_told < 60) {
+		connection_media_told++;
+		say("hakios: cameracaptured: connection %s, key %s: format %s\n", object_text(self), object_text(key),
+		    object_text(format));
+	}
+	return format;
+}
+
+/* the session state manager: its methods said, and its runtime error hooked wherever it is */
+static bool state_manager_done;
+
+static void
+state_manager_probe(void)
+{
+	Class cls = objc_getClass("FigCaptureSessionStateManager");
+	unsigned count = 0;
+	Method *methods;
+
+	if (state_manager_done || cls == NULL) {
+		return;
+	}
+	state_manager_done = true;
+	methods = class_copyMethodList(cls, &count);
+	say("hakios: cameracaptured: FigCaptureSessionStateManager, %u method(s); the ones of an error, a stop or an update:\n", count);
+	for (unsigned i = 0; i < count; i++) {
+		const char *name = sel_getName(method_getName(methods[i]));
+
+		if (strstr(name, "Error") != NULL || strstr(name, "Runtime") != NULL || strstr(name, "Stolen") != NULL ||
+		    strstr(name, "Stop") != NULL || strstr(name, "Updated") != NULL) {
+			say("hakios: cameracaptured:   -%s type %s\n", name, method_getTypeEncoding(methods[i]));
+		}
+	}
+	free(methods);
+	{
+		struct { const char *name; const char *types; IMP hook; IMP *original; } hooks[] = {
+			{ "sessionWillStopWithInterruptionError:runtimeError:", "v@:ii", (IMP)session_will_stop, (IMP *)&original_will_stop },
+			{ "sessionSentDidStopRunningWithInterruptionError:runtimeError:", "v@:ii", (IMP)session_did_stop, (IMP *)&original_did_stop },
+			{ "sessionUpdatedRunningStatus:withError:", "v@:ii", (IMP)session_running_status, (IMP *)&original_running_status },
+			{ "sessionGraphFailedToStartWithError:", "B@:i", (IMP)session_graph_failed, (IMP *)&original_graph_failed },
+		};
+
+		for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(hooks[i].name));
+
+			if (m != NULL && types_are(m, hooks[i].types)) {
+				*hooks[i].original = method_setImplementation(m, hooks[i].hook);
+				say("hakios: cameracaptured: -%s hooked\n", hooks[i].name);
+			} else {
+				say("hakios: cameracaptured: no -%s of type %s (%s)\n", hooks[i].name, hooks[i].types,
+				    m != NULL ? method_getTypeEncoding(m) : "none");
+			}
+		}
+	}
+}
+
+typedef id (*connect_fn)(id, SEL, id, id, int, BOOL);
+static connect_fn original_connect;
+
+/*
+ * A free output of the node of the given output, for an input that would
+ * otherwise be connected to an output already taken: a BWNodeOutput has one
+ * consumer, and the preview output is the thumbnail downscaler's. The same
+ * media type is preferred. If the node has none free, a new output is made
+ * on it (BWNodeOutput initWithMediaType:node:, added with -addOutput:) when
+ * it takes one.
+ */
+static id taken_outputs[16];
+static unsigned taken_output_count;
+
+static bool
+output_used(id output)
+{
+	for (unsigned i = 0; i < taken_output_count; i++) {
+		if (taken_outputs[i] == output) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+output_taken(id output)
+{
+	if (output != NULL && taken_output_count < sizeof(taken_outputs) / sizeof(taken_outputs[0])) {
+		taken_outputs[taken_output_count++] = output;
+	}
+}
+
+static id
+free_output_like(id output, id input)
+{
+	id node = attribute_of(output, "node");
+	id outputs = attribute_of(node, "outputs");
+	id wanted = attribute_of(input, "mediaType");
+	long count = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : 0;
+
+	say("hakios: cameracaptured:   outputs %s, count %ld\n", object_text(outputs), count);
+	for (long i = 0; i < count; i++) {
+		say("hakios: cameracaptured:   objectAtIndex %ld of %ld\n", i, count);
+		id candidate = ((id (*)(id, SEL, long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), i);
+		id media = attribute_of(candidate, "mediaType");
+
+		if (i < 3) {
+			SEL responds = sel_registerName("respondsToSelector:");
+			say("hakios: cameracaptured:   output %ld %s: consumer %s, connection %s (has consumer %d, has connection %d)\n", i,
+			    object_text(candidate), object_text(attribute_of(candidate, "consumer")),
+			    object_text(attribute_of(candidate, "connection")),
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(candidate, responds, sel_registerName("consumer")),
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(candidate, responds, sel_registerName("connection")));
+		}
+
+		/*
+		 * -consumer was nil for an output the connect still refused ("already has a consumer"):
+		 * the connection is the property it goes by, so both are asked.
+		 */
+		if (candidate == output || attribute_of(candidate, "consumer") != NULL ||
+		    attribute_of(candidate, "connection") != NULL || output_used(candidate)) {
+			continue;
+		}
+		if (wanted == NULL || media == NULL || CFEqual((CFTypeRef)wanted, (CFTypeRef)media)) {
+			return candidate;
+		}
+	}
+	return NULL;
+}
+/* (an existing output is never taken now: the connect's own consumer check is not the one we can see) */
+
+/*
+ * The new output's media configuration: one of its own. An existing one cannot be
+ * given to it -- -setMediaConfiguration:forAttachedMediaKey: sets the key on the
+ * configuration it is given, and one that has a key already aborts ("Associated
+ * attached media key can only be set once", v49) -- so a fresh configuration is
+ * made with the requirements the input asks for (or the source output's) and the
+ * source's passthrough mode, and put where both lookups find it: the primary
+ * ivar and the unspecified configuration.
+ */
+static void
+give_media_configuration(id made, id source_output, id input)
+{
+	Class config_class = objc_getClass("BWNodeOutputMediaConfiguration");
+	id source_configuration = attribute_of(source_output, "primaryMediaConfiguration");
+	id requirements = attribute_of(input, "formatRequirements");
+	int passthrough = 0;
+
+	if (requirements == NULL) {
+		requirements = attribute_of(source_configuration, "formatRequirements");
+	}
+	if (config_class == NULL || source_configuration == NULL) {
+		say("hakios: cameracaptured:   no media configuration class or source configuration: left alone\n");
+		return;
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(source_configuration, sel_registerName("respondsToSelector:"),
+	    sel_registerName("passthroughMode"))) {
+		passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(source_configuration, sel_registerName("passthroughMode"));
+	}
+	for (int part = 0; part < 2; part++) {
+		id fresh = ((id (*)(id, SEL))objc_msgSend)(
+		    ((id (*)(id, SEL))objc_msgSend)((id)config_class, sel_registerName("alloc")), sel_registerName("init"));
+
+		if (fresh == NULL) {
+			continue;
+		}
+		if (requirements != NULL) {
+			((void (*)(id, SEL, id))objc_msgSend)(fresh, sel_registerName("setFormatRequirements:"), requirements);
+		}
+		((void (*)(id, SEL, int))objc_msgSend)(fresh, sel_registerName("setPassthroughMode:"), passthrough);
+		if (part == 0) {
+			Ivar ivar = class_getInstanceVariable(object_getClass(made), "_primaryMediaConfiguration");
+
+			if (ivar != NULL) {
+				object_setIvar(made, ivar, fresh);     /* (kept: fresh is never released, and the ivar does not retain) */
+			}
+		} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(made, sel_registerName("respondsToSelector:"),
+		    sel_registerName("setUnspecifiedAttachedMediaConfiguration:"))) {
+			((void (*)(id, SEL, id))objc_msgSend)(made, sel_registerName("setUnspecifiedAttachedMediaConfiguration:"), fresh);
+		}
+	}
+	say("hakios: cameracaptured:   the new output's media configurations made: requirements %s, passthrough %d; primary %s, unspecified %s\n",
+	    object_text(requirements), passthrough, object_text(attribute_of(made, "primaryMediaConfiguration")),
+	    object_text(attribute_of(made, "unspecifiedAttachedMediaConfiguration")));
+}
+
+static id
+new_output_like(id output, id input)
+{
+	id node = attribute_of(output, "node");
+	id media = attribute_of(input, "mediaType");
+	Class cls = objc_getClass("BWNodeOutput");
+	id made;
+
+	if (node == NULL || media == NULL || cls == NULL) {
+		return NULL;
+	}
+	made = ((id (*)(id, SEL, id, id))objc_msgSend)(
+	    ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")),
+	    sel_registerName("initWithMediaType:node:"), media, node);
+	/*
+	 * Added to the node's outputs (the first time): an output outside the array was
+	 * indexed by BWGraph as if it were in it. The same output serves every later
+	 * connect, so the node's outputs grow by one, not by one per connect.
+	 */
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(node, sel_registerName("respondsToSelector:"),
+	    sel_registerName("addOutput:"))) {
+		((void (*)(id, SEL, id))objc_msgSend)(node, sel_registerName("addOutput:"), made);
+	}
+	/*
+	 * The new output must look like the node's others: its primary media configuration
+	 * (passthrough mode 1, the format requirements) is copied from the first output,
+	 * or passthrough mode 1 is set by the setters that answer.
+	 */
+	{
+		id outputs = attribute_of(node, "outputs");
+		long n = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : 0;
+
+		for (long i = 0; i < n && i < 2; i++) {
+			id other = ((id (*)(id, SEL, long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), i);
+			Method configuration_method = other != made ?
+			    class_getInstanceMethod(object_getClass(other), sel_registerName("primaryMediaConfiguration")) : NULL;
+			const char *configuration_type = configuration_method != NULL ? method_getTypeEncoding(configuration_method) : NULL;
+			id configuration = configuration_type != NULL && configuration_type[0] == '@' ?
+			    attribute_of(other, "primaryMediaConfiguration") : NULL;
+
+			say("hakios: cameracaptured:   output %ld %s: primaryMediaConfiguration type %s\n", i, object_text(other),
+			    configuration_type != NULL ? configuration_type : "absent");
+
+			if (configuration != NULL) {
+				/* (see give_media_configuration: the source's configuration cannot be
+				 * given to the new output, its attached media key is set already) */
+				give_media_configuration(made, other, input);
+				break;
+			}
+		}
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(made, sel_registerName("respondsToSelector:"),
+		    sel_registerName("setPassthroughMode:"))) {
+			((void (*)(id, SEL, int))objc_msgSend)(made, sel_registerName("setPassthroughMode:"), 1);
+			say("hakios: cameracaptured:   the new output's passthrough mode set to 1\n");
+		}
+	}
+	{
+		id outputs = attribute_of(node, "outputs");
+		long count = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : -1;
+		long where = outputs != NULL ? ((long (*)(id, SEL, id))objc_msgSend)(outputs, sel_registerName("indexOfObject:"), made) : -1;
+
+		say("hakios: cameracaptured:   the new output %s is in the node's %ld output(s) at %ld\n",
+		    object_text(made), count, where);
+	}
+	return made;
+}
+
+static id
+connect_output(id self, SEL selector, id output, id input, int stage, BOOL deferred)
+{
+    bool made = false;
+    /*
+     * The thumbnail pipeline's video source output is nil (the preview pipeline's
+     * videoThumbnailSinkOutput was nil when it was taken), and the connect throws
+     * "Output can't be nil". The source preview output is given instead -- a video
+     * output, as the downscaler's input is -- so the graph has an output to wire.
+     * An experiment: it is said, and the graph may still refuse it.
+     */
+    if (output == NULL && input != NULL) {
+        id candidate = NULL;
+
+        (void)free_output_like(saved_preview_output, input);
+        if (candidate != NULL) {
+            say("hakios: cameracaptured: the output for the connect to %s was nil: a free output %s given\n",
+                object_text(input), object_text(candidate));
+            output_taken(candidate);
+        } else {
+            candidate = new_output_like(saved_preview_output, input);
+            say("hakios: cameracaptured: the output for the connect to %s was nil: %s\n", object_text(input),
+                candidate != NULL ? "a new output is made" : "nothing free to give (the assert will say)");
+        }
+        say("hakios: cameracaptured:   connected with what was made\n");
+        output = candidate;
+        made = true;
+    }
+    if (output == NULL || input == NULL) {
+        void *frames[24];
+        int count = backtrace(frames, 24);
+        uintptr_t slide = cache_slide();
+
+        say("hakios: cameracaptured: BWGraph connect output %s, input %s, stage %d, deferred %d\n",
+            output != NULL ? object_text(output) : "nil", input != NULL ? object_text(input) : "nil", stage, deferred);
+        for (int i = 0; i < count; i++) {
+            say("hakios: cameracaptured:   #%d %#lx\n", i,
+                (unsigned long)((((uintptr_t)frames[i]) & 0x0000ffffffffffffULL) - slide));
+        }
+    }
+    if (output != NULL && input != NULL) {
+        say("hakios: cameracaptured: the connect %s -> %s: input requirements %s\n", object_text(output),
+            object_text(input), object_text(attribute_of(input, "formatRequirements")));
+    }
+    /*
+     * safelyConnect... returns the graph's error code instead of throwing (BWGraph.h):
+     * said, and the connection is left unmade when it refuses.
+     */
+    if (made) {
+        SEL safe_selector = sel_registerName("safelyConnectOutput:toInput:pipelineStage:deferredAttach:");
+        Method safe = class_getInstanceMethod(object_getClass(self), safe_selector);
+
+        if (safe != NULL) {
+            int (*safe_connect)(id, SEL, id, id, int, BOOL) =
+                (int (*)(id, SEL, id, id, int, BOOL))method_getImplementation(safe);
+            int result = safe_connect(self, safe_selector, output, input, stage, deferred);
+
+            say("hakios: cameracaptured: safelyConnect of %s to %s: %d\n", object_text(output), object_text(input), result);
+            return NULL;
+        }
+    }
+    return original_connect(self, selector, output, input, stage, deferred);
+}
+
+/*
+ * Every insertion of an output into a dictionary: which key gets which source
+ * output, said. The movie file pipeline's video source outputs by connection ID
+ * are kept this way, and an empty dictionary is what leaves the iris staging
+ * node with no inputs at all.
+ */
+typedef void (*set_object_fn)(id, SEL, id, id);
+static set_object_fn original_set_object;
+
+static void
+set_object(id self, SEL selector, id value, id key)
+{
+	static __thread bool inside;
+	const char *class_name = value != NULL ? object_getClassName(value) : "nil";
+
+	if (!inside && value != NULL && strstr(class_name, "Output") != NULL) {
+		inside = true;
+		say("hakios: cameracaptured: a dictionary takes %s -> %s %s\n", object_text(key), class_name, object_text(value));
+		inside = false;
+	}
+	original_set_object(self, selector, value, key);
+}
+
+/*
+ * The movie file pipeline's nodes assert "Need at least 1 input" when they are
+ * given no video, auxiliary picture, audio or metadata inputs at all: the
+ * source pipeline has no capture outputs for its connection IDs. One video
+ * input is given instead -- the assert is a guard, and what the pipeline wires
+ * into the input comes later. Trampolines: these inits take tens of arguments,
+ * only the first count is changed, and every other register is the caller's,
+ * untouched. The change is made in the saved copy of the arguments, before
+ * they are restored.
+ */
+__attribute__((noinline, used)) static void
+iris_said(long video, long audio, long metadata)
+{
+	say("hakios: cameracaptured: the iris staging node with %ld video, %ld audio, %ld metadata inputs: one video input given\n",
+	    video, audio, metadata);
+}
+
+__attribute__((noinline, used)) static void
+quicktime_said(long video, long aux, long audio, long metadata)
+{
+	say("hakios: cameracaptured: the movie file sink node with %ld video, %ld auxiliary, %ld audio, %ld metadata inputs: one video input given\n",
+	    video, aux, audio, metadata);
+}
+
+__attribute__((noinline, used)) static void
+coordinator_said(long video, long audio, long metadata)
+{
+	say("hakios: cameracaptured: the file coordinator node with %ld video, %ld audio, %ld metadata inputs: one video input given\n",
+	    video, audio, metadata);
+}
+
+#define INPUT_TRAMPOLINE(NAME, SUM, SAID, SAID_ARGS) \
+static void (*original_##NAME)(void); \
+__attribute__((naked)) static void NAME(void) \
+{ \
+	__asm__ volatile( \
+		"stp x0, x1, [sp, #-0x60]!\n\t" \
+		"stp x2, x3, [sp, #0x10]\n\t" \
+		"stp x4, x5, [sp, #0x20]\n\t" \
+		"stp x6, x7, [sp, #0x30]\n\t" \
+		"stp x29, x30, [sp, #0x40]\n\t" \
+		SUM \
+		"cbnz x8, 1f\n\t" \
+		SAID_ARGS \
+		"bl _" #SAID "\n\t" \
+		"mov x9, #1\n\t" \
+		"str x9, [sp, #0x10]\n\t" \
+		"1:\n\t" \
+		"ldp x29, x30, [sp, #0x40]\n\t" \
+		"ldp x6, x7, [sp, #0x30]\n\t" \
+		"ldp x4, x5, [sp, #0x20]\n\t" \
+		"ldp x2, x3, [sp, #0x10]\n\t" \
+		"ldp x0, x1, [sp], #0x60\n\t" \
+		"adrp x9, _original_" #NAME "@PAGE\n\t" \
+		"ldr x9, [x9, _original_" #NAME "@PAGEOFF]\n\t" \
+		"br x9\n\t"); \
+}
+
+INPUT_TRAMPOLINE(iris_init_clamped,
+	"add x8, x2, x3\n\t"
+	"add x8, x8, x4\n\t",
+	iris_said,
+	"ldr x0, [sp, #0x10]\n\t"
+	"ldr x1, [sp, #0x18]\n\t"
+	"ldr x2, [sp, #0x20]\n\t")
+
+INPUT_TRAMPOLINE(quicktime_init_clamped,
+	"add x8, x2, x3\n\t"
+	"add x8, x8, x4\n\t"
+	"add x8, x8, x5\n\t",
+	quicktime_said,
+	"ldr x0, [sp, #0x10]\n\t"
+	"ldr x1, [sp, #0x18]\n\t"
+	"ldr x2, [sp, #0x20]\n\t"
+	"ldr x3, [sp, #0x28]\n\t")
+
+INPUT_TRAMPOLINE(coordinator_init_clamped,
+	"add x8, x2, x3\n\t"
+	"add x8, x8, x4\n\t",
+	coordinator_said,
+	"ldr x0, [sp, #0x10]\n\t"
+	"ldr x1, [sp, #0x18]\n\t"
+	"ldr x2, [sp, #0x20]\n\t")
+
+/*
+ * The exception with the reason this session's graph fails on, and where it was
+ * made: "Need at least 1 input" is the movie file pipeline's assert, and the
+ * frames name the node whose init it is.
+ */
+typedef id (*exception_fn)(Class, SEL, id, id, id);
+static exception_fn original_exception;
+
+static id
+exception_made(Class self, SEL selector, id name, id reason, id user_info)
+{
+	if (reason != NULL) {
+		const char *text = string_text(reason);
+
+		if (strstr(text, "Need at least") != NULL || strstr(text, "Output can't") != NULL) {
+			void *frames[28];
+			int count = backtrace(frames, 28);
+			uintptr_t slide = cache_slide();
+
+			say("hakios: cameracaptured: the exception %s: %s\n", string_text(name), text);
+			for (int i = 0; i < count; i++) {
+				say("hakios: cameracaptured:   #%d %#lx\n", i,
+				    (unsigned long)((((uintptr_t)frames[i]) & 0x0000ffffffffffffULL) - slide));
+			}
+		}
+	}
+	return original_exception(self, selector, name, reason, user_info);
+}
+
+/*
+ * The streams container at its end: what it held -- streams by port type (the
+ * key the source's outputs are looked up by), the primary stream, the device.
+ * Dumped before dealloc, since its only method is dealloc.
+ */
+static void (*original_container_dealloc)(id, SEL);
+
+static void
+container_dealloc(id self, SEL selector)
+{
+    Class cls = object_getClass(self);
+    static const char *const object_names[] = { "_streamsByPortType", "_streams", "_primaryStream", "_device" };
+
+    say("hakios: cameracaptured: FigCaptureSourceStreamsContainer goes\n");
+    for (unsigned i = 0; i < sizeof(object_names) / sizeof(object_names[0]); i++) {
+        Ivar ivar = class_getInstanceVariable(cls, object_names[i]);
+        id value = ivar != NULL ? object_getIvar(self, ivar) : NULL;
+        long count = -1;
+
+        if (value != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, sel_registerName("respondsToSelector:"),
+            sel_registerName("count"))) {
+            count = ((long (*)(id, SEL))objc_msgSend)(value, sel_registerName("count"));
+        }
+        say("hakios: cameracaptured:   %s: %s%s\n", object_names[i], value != NULL ? object_getClassName(value) : "nil",
+            count >= 0 ? " with entries" : "");
+        if (count >= 0) {
+            say("hakios: cameracaptured:     %s\n", object_text(value));
+            {
+                SEL responds = sel_registerName("respondsToSelector:");
+
+                if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, responds, sel_registerName("allKeys"))) {
+                    id keys = ((id (*)(id, SEL))objc_msgSend)(value, sel_registerName("allKeys"));
+                    long keys_n = ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
+
+                    for (long k = 0; k < keys_n && k < 12; k++) {
+                        id key = ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), k);
+                        id item = ((id (*)(id, SEL, id))objc_msgSend)(value, sel_registerName("objectForKey:"), key);
+
+                        say("hakios: cameracaptured:       %s -> %s %s\n", object_text(key),
+                            item != NULL ? object_getClassName(item) : "nil", object_text(item));
+                    }
+                } else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, responds, sel_registerName("objectAtIndex:"))) {
+                    for (long k = 0; k < count && k < 12; k++) {
+                        id item = ((id (*)(id, SEL, long))objc_msgSend)(value, sel_registerName("objectAtIndex:"), k);
+
+                        say("hakios: cameracaptured:       [%ld] %s %s\n", k, item != NULL ? object_getClassName(item) : "nil",
+                            object_text(item));
+                    }
+                }
+            }
+        }
+    }
+    if (original_container_dealloc != NULL) {
+        original_container_dealloc(self, selector);
+    }
+}
+
+/*
+ * The camera source node's outputs, and the stream output IDs it maps them
+ * from, before it becomes live: the four the preview pipeline takes (preview,
+ * raw preview, hue map, still image by port type) are looked up from these.
+ */
+struct output_hook {
+    SEL selector;
+    IMP original;
+};
+static struct output_hook output_hooks[32];
+static unsigned output_hook_count;
+static bool node_outputs_dumped;
+
+static void
+dump_node_outputs(id self)
+{
+    for (Class cls = object_getClass(self); cls != Nil; cls = class_getSuperclass(cls)) {
+        unsigned count = 0;
+        Ivar *ivars = class_copyIvarList(cls, &count);
+
+        for (unsigned i = 0; i < count; i++) {
+            const char *name = ivar_getName(ivars[i]);
+
+            if (name == NULL || (strstr(name, "Output") == NULL && strstr(name, "StreamOutputID") == NULL &&
+                strstr(name, "PortType") == NULL)) {
+                continue;
+            }
+            if (strcmp(ivar_getTypeEncoding(ivars[i]), "@") != 0) {
+                continue;
+            }
+            id value = object_getIvar(self, ivars[i]);
+
+            say("hakios: cameracaptured: source node %s = %s %s\n", name, value != NULL ? object_getClassName(value) : "nil",
+                object_text(value));
+        }
+        free(ivars);
+    }
+}
+
+static id
+output_asked(id self, SEL selector)
+{
+    IMP original = NULL;
+    id output;
+
+    for (unsigned i = 0; i < output_hook_count; i++) {
+        if (output_hooks[i].selector == selector) {
+            original = output_hooks[i].original;
+        }
+    }
+    output = original != NULL ? ((id (*)(id, SEL))original)(self, selector) : NULL;
+    if (!node_outputs_dumped) {
+        node_outputs_dumped = true;
+        say("hakios: cameracaptured: the source node output %s is asked\n", sel_getName(selector));
+        dump_node_outputs(self);
+    } else {
+        static unsigned said;
+
+        if (said++ < 80) {
+            say("hakios: cameracaptured: the source node output %s is asked: %s\n", sel_getName(selector),
+                output != NULL ? "set" : "nil");
+        }
+    }
+    return output;
+}
+
+/* every getter of the source node that takes nothing and returns an object */
+static unsigned
+hook_output_getters(void)
+{
+    Class cls = objc_getClass("BWMultiStreamCameraSourceNode");
+    unsigned count = 0, hooked = 0;
+    Method *methods = cls != NULL ? class_copyMethodList(cls, &count) : NULL;
+
+    for (unsigned i = 0; i < count; i++) {
+        const char *name = sel_getName(method_getName(methods[i]));
+
+        if (strstr(name, "utput") == NULL || !types_are(methods[i], "@@:") ||
+            output_hook_count >= sizeof(output_hooks) / sizeof(output_hooks[0])) {
+            continue;
+        }
+        output_hooks[output_hook_count].selector = method_getName(methods[i]);
+        output_hooks[output_hook_count].original = method_setImplementation(methods[i], (IMP)output_asked);
+        output_hook_count++;
+        hooked++;
+    }
+    free(methods);
+    return hooked;
+}
+
+/*
+ * The source's port type, which FigCaptureSourceAttributes does not have
+ * (the log said "port ?"): the still image outputs are kept by port type,
+ * and without it there is nothing to keep them under. Back or front from
+ * the position (1 the back camera, 2 the front one).
+ */
+static id
+attributes_port_type(id self, SEL selector)
+{
+    int position = original_position != NULL ? original_position(self, sel_registerName("position")) : 0;
+    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : CFSTR("PortTypeBack");
+
+    say("hakios: cameracaptured: source attribute portType asked: position %d -> %s\n", position,
+        position == 2 ? "PortTypeFront" : "PortTypeBack");
+    return (id)type;
+}
+
+/*
+ * The objects of the loop that decides still image outputs: the preview
+ * pipeline's secondary preview output, and the source configurations of the
+ * parsed sink configurations (their source IDs). Said as they are asked.
+ */
+struct getter_hook {
+    SEL selector;
+    IMP original;
+};
+static struct getter_hook getter_hooks[16];
+static unsigned getter_hook_count;
+
+/* the shared cache's slide in this process, from a symbol of CMCapture whose unslid address is known */
+static uintptr_t
+cache_slide(void)
+{
+    static uintptr_t slide;
+    static bool found;
+
+    if (!found) {
+        void *symbol = dlsym(RTLD_DEFAULT, "FigCaptureGetModelSpecificName");
+
+        if (symbol != NULL) {
+            slide = (uintptr_t)symbol - 0x1b0a75cb4UL;
+        }
+        found = true;
+    }
+    return slide;
+}
+
+static id
+getter_asked(id self, SEL selector)
+{
+    IMP original = NULL;
+    id value;
+
+    for (unsigned i = 0; i < getter_hook_count; i++) {
+        if (getter_hooks[i].selector == selector) {
+            original = getter_hooks[i].original;
+        }
+    }
+    value = original != NULL ? ((id (*)(id, SEL))original)(self, selector) : NULL;
+    say("hakios: cameracaptured: %s -%s = %s %s (from %#lx)\n", object_getClassName(self), sel_getName(selector),
+        value != NULL ? object_getClassName(value) : "nil", object_text(value),
+        (unsigned long)((uintptr_t)__builtin_return_address(0) - cache_slide()));
+    return value;
+}
+
+static unsigned
+hook_named_getters(void)
+{
+    static const struct { const char *class_name, *selector; } list[] = {
+        { "FigCapturePreviewSinkPipeline", "secondaryPreviewSinkOutput" },
+        { "FigCaptureSourceConfiguration", "sourceID" },
+        { "FigCaptureSessionParsedVideoDataSinkConfiguration", "cameraConfiguration" },
+    };
+    unsigned hooked = 0;
+
+    for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++) {
+        Class cls = objc_getClass(list[i].class_name);
+        Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(list[i].selector)) : NULL;
+
+        if (!types_are(m, "@@:") || getter_hook_count >= sizeof(getter_hooks) / sizeof(getter_hooks[0])) {
+            say("hakios: cameracaptured: no -[%s %s] to watch\n", list[i].class_name, list[i].selector);
+            continue;
+        }
+        getter_hooks[getter_hook_count].selector = method_getName(m);
+        getter_hooks[getter_hook_count].original = method_setImplementation(m, (IMP)getter_asked);
+        getter_hook_count++;
+        hooked++;
+    }
+    return hooked;
+}
+
+/* the first method of the class whose selector starts with prefix */
+static Method
+method_with_prefix(Class cls, const char *prefix)
+{
+	unsigned count = 0;
+	Method *methods = cls != NULL ? class_copyMethodList(cls, &count) : NULL;
+	Method found = NULL;
+	size_t length = strlen(prefix);
+
+	for (unsigned i = 0; i < count && found == NULL; i++) {
+		if (strncmp(sel_getName(method_getName(methods[i])), prefix, length) == 0) {
+			found = methods[i];
+		}
+	}
+	free(methods);
+	return found;
+}
+
 static void
 camera_init(void)
 {
@@ -680,6 +2870,282 @@ camera_init(void)
 	replace_class_method("BWCoreImageFilterRenderer", "prewarmPortraitFilterVersion:semanticStyleFilters:", "v@:IB",
 	    (IMP)no_prewarm, NULL);
 	preview_path();
+	{
+		Method m = class_getInstanceMethod(objc_getClass("BWGraph"),
+		    sel_registerName("connectOutput:toInput:pipelineStage:deferredAttach:"));
+
+		if (m != NULL) {
+			original_connect = (connect_fn)method_setImplementation(m, (IMP)connect_output);
+			say("hakios: cameracaptured: BWGraph connect hooked, type %s\n", method_getTypeEncoding(m));
+		} else {
+			say("hakios: cameracaptured: no -[BWGraph connectOutput:toInput:pipelineStage:deferredAttach:]\n");
+		}
+	}
+	{
+		IMP was;
+
+		if (replace("__NSDictionaryM", "setObject:forKey:", "v@:@@", (IMP)set_object, &was)) {
+			original_set_object = (set_object_fn)was;
+			say("hakios: cameracaptured: the dictionary insertions are watched\n");
+		} else {
+			say("hakios: cameracaptured: no -[__NSDictionaryM setObject:forKey:] to watch\n");
+		}
+	}
+	{
+		static const struct { const char *class_name; const char *prefix; void (**original)(void); IMP hook; } inits[] = {
+			{ "BWIrisStagingNode", "initWithNumberOfVideoInputs:", &original_iris_init_clamped, (IMP)iris_init_clamped },
+			{ "BWQuickTimeMovieFileSinkNode", "initWithNumberOfVideoInputs:", &original_quicktime_init_clamped, (IMP)quicktime_init_clamped },
+			{ "BWFileCoordinatorNode", "initWithNumberOfVideoInputs:", &original_coordinator_init_clamped, (IMP)coordinator_init_clamped },
+		};
+
+		for (unsigned i = 0; i < sizeof(inits) / sizeof(inits[0]); i++) {
+			Method m = method_with_prefix(objc_getClass(inits[i].class_name), inits[i].prefix);
+
+			if (m != NULL) {
+				*inits[i].original = (void (*)(void))method_getImplementation(m);
+				method_setImplementation(m, inits[i].hook);
+				say("hakios: cameracaptured: %s init hooked, type %s\n", inits[i].class_name,
+				    method_getTypeEncoding(m));
+			} else {
+				say("hakios: cameracaptured: no %s init to hook\n", inits[i].class_name);
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("NSException");
+		Method m = cls != NULL ? class_getClassMethod(cls, sel_registerName("exceptionWithName:reason:userInfo:")) : NULL;
+
+		if (m != NULL) {
+			original_exception = (exception_fn)method_setImplementation(m, (IMP)exception_made);
+			say("hakios: cameracaptured: NSException's exceptionWithName:reason:userInfo: hooked, type %s\n",
+			    method_getTypeEncoding(m));
+		} else {
+			say("hakios: cameracaptured: no +[NSException exceptionWithName:reason:userInfo:]\n");
+		}
+	}
+	{
+		Class cls = objc_getClass("AVCaptureSession");
+		struct { const char *name; IMP hook; IMP *original; } methods[] = {
+			{ "startRunning", (IMP)start_running, (IMP *)&original_start_running },
+			{ "stopRunning", (IMP)stop_running, (IMP *)&original_stop_running },
+			{ "beginConfiguration", (IMP)begin_configuration, (IMP *)&original_begin_configuration },
+			{ "commitConfiguration", (IMP)commit_configuration, (IMP *)&original_commit_configuration },
+		};
+
+		for (unsigned i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(methods[i].name)) : NULL;
+
+			if (m != NULL) {
+				*methods[i].original = (IMP)method_getImplementation(m);
+				method_setImplementation(m, methods[i].hook);
+				say("hakios: cameracaptured: AVCaptureSession -%s hooked, type %s\n", methods[i].name,
+				    method_getTypeEncoding(m));
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSession");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("startRunning")) : NULL;
+
+		if (m != NULL) {
+			original_fcs_start = (session_fn)method_getImplementation(m);
+			method_setImplementation(m, (IMP)fcs_start);
+			say("hakios: cameracaptured: FigCaptureSession -startRunning hooked, type %s\n", method_getTypeEncoding(m));
+		} else {
+			say("hakios: cameracaptured: no FigCaptureSession -startRunning\n");
+		}
+	}
+	state_manager_probe();
+	{
+		Class cls = objc_getClass("BWGraph");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("addNode:error:")) : NULL;
+
+		if (m != NULL && types_are(m, "B@:@^@")) {
+			original_add_node = (add_node_fn)method_setImplementation(m, (IMP)add_node);
+			say("hakios: cameracaptured: BWGraph -addNode:error: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -addNode:error: of type B@:@^@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWNodeOutput");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("setConsumer:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_consumer = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_consumer);
+			say("hakios: cameracaptured: BWNodeOutput -setConsumer: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWNodeOutput -setConsumer: of type v@:@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSessionPreviewSinkPipeline");
+		struct { const char *name; IMP hook; IMP *original; } setters[] = {
+			{ "setPreviewSinkEnabled:", (IMP)set_preview_sink_enabled, (IMP *)&original_set_preview_sink_enabled },
+			{ "setPreviewRunning:", (IMP)set_preview_running, (IMP *)&original_set_preview_running },
+			{ "setImageQueueUpdatedNotificationSent:", (IMP)set_image_queue_sent, (IMP *)&original_set_image_queue_sent },
+		};
+
+		for (unsigned i = 0; i < sizeof(setters) / sizeof(setters[0]); i++) {
+			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(setters[i].name)) : NULL;
+
+			if (m != NULL && (types_are(m, "v@:B") || types_are(m, "v@:c"))) {
+				*setters[i].original = method_setImplementation(m, setters[i].hook);
+				say("hakios: cameracaptured: FigCaptureSessionPreviewSinkPipeline -%s hooked\n", setters[i].name);
+			} else {
+				say("hakios: cameracaptured: no FigCaptureSessionPreviewSinkPipeline -%s of type v@:B (%s)\n",
+				    setters[i].name, m != NULL ? method_getTypeEncoding(m) : "none");
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+
+		if (cls != NULL) {
+			Class meta = object_getClass(cls);
+			Method inherited = class_getInstanceMethod(meta, sel_registerName("alloc"));
+
+			if (inherited != NULL && class_addMethod(meta, sel_registerName("alloc"), (IMP)alloc_instead, "@@:")) {
+				original_alloc = (id (*)(id, SEL))method_getImplementation(inherited);
+				say("hakios: cameracaptured: BWImageQueueSinkNode +alloc watched\n");
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCapturePreviewSinkPipeline");
+		Method m = cls != NULL ? class_getInstanceMethod(cls,
+		    sel_registerName("initWithConfiguration:sourcePreviewOutput:sourceSensorRawPreviewOutput:sourceHueMapPreviewOutput:imageQueueSinkNode:graph:name:inferenceScheduler:captureDevice:previewTapDelegate:zoomPIPOverlayDelegate:personalPhotographerCaptureDelegate:sourceStillImageOutputsByPortType:")) : NULL;
+
+		if (m != NULL && types_are(m, "@@:@@@@@@@@@@@@@")) {
+			original_preview_full = (preview_full_fn)method_setImplementation(m, (IMP)preview_full);
+			say("hakios: cameracaptured: FigCapturePreviewSinkPipeline init (with image queue sink node) hooked\n");
+		} else {
+			say("hakios: cameracaptured: no FigCapturePreviewSinkPipeline init of 13 objects (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSinkPipeline");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("setUpstreamOutput:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_upstream = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_upstream);
+			say("hakios: cameracaptured: FigCaptureSinkPipeline -setUpstreamOutput: hooked\n");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWGraph");
+		Method m = cls != NULL ? class_getInstanceMethod(cls,
+		    sel_registerName("_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@@@")) {
+			original_timeout = (timeout_fn)method_setImplementation(m, (IMP)graph_timeout);
+			say("hakios: cameracaptured: BWGraph -_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes: of type v@:@@@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWGraph");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("_resolveFormats:")) : NULL;
+
+		if (m != NULL && (types_are(m, "B@:^@") || types_are(m, "c@:^@"))) {
+			original_resolve_formats = (resolve_formats_fn)method_setImplementation(m, (IMP)resolve_formats);
+			say("hakios: cameracaptured: BWGraph -_resolveFormats:error: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -_resolveFormats:error: of type B@:^@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("commitConfigurationWithID:error:")) : NULL;
+		if (m != NULL && types_are(m, "B@:q^@")) {
+			original_commit = (commit_fn)method_setImplementation(m, (IMP)graph_commit_configuration);
+			say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:error: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -commitConfigurationWithID:error: of type B@:q^@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWNodeConnection");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("resolveCommonBufferFormat")) : NULL;
+
+		if (m != NULL && types_are(m, "B@:")) {
+			original_resolve_connection = (connection_format_fn)method_setImplementation(m, (IMP)resolve_connection);
+			say("hakios: cameracaptured: BWNodeConnection -resolveCommonBufferFormat hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWNodeConnection -resolveCommonBufferFormat of type B@: (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("_resolveCommonVideoBufferFormatForAttachedMediaKey:")) : NULL;
+		if (m != NULL && types_are(m, "@@:@")) {
+			original_resolve_connection_media = (connection_media_fn)method_setImplementation(m, (IMP)resolve_connection_media);
+			say("hakios: cameracaptured: BWNodeConnection -_resolveCommonVideoBufferFormatForAttachedMediaKey: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWNodeConnection -_resolveCommonVideoBufferFormatForAttachedMediaKey: of type @@:@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWVideoFormat");
+		Method m = cls != NULL ? class_getClassMethod(cls, sel_registerName("formatByResolvingRequirements:printErrors:")) : NULL;
+
+		if (m != NULL && (types_are(m, "@@:@B") || types_are(m, "@@:@c"))) {
+			original_format_by_resolving = (resolve_format_fn)method_setImplementation(m, (IMP)format_by_resolving);
+			say("hakios: cameracaptured: BWVideoFormat +formatByResolvingRequirements:printErrors: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWVideoFormat +formatByResolvingRequirements:printErrors: of a known type (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+		IMP was;
+
+		if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)image_queue_render, &was)) {
+			original_image_queue_render = (image_queue_render_fn)was;
+			say("hakios: cameracaptured: BWImageQueueSinkNode -renderSampleBuffer:forInput: hooked\n");
+		}
+		if (replace("BWImageQueueSinkNode", "_ensureImageQueue", "v@:", (IMP)ensure_image_queue, &was)) {
+			original_ensure_image_queue = (ensure_image_queue_fn)was;
+			say("hakios: cameracaptured: BWImageQueueSinkNode -_ensureImageQueue hooked\n");
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSinkPipeline");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("initWithGraph:name:sinkID:")) : NULL;
+
+		if (m != NULL && types_are(m, "@@:@@@")) {
+			original_sink_pipeline_init = (pipeline_init_fn)method_setImplementation(m, (IMP)sink_pipeline_init);
+			say("hakios: cameracaptured: FigCaptureSinkPipeline -initWithGraph:name:sinkID: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no FigCaptureSinkPipeline -initWithGraph:name:sinkID: of type @@:@@@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		cls = objc_getClass("FigCapturePipeline");
+		m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("initWithGraph:name:")) : NULL;
+		if (m != NULL && types_are(m, "@@:@@")) {
+			original_base_pipeline_init = (pipeline_init2_fn)method_setImplementation(m, (IMP)base_pipeline_init);
+			say("hakios: cameracaptured: FigCapturePipeline -initWithGraph:name: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no FigCapturePipeline -initWithGraph:name: of type @@:@@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWGraph");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("setErrorStatus:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:i")) {
+			original_set_error_status = (status_fn)method_setImplementation(m, (IMP)set_error_status);
+			say("hakios: cameracaptured: BWGraph -setErrorStatus: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -setErrorStatus: of type v@:i (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
 	register_hevc_encoder();
 	{
 		IMP was;
@@ -695,6 +3161,66 @@ camera_init(void)
 		}
 	}
 	hook_source_registration();
+	hook_source_manager();
+    {
+        Class attributes = objc_getClass("FigCaptureSourceAttributes");
+
+        if (attributes != NULL && class_addMethod(attributes, sel_registerName("portType"), (IMP)attributes_port_type, "@@:")) {
+            say("hakios: cameracaptured: FigCaptureSourceAttributes given -portType\n");
+        }
+    }
+	{
+		IMP was;
+
+		if (replace("FigCapturePreviewSinkPipeline", "videoThumbnailSinkOutput", "@@:", (IMP)thumbnail_output, &was)) {
+			original_thumbnail_output = (id (*)(id, SEL))was;
+		}
+		if (replace("FigCapturePreviewSinkPipeline",
+		    "initWithConfiguration:sourcePreviewOutput:sourceSensorRawPreviewOutput:sourceHueMapPreviewOutput:imageQueueSinkNode:graph:name:inferenceScheduler:captureDevice:previewTapDelegate:zoomPIPOverlayDelegate:personalPhotographerCaptureDelegate:sourceStillImageOutputsByPortType:",
+		    "@@:@@@@@@@@@@@@@", (IMP)preview_init, &was)) {
+			original_preview_init = (preview_init_fn)was;
+		}
+	}
+	{
+		IMP was;
+		bool b2 = replace("NSBundle", "URLForResource:withExtension:", "@@:@@", (IMP)bundle_url2, &was);
+
+		if (b2) {
+			original_bundle_url2 = (bundle_url2_fn)was;
+		}
+		bool b3 = replace("NSBundle", "URLForResource:withExtension:subdirectory:", "@@:@@@", (IMP)bundle_url3, &was);
+
+		if (b3) {
+			original_bundle_url3 = (bundle_url3_fn)was;
+		}
+		bool flat = replace_class_method("FigCaptureFlatPlist", "flatPlistWithContentsOfURL:", "@@:@", (IMP)flat_plist, &was);
+
+		if (flat) {
+			original_flat_plist = (url_read_fn)was;
+		}
+		bool dict = replace_class_method("NSDictionary", "dictionaryWithContentsOfURL:", "@@:@", (IMP)dictionary_url, &was);
+
+		if (dict) {
+			original_dictionary_url = (url_read_fn)was;
+		}
+		say("hakios: cameracaptured: the camera plist hooks: bundle %d %d, flat %d, dictionary %d\n", b2, b3, flat, dict);
+	}
+{
+        IMP was;
+
+        if (replace("FigCaptureSourceStreamsContainer", "dealloc", "v@:", (IMP)container_dealloc, &was)) {
+            original_container_dealloc = (void (*)(id, SEL))was;
+        }
+        say("hakios: cameracaptured: the source node hooks %u\n", hook_output_getters());
+        say("hakios: cameracaptured: the getter hooks %u\n", hook_named_getters());
+        bool bid = replace_class_now("NSBundle", "bundleWithIdentifier:", "@@:@", (IMP)bundle_with_identifier,
+            (IMP *)&original_bundle_with_identifier);
+        char model[64] = "";
+        size_t size = sizeof(model) - 1;
+
+        (void)sysctlbyname("hw.model", model, &size, NULL, 0);
+        say("hakios: cameracaptured: the camera bundle hook %d; hw.model %s\n", bid, model[0] != 0 ? model : "?");
+    }
 	/*
 	 * Which methods the source's attributes have, for the device type and position AVCaptureFigVideoDevice
 	 * makes of them: logged now (names and types), so the next hook knows what to replace.
@@ -789,6 +3315,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 {
 	static bool done;
 
+	state_manager_probe();
 	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
 		return;
 	}

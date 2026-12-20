@@ -424,6 +424,12 @@ format(const struct fmt *spec, bool binned, double fov)
 	put(outputs, "PrimaryScaler", output_info(scaler_width, scaler_height));
 	put(outputs, "SecondaryScaler", output_info(scaler_width, scaler_height));
 	put(outputs, "StillImage", output_info(crop_width, crop_height));
+	/*
+	 * Depth too: the camera plist's formats name it (it is not a key that says "depth", so it
+	 * stayed when they were pruned) and the source node asks the stream for it; without it here
+	 * the node had no such output and cameracaptured raised "Output can't be nil".
+	 */
+	put(outputs, "Depth", output_info(scaler_width, scaler_height));
 	put(f, "SupportedOutputs", outputs);
 	return f;
 }
@@ -447,8 +453,12 @@ struct output {
 
 static void let_go(struct output *out);
 
-#define OUTPUTS 3
-static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage" };
+/*
+ * Depth is an output of its own: the camera plist's formats name it and the source node asks for it, and
+ * a name left out here (its handler dropped) was "Output can't be nil" in cameracaptured.
+ */
+#define OUTPUTS 4
+static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondaryScaler", "StillImage", "Depth" };
 
 #define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
 
@@ -527,6 +537,13 @@ struct stream {
 	bool            af_locked;      /* LockAFNow: no search but one asked for */
 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
 	struct output   out[OUTPUTS];
+	/*
+	 * Outputs the graph names that this stream does not have (Depth, from the camera plist's format):
+	 * kept, so VideoOutputConfigurations can answer for them too -- a missing key there was
+	 * "Output can't be nil" in cameracaptured.
+	 */
+	CFStringRef     extra[4];
+	int             extra_count;
 	pthread_mutex_t lock;
 	pthread_t       worker;
 	/* (running and worker_started change only under run_lock, in the starts and stops: see stream_begin()) */
@@ -616,11 +633,38 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 			if (configs) {
 				if (s->out[i].config != NULL) {
 					CFDictionarySetValue(d, name, s->out[i].config);
+					say_once("stream: configuration", name, s->out[i].config);
+				} else {
+					/* no configuration was given: an empty one, never no entry at all */
+					CFMutableDictionaryRef empty = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+					    &kCFTypeDictionaryValueCallBacks);
+
+					CFDictionarySetValue(d, name, empty);
+					say_once("stream: configuration (none given)", name, empty);
+					CFRelease(empty);
 				}
 			} else {
 				CFDictionarySetValue(d, name, s->out[i].enabled ? kCFBooleanTrue : kCFBooleanFalse);
+				say_once("stream: enabled", name, s->out[i].enabled ? kCFBooleanTrue : kCFBooleanFalse);
 			}
 			CFRelease(name);
+		}
+		for (int x = 0; x < s->extra_count; x++) {
+			if (configs) {
+				CFDictionaryRef one = s->out[2].config != NULL ? s->out[2].config :
+				    s->out[0].config != NULL ? s->out[0].config : NULL;
+
+				if (one == NULL) {
+					one = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+					    &kCFTypeDictionaryValueCallBacks);
+					CFDictionarySetValue(d, s->extra[x], one);
+					CFRelease(one);
+				} else {
+					CFDictionarySetValue(d, s->extra[x], one);
+				}
+			} else {
+				CFDictionarySetValue(d, s->extra[x], kCFBooleanFalse);
+			}
 		}
 		pthread_mutex_unlock(&s->lock);
 		value = d;
@@ -647,6 +691,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 		for (int i = 0; i < OUTPUTS; i++) {
 			put(all, output_names[i], CFRetain(one));
+		}
+		for (int x = 0; x < s->extra_count; x++) {
+			CFDictionarySetValue(all, s->extra[x], one);
 		}
 		put(all, "IntermediateTap", CFRetain(one));
 		CFRelease(one);
@@ -826,7 +873,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			struct output *out;
 
 			if (k < 0) {
+				bool known = false;
+
 				say_once("stream: an output not here:", keys[i], NULL);
+				for (int x = 0; x < s->extra_count; x++) {
+					known |= CFEqual(s->extra[x], keys[i]);
+				}
+				if (!known && s->extra_count < (int)(sizeof(s->extra) / sizeof(s->extra[0])) &&
+				    CFGetTypeID(keys[i]) == CFStringGetTypeID()) {
+					s->extra[s->extra_count++] = (CFStringRef)CFRetain(keys[i]);
+					say_value("stream: kept for the configurations", keys[i], NULL);
+				}
 				continue;
 			}
 			out = &s->out[k];
@@ -856,6 +913,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 					CFRelease(out->handler);
 				}
 				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
+				say("stream: output %s handler %s", output_names[k], out->handler != NULL ? "set" : "none");
 			}
 		}
 		free(keys);
@@ -2048,6 +2106,10 @@ static void
 stream_finalize(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
+
+	for (int x = 0; x < s->extra_count; x++) {
+		CFRelease(s->extra[x]);
+	}
 
 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
 	pthread_mutex_lock(&run_lock);

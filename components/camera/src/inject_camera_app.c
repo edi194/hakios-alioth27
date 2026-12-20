@@ -1,5 +1,6 @@
 /*
- * libhakios-camapp.dylib: Camera.app's preview given a size (iOS 26/27; etc/inject.conf names Camera).
+ * libhakios-camapp.dylib: Camera.app's preview given a size (iOS 26/27; etc/inject.conf names Camera), and the
+ * session it runs said: its starts and stops, the notifications it is given, and the error it makes of one.
  *
  * The preview is an AVSpatialOverCaptureVideoPreviewLayer whose one sublayer shows the session's image queue
  * (contents a CASlotProxy). AVFoundation sizes that sublayer from the over-capture geometry: the wide camera's
@@ -9,6 +10,11 @@
  * reached the image queue about 8 a second, cameracaptured and the window server did their work, and the preview
  * was black. A sublayer of the preview layer given an empty or NaN size takes the preview layer's bounds instead:
  * the picture fills the preview, as AVLayerVideoGravityResizeAspectFill would with one camera.
+ *
+ * The diagnostics answer what the session error -11800 (underlying -16401) is: where AVCaptureSession makes it
+ * (-_errorForFigCaptureSessionNotificationPayloadErrorStatus:userInfo:, -_postRuntimeError:) and which
+ * notification came in before (-_handleNotification:payload:). Every method is replaced only after the class
+ * that has it is loaded: this library's initializer can run before UIKit's and AVFoundation's.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -28,21 +34,135 @@ typedef struct { double x, y, w, h; } rect;
 static void
 say(const char *format, ...)
 {
-	char line[300];
+	char line[1024];
 	va_list ap;
-	int fd;
+	int fd, n;
 
 	va_start(ap, format);
-	vsnprintf(line, sizeof(line), format, ap);
+	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
 	fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
-		write(fd, line, strlen(line));
+		write(fd, line, (size_t)n);
 		close(fd);
+	} else {
+		write(2, line, (size_t)n);      /* (the console denied: the application's own error is all that is left) */
 	}
 }
 
+/* a method's type encoding without the offsets ("B16@0:8" -> "B@:") */
+static bool
+types_are(Method m, const char *want)
+{
+	const char *t = m ? method_getTypeEncoding(m) : NULL;
+	char out[64];
+	size_t n = 0;
+
+	if (t == NULL) {
+		return false;
+	}
+	for (; *t != '\0' && n + 2 < sizeof(out); t++) {
+		if (*t == '{') {
+			int depth = 1;
+
+			out[n++] = '{';
+			while (depth > 0 && t[1] != '\0') {
+				t++;
+				depth += *t == '{' ? 1 : *t == '}' ? -1 : 0;
+			}
+			out[n++] = '}';
+		} else if (*t < '0' || *t > '9') {
+			out[n++] = *t;
+		}
+	}
+	out[n] = '\0';
+	return strcmp(out, want) == 0;
+}
+
+/* a string object as a C string, for a line (four at a time: each stays until four more are asked) */
+static const char *
+text_of(id object)
+{
+	static char buffers[4][120];
+	static unsigned n;
+	char *buffer = buffers[n++ % 4];
+	SEL responds = sel_registerName("respondsToSelector:"), utf8 = sel_registerName("UTF8String");
+	const char *text = NULL;
+
+	if (object != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, utf8)) {
+		text = ((const char *(*)(id, SEL))objc_msgSend)(object, utf8);
+	}
+	if (text == NULL) {
+		return object == NULL ? "nil" : "?";
+	}
+	strlcpy(buffer, text, sizeof(buffers[0]));
+	return buffer;
+}
+
+/* any object as a line, by its -description (a dictionary, an array, an error's user info) */
+static const char *
+desc_of(id object)
+{
+	static char buffers[4][800];
+	static unsigned n;
+	char *buffer = buffers[n++ % 4];
+	SEL description_sel = sel_registerName("description");
+
+	if (object == nil) {
+		return "nil";
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), description_sel)) {
+		id described = ((id (*)(id, SEL))objc_msgSend)(object, description_sel);
+		const char *text = described != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(described,
+		    sel_registerName("respondsToSelector:"), sel_registerName("UTF8String")) ?
+		    ((const char *(*)(id, SEL))objc_msgSend)(described, sel_registerName("UTF8String")) : NULL;
+
+		if (text != NULL) {
+			size_t n = 0;
+
+			/* (one line: a dictionary's description has newlines, and each would be a log line of its own) */
+			for (; text[n] != '\0' && n < sizeof(buffers[0]) - 1; n++) {
+				buffer[n] = text[n] == '\n' || text[n] == '\r' ? ' ' : text[n];
+			}
+			buffer[n] = '\0';
+			return buffer;
+		}
+	}
+	return text_of(object);
+}
+
+/* an NSError as a line: domain, code, description and its user info */
+static const char *
+error_text(id error)
+{
+	static char buffers[2][900];
+	static unsigned n;
+	char *buffer = buffers[n++ % 2];
+	SEL domain_sel = sel_registerName("domain"), code_sel = sel_registerName("code");
+	SEL description_sel = sel_registerName("localizedDescription"), info_sel = sel_registerName("userInfo");
+	id domain = nil, description = nil, info = nil;
+	long long code = 0;
+
+	if (error == nil) {
+		return "nil";
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(error, sel_registerName("respondsToSelector:"), domain_sel)) {
+		domain = ((id (*)(id, SEL))objc_msgSend)(error, domain_sel);
+		code = ((long long (*)(id, SEL))objc_msgSend)(error, code_sel);
+		description = ((id (*)(id, SEL))objc_msgSend)(error, description_sel);
+		info = ((id (*)(id, SEL))objc_msgSend)(error, info_sel);
+	}
+	snprintf(buffer, sizeof(buffers[0]), "%s %lld (%s) user info %s", text_of(domain), code, desc_of(description),
+	    desc_of(info));
+	return buffer;
+}
+
 static Class preview_class;
+static id preview_layer_seen;
+static void dump_preview_tree(void *context);
 
 static bool
 usable(rect r)
@@ -117,6 +237,13 @@ static void
 fix_sublayers(id self)
 {
 	static int told;
+
+	if (preview_layer_seen == nil && is_preview(self)) {
+		preview_layer_seen = self;
+		((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), self, dump_preview_tree);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), self, dump_preview_tree);
+	}
 	rect bounds = ((rect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
 	id sublayers = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("sublayers"));
 	long count = sublayers != nil ? ((long (*)(id, SEL))objc_msgSend)(sublayers, sel_registerName("count")) : 0;
@@ -154,6 +281,227 @@ layout_1(id self, SEL sel)
 {
 	original_layouts[1](self, sel);
 	fix_sublayers(self);
+}
+
+/* the preview layer's picture: what its contents is set to, and the layer tree it makes */
+static void (*original_set_contents)(id, SEL, id);
+
+static void
+set_contents(id self, SEL sel, id contents)
+{
+	static unsigned told;
+
+	if (contents != nil && told < 40 && preview_class != Nil) {
+		id layer = self;
+		bool near_preview = false;
+
+		for (int depth = 0; layer != nil && depth < 12; depth++) {
+			if (is_preview(layer)) {
+				near_preview = true;
+				break;
+			}
+			layer = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("superlayer"));
+		}
+		if (near_preview) {
+			rect bounds = ((rect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+
+			told++;
+			say("hakios: Camera: contents of %s at %g,%g %gx%g set to %s (%p)\n", object_getClassName(self),
+			    bounds.x, bounds.y, bounds.w, bounds.h, object_getClassName(contents), contents);
+		}
+	}
+	original_set_contents(self, sel, contents);
+}
+
+static void (*original_attach)(id, SEL, void *);
+
+static void
+attach_to_fig(id self, SEL sel, void *session)
+{
+	say("hakios: Camera: preview layer %s -attachToFigCaptureSession: %p\n", object_getClassName(self), session);
+	original_attach(self, sel, session);
+}
+
+/* the session's connections, and what each is */
+static void
+say_session_connections(const char *what, id session)
+{
+	id connections;
+	long count;
+
+	if (session == nil) {
+		return;
+	}
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel_registerName("respondsToSelector:"),
+	    sel_registerName("connections"))) {
+		say("hakios: Camera: %s: %s has no connections\n", what, object_getClassName(session));
+		return;
+	}
+	connections = ((id (*)(id, SEL))objc_msgSend)(session, sel_registerName("connections"));
+	count = connections != nil ? ((long (*)(id, SEL))objc_msgSend)(connections, sel_registerName("count")) : 0;
+	say("hakios: Camera: %s: %ld connection(s)\n", what, count);
+	for (long i = 0; i < count && i < 8; i++) {
+		id connection = ((id (*)(id, SEL, long))objc_msgSend)(connections, sel_registerName("objectAtIndex:"), i);
+
+		say("hakios: Camera:   %s\n", desc_of(connection));
+	}
+}
+
+static void (*original_add_input)(id, SEL, id);
+static void (*original_add_connection)(id, SEL, id);
+
+static void
+add_input(id self, SEL sel, id input)
+{
+	original_add_input(self, sel, input);
+	say("hakios: Camera: -addInput: %s\n", object_getClassName(input));
+	say_session_connections("after addInput", self);
+}
+
+static void
+add_connection(id self, SEL sel, id connection)
+{
+	say("hakios: Camera: -addConnection: %s\n", desc_of(connection));
+	original_add_connection(self, sel, connection);
+	say_session_connections("after addConnection", self);
+}
+
+/* the layer's image queue, when the session gives it one: the slot and the queue are what fills its contents */
+/* the layer's own init: whether it is to make its connection */
+static id (*original_init_with_session)(id, SEL, id, BOOL);
+
+static id
+init_with_session(id self, SEL sel, id session, BOOL make_connection)
+{
+	say("hakios: Camera: %s _initWithSession:%s makeConnection:%d\n", object_getClassName(self),
+	    object_getClassName(session), (int)make_connection);
+	return original_init_with_session(self, sel, session, make_connection);
+}
+
+/* and the image queue sink node's making, in the application too */
+static id (*original_queue_alloc)(id, SEL);
+static bool queue_alloc_watched;
+
+static id
+queue_alloc(id self, SEL sel)
+{
+	say("hakios: Camera: %s alloc\n", class_getName((Class)self));
+	return original_queue_alloc(self, sel);
+}
+
+/* the slot the image queue is in: 0 or an odd value would say there is none */
+static unsigned (*original_image_queue_slot)(id, SEL);
+
+static unsigned
+image_queue_slot(id self, SEL sel)
+{
+	unsigned slot = original_image_queue_slot(self, sel);
+	static unsigned told;
+
+	if (told++ < 12) {
+		say("hakios: Camera: preview layer %s imageQueueSlot = %u\n", object_getClassName(self), slot);
+	}
+	return slot;
+}
+
+typedef struct { double width, height; } layer_size;
+static void (*original_did_update)(id, SEL, unsigned, id, double, layer_size);
+
+static void
+did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, layer_size size)
+{
+	say("hakios: Camera: preview layer %s didUpdate: slot %u, image queue %s (%p), rotation %.0f, size %gx%g\n",
+	    object_getClassName(self), slot, object_getClassName(image_queue), image_queue, rotation, size.width, size.height);
+	original_did_update(self, sel, slot, image_queue, rotation, size);
+}
+
+static id (*original_preview_add_connection)(id, SEL, id, id *);
+
+static id
+preview_add_connection(id self, SEL sel, id connection, id *error)
+{
+	id added = original_preview_add_connection(self, sel, connection, error);
+
+	say("hakios: Camera: preview layer -addConnection: %s: %s, error %s\n", desc_of(connection), desc_of(added),
+	    error != NULL && *error != NULL ? desc_of(*error) : "none");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("session"))) {
+		say_session_connections("after the preview layer's addConnection",
+		    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("session")));
+	}
+	return added;
+}
+
+static void (*original_set_vpl)(id, SEL, id);
+
+static void
+set_vpl(id self, SEL sel, id layer)
+{
+	say("hakios: Camera: AVCaptureConnection -setVideoPreviewLayer: %s\n", object_getClassName(layer));
+	original_set_vpl(self, sel, layer);
+}
+
+static void (*original_set_session)(id, SEL, id);
+
+static void
+set_session(id self, SEL sel, id session)
+{
+	static bool told;
+
+	say("hakios: Camera: preview layer %s -setSession: %s\n", object_getClassName(self), object_getClassName(session));
+	original_set_session(self, sel, session);
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("connection"))) {
+		say("hakios: Camera:   its connection: %s\n", desc_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("connection"))));
+	}
+	if (!told) {
+		Class cls = object_getClass(self);
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(cls, &count);
+
+		told = true;
+		say("hakios: Camera: %s, %u method(s); the ones of a connection, a session or contents:\n", class_getName(cls), count);
+		for (unsigned i = 0; i < count; i++) {
+			const char *name = sel_getName(method_getName(methods[i]));
+
+			if (strstr(name, "onnection") != NULL || strstr(name, "ession") != NULL || strstr(name, "ontents") != NULL ||
+			    strstr(name, "ueue") != NULL || strstr(name, "ink") != NULL || strstr(name, "ode") != NULL ||
+			    strstr(name, "revie") != NULL) {
+				say("hakios: Camera:   -%s type %s\n", name, method_getTypeEncoding(methods[i]));
+			}
+		}
+		free(methods);
+	}
+	say_session_connections("after setSession", session);
+}
+
+static void
+dump_layer(id layer, int depth, unsigned *count)
+{
+	rect bounds;
+	id contents, sublayers;
+	long n;
+
+	if (layer == nil || depth > 5 || *count >= 24) {
+		return;
+	}
+	bounds = ((rect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("bounds"));
+	contents = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("contents"));
+	sublayers = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("sublayers"));
+	n = sublayers != nil ? ((long (*)(id, SEL))objc_msgSend)(sublayers, sel_registerName("count")) : 0;
+	(*count)++;
+	say("hakios: Camera: layer %d %s at %g,%g %gx%g: contents %s (%p), %ld sublayer(s)\n", depth,
+	    object_getClassName(layer), bounds.x, bounds.y, bounds.w, bounds.h, object_getClassName(contents), contents, n);
+	for (long i = 0; i < n && i < 4; i++) {
+		dump_layer(((id (*)(id, SEL, long))objc_msgSend)(sublayers, sel_registerName("objectAtIndex:"), i), depth + 1, count);
+	}
+}
+
+static void
+dump_preview_tree(void *context)
+{
+	unsigned count = 0;
+
+	say("hakios: Camera: the preview layer tree:\n");
+	dump_layer((id)context, 0, &count);
 }
 
 typedef void (*add_fn)(id, SEL, id);
@@ -198,6 +546,69 @@ hook_layout(void)
 		layout_classes[i] = c;
 	}
 	{
+		Class c = objc_getClass("CALayer");
+		Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("setContents:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_contents = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_contents);
+			say("hakios: Camera: CALayer -setContents: hooked\n");
+		} else {
+			say("hakios: Camera: no CALayer -setContents: of type v@:@ (%s)\n", m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		c = objc_getClass("AVSpatialOverCaptureVideoPreviewLayer");
+		if (c == Nil) {
+			c = objc_getClass("AVCaptureVideoPreviewLayer");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_initWithSession:makeConnection:")) : NULL;
+		if (m != NULL && (types_are(m, "@@:@B") || types_are(m, "@@:@c"))) {
+			original_init_with_session = (id (*)(id, SEL, id, BOOL))method_setImplementation(m, (IMP)init_with_session);
+			say("hakios: %s -_initWithSession:makeConnection: hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -_initWithSession:makeConnection: of type @@:@B (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("imageQueueSlot")) : NULL;
+		if (m != NULL && types_are(m, "I@:")) {
+			original_image_queue_slot = (unsigned (*)(id, SEL))method_setImplementation(m, (IMP)image_queue_slot);
+			say("hakios: %s -imageQueueSlot hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -imageQueueSlot of type I@: (%s)\n", m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c,
+		    sel_registerName("didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:")) : NULL;
+		if (m != NULL && types_are(m, "v@:I@d{}")) {
+			original_did_update = (void (*)(id, SEL, unsigned, id, double, layer_size))method_setImplementation(m,
+			    (IMP)did_update);
+			say("hakios: %s -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: of type v@:I@d{} (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("addConnection:error:")) : NULL;
+		if (m != NULL && types_are(m, "@@:@^@")) {
+			original_preview_add_connection = (id (*)(id, SEL, id, id *))method_setImplementation(m,
+			    (IMP)preview_add_connection);
+			say("hakios: Camera: %s -addConnection:error: hooked\n", class_getName(c));
+		} else {
+			say("hakios: Camera: no -addConnection:error: of type @@:@^@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		c = objc_getClass("AVCaptureVideoPreviewLayer");
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("attachToFigCaptureSession:")) : NULL;
+		if (m != NULL && types_are(m, "v@:^{}")) {
+			original_attach = (void (*)(id, SEL, void *))method_setImplementation(m, (IMP)attach_to_fig);
+			say("hakios: Camera: AVCaptureVideoPreviewLayer -attachToFigCaptureSession: hooked\n");
+		} else {
+			say("hakios: Camera: no AVCaptureVideoPreviewLayer -attachToFigCaptureSession: of type v@:^{} (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("setSession:")) : NULL;
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_session = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_session);
+			say("hakios: Camera: AVCaptureVideoPreviewLayer -setSession: hooked\n");
+		}
+	}
+	{
 		Class c = objc_getClass("AVCaptureVideoPreviewLayer");
 		SEL add = sel_registerName("addSublayer:"), insert = sel_registerName("insertSublayer:atIndex:");
 		Method a = c != Nil ? class_getInstanceMethod(c, add) : NULL, n = c != Nil ? class_getInstanceMethod(c, insert) : NULL;
@@ -217,31 +628,209 @@ hook_layout(void)
 	}
 }
 
-/* a string object as a C string, for a line (four at a time: each stays until four more are asked) */
-static const char *
-text_of(id object)
-{
-	static char buffers[4][96];
-	static unsigned n;
-	char *buffer = buffers[n++ % 4];
-	SEL responds = sel_registerName("respondsToSelector:"), utf8 = sel_registerName("UTF8String");
-	const char *text = NULL;
-
-	if (object != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, responds, utf8)) {
-		text = ((const char *(*)(id, SEL))objc_msgSend)(object, utf8);
-	}
-	if (text == NULL) {
-		return "?";
-	}
-	strlcpy(buffer, text, sizeof(buffers[0]));
-	return buffer;
-}
+/* ---- the session: what it is asked to do, and the error it makes ---- */
 
 /*
- * The capture devices AVCapture has made, and what each is: the device type and position Camera asks for by
- * name ("Failed to get device from -[AVCaptureDevice defaultDeviceWithDeviceType:... position:1]"), with the
- * formats it offers and whether the camera is authorized at all.
+ * The movie file output is left out: it is what makes the movie file pipeline, whose
+ * orientation metadata connection cannot resolve a format here (1654x1240 against
+ * 1440x1080, v53), and with it the session's commit fails. A photograph needs none of it.
  */
+static bool
+is_movie_output(id output)
+{
+	for (Class c = object_getClass(output); c != Nil; c = class_getSuperclass(c)) {
+		const char *name = class_getName(c);
+
+		if (name != NULL && strcmp(name, "AVCaptureMovieFileOutput") == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static BOOL (*original_can_add_output)(id, SEL, id);
+static void (*original_add_output)(id, SEL, id);
+static void (*original_add_output_no_connections)(id, SEL, id);
+
+static BOOL
+can_add_output(id self, SEL sel, id output)
+{
+	if (is_movie_output(output)) {
+		say("hakios: Camera: -canAddOutput: %s: NO (the movie file pipeline is left out)\n", object_getClassName(output));
+		return NO;
+	}
+	return original_can_add_output(self, sel, output);
+}
+
+static void
+add_output(id self, SEL sel, id output)
+{
+	if (is_movie_output(output)) {
+		say("hakios: Camera: -addOutput: %s: refused (the movie file pipeline is left out)\n", object_getClassName(output));
+		return;
+	}
+	say("hakios: Camera: -addOutput: %s\n", object_getClassName(output));
+	original_add_output(self, sel, output);
+}
+
+static void
+add_output_no_connections(id self, SEL sel, id output)
+{
+	if (is_movie_output(output)) {
+		say("hakios: Camera: -addOutputWithNoConnections: %s: refused (the movie file pipeline is left out)\n",
+		    object_getClassName(output));
+		return;
+	}
+	original_add_output_no_connections(self, sel, output);
+}
+
+typedef void (*void_fn)(id, SEL);
+static void_fn original_session_start, original_session_stop, original_session_begin, original_session_commit;
+
+/* the application's state at a session call: 0 active, 1 inactive, 2 background (UIApplicationState) */
+static int
+application_state(void)
+{
+	Class cls = objc_getClass("UIApplication");
+	id app;
+	long state = -1;
+
+	if (cls == Nil) {
+		return -1;
+	}
+	app = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("sharedApplication"));
+	if (app != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"),
+	    sel_registerName("applicationState"))) {
+		state = (long)((long (*)(id, SEL))objc_msgSend)(app, sel_registerName("applicationState"));
+	}
+	return (int)state;
+}
+
+static void
+session_start(id self, SEL sel)
+{
+	say("hakios: Camera: AVCaptureSession -startRunning (running %d, application state %d)\n",
+	    (int)((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isRunning")), application_state());
+	original_session_start(self, sel);
+	say("hakios: Camera: AVCaptureSession -startRunning returned (running %d, application state %d)\n",
+	    (int)((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isRunning")), application_state());
+	say_session_connections("after startRunning", self);
+}
+
+static void
+session_stop(id self, SEL sel)
+{
+	say("hakios: Camera: AVCaptureSession -stopRunning\n");
+	original_session_stop(self, sel);
+}
+
+static void
+session_begin(id self, SEL sel)
+{
+	say("hakios: Camera: AVCaptureSession -beginConfiguration\n");
+	original_session_begin(self, sel);
+}
+
+static void
+session_commit(id self, SEL sel)
+{
+	say("hakios: Camera: AVCaptureSession -commitConfiguration\n");
+	original_session_commit(self, sel);
+	say("hakios: Camera: AVCaptureSession -commitConfiguration done\n");
+}
+
+static void (*original_handle_notification)(id, SEL, id, id);
+
+static void
+handle_notification(id self, SEL sel, id name, id payload)
+{
+	say("hakios: Camera: AVCaptureSession notification %s payload %s\n", text_of(name), desc_of(payload));
+	if (payload != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(payload, sel_registerName("respondsToSelector:"),
+	    sel_registerName("allKeys"))) {
+		id keys = ((id (*)(id, SEL))objc_msgSend)(payload, sel_registerName("allKeys"));
+		long count = keys != nil ? ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count")) : 0;
+
+		for (long i = 0; i < count && i < 10; i++) {
+			id key = ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i);
+
+			say("hakios: Camera:   %s = %s\n", text_of(key),
+			    desc_of(((id (*)(id, SEL, id))objc_msgSend)(payload, sel_registerName("objectForKey:"), key)));
+		}
+	}
+	original_handle_notification(self, sel, name, payload);
+}
+
+static id (*original_error_for_status)(id, SEL, int, id);
+
+static id
+error_for_status(id self, SEL sel, int status, id userInfo)
+{
+	say("hakios: Camera: AVCaptureSession error for status %d, user info %s\n", status, desc_of(userInfo));
+	id error = original_error_for_status(self, sel, status, userInfo);
+
+	say("hakios: Camera:   made %s\n", error_text(error));
+	return error;
+}
+
+static void (*original_post_runtime_error)(id, SEL, id);
+
+static void
+post_runtime_error(id self, SEL sel, id error)
+{
+	say("hakios: Camera: AVCaptureSession -_postRuntimeError: %s\n", error_text(error));
+	original_post_runtime_error(self, sel, error);
+}
+
+static bool session_hooks;
+
+static void
+hook_session(void)
+{
+	Class cls = objc_getClass("AVCaptureSession");
+	struct { const char *name; const char *types; IMP hook; IMP *original; } methods[] = {
+		{ "startRunning", "v@:", (IMP)session_start, (IMP *)&original_session_start },
+		{ "stopRunning", "v@:", (IMP)session_stop, (IMP *)&original_session_stop },
+		{ "beginConfiguration", "v@:", (IMP)session_begin, (IMP *)&original_session_begin },
+		{ "commitConfiguration", "v@:", (IMP)session_commit, (IMP *)&original_session_commit },
+		{ "_handleNotification:payload:", "v@:@@", (IMP)handle_notification, (IMP *)&original_handle_notification },
+		{ "_errorForFigCaptureSessionNotificationPayloadErrorStatus:userInfo:", "@@:i@", (IMP)error_for_status,
+		    (IMP *)&original_error_for_status },
+		{ "_postRuntimeError:", "v@:@", (IMP)post_runtime_error, (IMP *)&original_post_runtime_error },
+		{ "addInput:", "v@:@", (IMP)add_input, (IMP *)&original_add_input },
+		{ "addConnection:", "v@:@", (IMP)add_connection, (IMP *)&original_add_connection },
+		{ "canAddOutput:", "B@:@", (IMP)can_add_output, (IMP *)&original_can_add_output },
+		{ "addOutput:", "v@:@", (IMP)add_output, (IMP *)&original_add_output },
+		{ "addOutputWithNoConnections:", "v@:@", (IMP)add_output_no_connections, (IMP *)&original_add_output_no_connections },
+	};
+
+	if (session_hooks) {
+		return;
+	}
+	if (cls == Nil) {
+		return;
+	}
+	session_hooks = true;
+	for (unsigned i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+		Method m = class_getInstanceMethod(cls, sel_registerName(methods[i].name));
+
+		if (m == NULL) {
+			say("hakios: Camera: no AVCaptureSession -%s\n", methods[i].name);
+			continue;
+		}
+		if (!types_are(m, methods[i].types)) {
+			say("hakios: Camera: AVCaptureSession -%s has type %s, not %s: left alone\n", methods[i].name,
+			    method_getTypeEncoding(m), methods[i].types);
+			continue;
+		}
+		*methods[i].original = method_setImplementation(m, methods[i].hook);
+		say("hakios: Camera: AVCaptureSession -%s hooked\n", methods[i].name);
+	}
+}
+
+/* ---- the devices, once they are registered ---- */
+
+static bool devices_asked;
+
 static void
 list_devices(void)
 {
@@ -273,10 +862,50 @@ list_devices(void)
 }
 
 static void
-list_devices_after(void *context)
+install(void *context)
 {
 	(void)context;
-	list_devices();
+	{
+		Class layer = objc_getClass("CALayer");
+		Class preview = objc_getClass("AVCaptureVideoPreviewLayer");
+		Method bounds = layer != Nil ? class_getInstanceMethod(layer, sel_registerName("setBounds:")) : NULL;
+		Method frame = layer != Nil ? class_getInstanceMethod(layer, sel_registerName("setFrame:")) : NULL;
+
+		if (preview_class == Nil && layer != Nil && preview != Nil && bounds != NULL && frame != NULL) {
+			preview_class = preview;
+			original_set_bounds = (void (*)(id, SEL, rect))method_setImplementation(bounds, (IMP)set_bounds);
+			original_set_frame = (void (*)(id, SEL, rect))method_setImplementation(frame, (IMP)set_frame);
+			hook_layout();
+			say("hakios: Camera: a sublayer of the preview layer without a size takes the preview's\n");
+		}
+	}
+	hook_session();
+	if (!queue_alloc_watched) {
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+
+		if (cls != Nil) {
+			Class meta = object_getClass(cls);
+			Method inherited = class_getInstanceMethod(meta, sel_registerName("alloc"));
+
+			if (inherited != NULL && class_addMethod(meta, sel_registerName("alloc"), (IMP)queue_alloc, "@@:")) {
+				original_queue_alloc = (id (*)(id, SEL))method_getImplementation(inherited);
+				queue_alloc_watched = true;
+				say("hakios: Camera: BWImageQueueSinkNode +alloc watched\n");
+			}
+		}
+	}
+	if (!devices_asked && objc_getClass("AVCaptureDevice") != Nil) {
+		devices_asked = true;
+		/* (a little later: the devices are registered by then, and the app has asked for them) */
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL,
+		    (dispatch_function_t)list_devices);
+	}
+}
+
+static void
+install_retry(void *context)
+{
+	install(context);
 }
 
 __attribute__((constructor))
@@ -284,23 +913,13 @@ static void
 camera_app_init(void)
 {
 	const char *name = getprogname();
-	Class layer = objc_getClass("CALayer");
-	Method bounds, frame;
 
-	if (name == NULL || strcmp(name, "Camera") != 0 || layer == Nil) {
+	say("hakios: Camera: the library is in: pid %d, progname %s\n", getpid(), name != NULL ? name : "(null)");
+	if (name == NULL || strcmp(name, "Camera") != 0) {
 		return;
 	}
-	preview_class = objc_getClass("AVCaptureVideoPreviewLayer");
-	bounds = class_getInstanceMethod(layer, sel_registerName("setBounds:"));
-	frame = class_getInstanceMethod(layer, sel_registerName("setFrame:"));
-	if (preview_class == Nil || bounds == NULL || frame == NULL) {
-		say("hakios: Camera: no AVCaptureVideoPreviewLayer or CALayer setters here: the preview is left alone\n");
-		return;
-	}
-	original_set_bounds = (void (*)(id, SEL, rect))method_setImplementation(bounds, (IMP)set_bounds);
-	original_set_frame = (void (*)(id, SEL, rect))method_setImplementation(frame, (IMP)set_frame);
-	hook_layout();
-	say("hakios: Camera: a sublayer of the preview layer without a size takes the preview's\n");
-	/* in 20 s: the devices are registered by then, and the app has asked for them */
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, list_devices_after);
+	install(NULL);
+	/* (this initializer may run before UIKit's and AVFoundation's: again once they are there) */
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, install_retry);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, install_retry);
 }
