@@ -420,6 +420,7 @@ step_power(void)
 	say("mdm: 2: the PMX55's %s reset (type %u), then AP2MDM_STATUS high (Xiaomi's sdx55m %s)\n",
 	    type == PON_WARM_RESET ? "warm" : "HARD", type,
 	    mdm_restart_count > 0 ? "restart" : "first power-on");
+	say("mdm: 2: restart budget before this power-on %u/%u\n", mdm_restart_count, MDM_MAX_RESTARTS);
 	if (!pon_put(PON_SW_RST_S2_CTL2, 0)) {
 		return false;
 	}
@@ -4910,6 +4911,10 @@ step_cc(void)
 	iphw_rx_open = false;
 	iphw_rx_partial = 0;
 	iphw_rx_skip = false;
+	/* One line per step_cc call: the service loop's 30 s line never prints when IP_HW0 fails before
+	 * it, which is what a log that keeps only its ends made impossible to tell. */
+	say("mdm: cc: step_cc at %llu ms: restarts %u/%u, IP_HW0 starts from closed\n", since_reset_ms(),
+	    mdm_restart_count, MDM_MAX_RESTARTS);
 
 	err = alioth_mhi_open(&mhi, IPCR_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPCR_EVENT_RING, IPCR_ELEMENTS, IPCR_SLOT, NULL, NULL);
 	if (err == 0) {
