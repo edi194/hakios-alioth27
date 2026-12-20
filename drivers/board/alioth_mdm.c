@@ -236,7 +236,7 @@ static volatile int mdm_link_state;
 static volatile uint32_t mdm_bringing_up;
 /* Restarts allowed per boot. Each is a full X55 bring-up, and the known cold-boot IP_HW0 fault uses one
  * every boot; 4 was used up before the last MHI error of 2026-12-20, which then left the modem dead. */
-#define MDM_MAX_RESTARTS 6u
+#define MDM_MAX_RESTARTS 10u
 static volatile uint32_t mdm_wake_seq, mdm_restart_req, mdm_restart_count;
 static uint32_t mdm_auto_restart_ms = 1000;    /* (mdm_auto_restart_ms=N overrides: 4000 was the old test value) */
 static uint32_t mdm_modem_node = 2;
@@ -4888,7 +4888,7 @@ step_cc(void)
 	uint32_t uim_node = 0, uim_port = 0, dms_node = 0, dms_port = 0, wda_node = 0, wda_port = 0, tmp_n, tmp_p;
 	bool dms_early_done = false, announced = false;
 	unsigned data_retries = 0;
-	uint64_t data_retry_ms = 0;
+	uint64_t data_retry_ms = 0, state_at = 0;
 	int err;
 
 	loc_args();
@@ -5162,8 +5162,9 @@ step_cc(void)
 			quiet_ms = cc_bb_active_ms = since_reset_ms();
 		}
 		/* Every 30 s, so a log that keeps only its ends still shows how the run went: the data path,
-		 * the restart budget and the MHI event count at that moment. */
-		static uint64_t state_at;
+		 * the restart budget and the MHI event count at that moment. state_at is per step_cc call:
+		 * since_reset_ms() starts over at each bring-up, so a static one (set in a bring-up that lived
+		 * longer) hid the line in the next one. */
 		if (since_reset_ms() >= state_at) {
 			say("mdm: cc: state at %llu ms: IP_HW0 %s tx=%llu rx=%llu drop=%llu, restarts %u/%u, MHI events %u\n",
 			    since_reset_ms(), iphw_open ? "open" : "closed", iphw_tx_count, iphw_rx_count, iphw_drop_count,
