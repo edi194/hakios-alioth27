@@ -973,6 +973,7 @@ static void bb_wda_answer(const uint8_t *sdu, uint32_t n)
   bb_link_ok = llp == CBD_LLP_RAW_IP && ul == CBD_DAP_QMAP && dl == CBD_DAP_QMAP && size && size <= BB_QMAP_MAX;
   BB_LOG("data format now link %d uplink %d downlink %d size %d: %s\n", (int)llp, (int)ul, (int)dl, (int)size,
     bb_link_ok ? "QMAP, data path kept" : "not basic QMAP, data path stopped");
+  mdm_milestone("WDA format ul %u dl %u size %u", ul, dl, size);
 }
 // WDA Set Data Format TLV 0x12/0x13 (u32): rewrite what the X55 sees (basic QMAP 5) and what ABM is answered.
 static bool bb_wda_dap(uint8_t *sdu, uint32_t n, uint32_t ul, uint32_t dl)
@@ -1040,6 +1041,7 @@ static void bb_activation_indicate(bool include_sim_identity)
     else
       BB_LOG("activation indication sent: phase 1 (base only), no 0x4f/0x50/0x51\n");
   }
+  mdm_milestone("activation %s, slot1 %u slot2 %u", include_sim_identity ? "phase 2" : "phase 1", s0 ? 1u : 0u, s1 ? 1u : 0u);
 }
 
 // Phase 2 for a slot whose ICCID was read 4 s ago, and only 4 s after phase 1: the activation must be
@@ -3410,6 +3412,7 @@ extern "C" void umi_bb_link(uint32_t dl_max_size)
   bb_link_ok = dl_max_size && dl_max_size <= BB_QMAP_MAX;
   IOLockUnlock(bb_lock);
   BB_LOG("data link: IP_HW0 raw IP over QMAP %s (downlink aggregate %u bytes)\n", bb_link_ok ? "ready" : "NOT ready", dl_max_size);
+  mdm_milestone("data link %s, aggregate %u", bb_link_ok ? "ready" : "NOT ready", dl_max_size);
 }
 
 extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
@@ -3450,6 +3453,7 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
         bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
         BB_LOG("WDS wedged: the Stop of port 0x%x has no answer in %u ms; the modem is restarted in %u ms\n",
                CBQ_PORT_BASE + i, BB_WDS_STOP_MS, BB_WDS_WEDGE_MS);
+        mdm_milestone("WDS Stop wedge, port 0x%x", CBQ_PORT_BASE + i);
         break;
       }
     }

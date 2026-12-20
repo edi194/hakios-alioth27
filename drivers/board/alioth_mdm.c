@@ -176,6 +176,52 @@ mdm_say(const char *format, ...)
 }
 #define say mdm_say
 
+/*
+ * The key lines of the run in a small ring, replayed every minute and at the end of every bring-up.
+ * The loader log keeps only its first 256 KB and last 1 MB, so a line from the middle of a 290 s run
+ * (an IP_HW0 open, the activation phases) is otherwise lost. Callers: this file and the CommCenter
+ * bridge (umi_baseband.h).
+ */
+#define MDM_MILESTONES          32
+#define MDM_MILESTONE_LEN       160
+static char mdm_milestones[MDM_MILESTONES][MDM_MILESTONE_LEN];
+static uint32_t mdm_milestone_head, mdm_milestone_count;
+
+void
+mdm_milestone(const char *format, ...)
+{
+	char line[MDM_MILESTONE_LEN];
+	va_list list;
+	size_t n;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	n = strlen(line);
+	while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
+		line[--n] = 0;
+	}
+	if (n == 0) {
+		return;
+	}
+	mdm_milestone_head = (mdm_milestone_head + 1u) % MDM_MILESTONES;
+	memcpy(mdm_milestones[mdm_milestone_head], line, n + 1u);
+	if (mdm_milestone_count < MDM_MILESTONES) {
+		mdm_milestone_count++;
+	}
+}
+
+static void
+mdm_milestones_replay(void)
+{
+	say("mdm: milestones, %u kept, oldest first:\n", mdm_milestone_count);
+	for (uint32_t i = 0; i < mdm_milestone_count; i++) {
+		const uint32_t at = (mdm_milestone_head + MDM_MILESTONES - mdm_milestone_count + 1u + i) % MDM_MILESTONES;
+
+		say("mdm: > %s\n", mdm_milestones[at]);
+	}
+}
+
 /* ---- registers --------------------------------------------------------------------------------------- */
 
 #define GCC_PHYS        0x00100000UL
@@ -421,6 +467,7 @@ step_power(void)
 	    type == PON_WARM_RESET ? "warm" : "HARD", type,
 	    mdm_restart_count > 0 ? "restart" : "first power-on");
 	say("mdm: 2: restart budget before this power-on %u/%u\n", mdm_restart_count, MDM_MAX_RESTARTS);
+	mdm_milestone("power-on, budget before it %u/%u", mdm_restart_count, MDM_MAX_RESTARTS);
 	if (!pon_put(PON_SW_RST_S2_CTL2, 0)) {
 		return false;
 	}
@@ -1887,6 +1934,7 @@ step_sahara(void)
 	say("mdm: 5: %s (%d): execution environment %u; MDM2AP_STATUS %d, MDM2AP_ERRFATAL %d; %u events, %u link requests\n",
 	    error ? "SAHARA STOPPED" : "THE MODEM IS IN MISSION MODE", error, mhi.ee, gpio_in(GPIO_MDM2AP_STATUS),
 	    gpio_in(GPIO_MDM2AP_ERRFATAL), mhi.events, mhi.bandwidth_requests);
+	mdm_milestone(error ? "sahara stopped (%d)" : "mission mode", error);
 	smmu_faults();
 	return error == 0;
 }
@@ -4812,6 +4860,7 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 				    IPHW_PACKET, iphw_received, NULL);
 				if (err != 0) {
 					say("mdm: cc: IP_HW0 ch 101 failed (%d)\n", err);
+					mdm_milestone("IP_HW0 RX start failed (%d)", err);
 					return err;
 				}
 				iphw_rx_open = true;
@@ -4821,6 +4870,7 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 				    IPHW_PACKET, NULL, NULL);
 				if (err != 0) {
 					say("mdm: cc: IP_HW0 ch 100 failed (%d)\n", err);
+					mdm_milestone("IP_HW0 TX start failed (%d)", err);
 					return err;
 				}
 				iphw_tx_open = true;
@@ -4967,7 +5017,7 @@ step_cc(void)
 	uint32_t uim_node = 0, uim_port = 0, dms_node = 0, dms_port = 0, wda_node = 0, wda_port = 0, tmp_n, tmp_p;
 	bool dms_early_done = false, announced = false;
 	unsigned data_retries = 0;
-	uint64_t data_retry_ms = 0, state_at = 0;
+	uint64_t data_retry_ms = 0, state_at = 0, replay_at = 60000;
 	int err;
 
 	loc_args();
@@ -5006,13 +5056,18 @@ step_cc(void)
 	(void)alioth_mhi_open(&mhi, EFS_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT, NULL, NULL);
 	efs.open = alioth_mhi_open(&mhi, EFS_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, EFS_EVENT_RING, EFS_ELEMENTS, EFS_SLOT,
 	    efs_received, NULL) == 0;
-	ipctl_tx_open = alioth_mhi_open(&mhi, IPCTL_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPCTL_EVENT_RING, IPCTL_ELEMENTS,
-	    IPCTL_SLOT, NULL, NULL) == 0;
-	ipctl_rx_open = alioth_mhi_open(&mhi, IPCTL_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPCTL_EVENT_RING, IPCTL_ELEMENTS,
-	    IPCTL_SLOT, ipctl_received, NULL) == 0;
-	if (!ipctl_tx_open || !ipctl_rx_open)
-		say("mdm: cc: IP_CTRL 18/19 not open (tx %d rx %d); no DTR/RTS to the modem\n", ipctl_tx_open ? 1 : 0,
-		    ipctl_rx_open ? 1 : 0);
+	/* IP_CTRL/DTR only when asked for (mdm_ipctrl=1): it is the stock sequence, but not yet shown
+	 * to be needed, and the v16 run with it lost what v14 had. */
+	uint32_t ipctrl = 0;
+	if (PE_parse_boot_argn("mdm_ipctrl", &ipctrl, sizeof(ipctrl)) && ipctrl != 0) {
+		ipctl_tx_open = alioth_mhi_open(&mhi, IPCTL_TO_DEVICE, ALIOTH_MHI_TO_DEVICE, IPCTL_EVENT_RING,
+		    IPCTL_ELEMENTS, IPCTL_SLOT, NULL, NULL) == 0;
+		ipctl_rx_open = alioth_mhi_open(&mhi, IPCTL_FROM_DEVICE, ALIOTH_MHI_FROM_DEVICE, IPCTL_EVENT_RING,
+		    IPCTL_ELEMENTS, IPCTL_SLOT, ipctl_received, NULL) == 0;
+		if (!ipctl_tx_open || !ipctl_rx_open)
+			say("mdm: cc: IP_CTRL 18/19 not open (tx %d rx %d); no DTR/RTS to the modem\n",
+			    ipctl_tx_open ? 1 : 0, ipctl_rx_open ? 1 : 0);
+	}
 	/* sat-diag: satellite stays OFF here; armed late at first call conversation (voice_sat=1) */
 
 	/* Hello + wildcard lookup + early announcement */
@@ -5185,11 +5240,12 @@ step_cc(void)
 		}
 	}
 	{
-		uint32_t m3 = 1;
+		uint32_t m3 = 0;
 
 		/* The downstream tree suspends and resumes PCIe 200 ms after mission mode; this is the
-		 * MHI half of that (M3, 50 ms, M0), before the data path is configured. */
-		if ((!PE_parse_boot_argn("mdm_m3", &m3, sizeof(m3)) || m3 != 0) && !mhi.poisoned) {
+		 * MHI half of that (M3, 50 ms, M0), before the data path is configured. Off unless asked
+		 * for (mdm_m3=1): the v16 run that had it on lost the kProvisioned state v14 reached. */
+		if (PE_parse_boot_argn("mdm_m3", &m3, sizeof(m3)) && m3 != 0 && !mhi.poisoned) {
 			const int merr = alioth_mhi_m3_cycle(&mhi, 50);
 
 			say("mdm: cc: M3 cycle before IP_HW0: %s (%d)\n", merr == 0 ? "M3 entered and left" : "refused", merr);
@@ -5201,6 +5257,7 @@ step_cc(void)
 
 		derr = cc_data_link(wda_node, wda_port, &dl_max);
 		umi_bb_link(derr == 0 ? dl_max : 0);
+		mdm_milestone(derr == 0 ? "IP_HW0 up, dl_max %u" : "IP_HW0 deferred (%d)", derr == 0 ? dl_max : (uint32_t)derr);
 		if (derr != 0) {
 			data_retries = 1;
 			data_retry_ms = since_reset_ms() + 2000;
@@ -5272,6 +5329,12 @@ step_cc(void)
 			    mdm_restart_count, MDM_MAX_RESTARTS, mhi.events);
 			state_at = since_reset_ms() + 30000;
 		}
+		/* The milestone ring again: the loader log keeps only its ends, so the last copy is the one
+		 * that survives. */
+		if (since_reset_ms() >= replay_at) {
+			mdm_milestones_replay();
+			replay_at = since_reset_ms() + 60000;
+		}
 		if (!iphw_open && data_retries < 8 && since_reset_ms() >= data_retry_ms &&
 		    cc_find_service(0x1au, &wda_node, &wda_port)) {
 			uint32_t dl_max = 0;
@@ -5280,6 +5343,7 @@ step_cc(void)
 			umi_bb_link(derr == 0 ? dl_max : 0);
 			if (derr == 0) {
 				say("mdm: cc: IP_HW0 up on retry #%u (dl_max=%u)\n", data_retries, dl_max);
+				mdm_milestone("IP_HW0 up on retry %u, dl_max %u", data_retries, dl_max);
 			} else {
 				data_retries++;
 				data_retry_ms = since_reset_ms() + 2000;
@@ -5635,6 +5699,7 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 		if (mdm_step >= 3 && (!ok || mdm_step < 5 || !mdm_keep || mdm_cc)) {
 			mdm_stop(false);
 		}
+		mdm_milestones_replay();
 		__atomic_store_n(&mdm_bringing_up, 0u, __ATOMIC_RELEASE);
 		if (!mdm_cc || mdm_quiescing || mdm_restart_count >= MDM_MAX_RESTARTS) {
 			say("mdm: cc: not restarting: mdm_cc %d, quiescing %d, restarts %u/%u\n", mdm_cc, mdm_quiescing,
