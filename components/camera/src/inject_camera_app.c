@@ -337,6 +337,60 @@ hook_layout(void)
 
 /* ---- the session: what it is asked to do, and the error it makes ---- */
 
+/*
+ * The movie file output is left out: it is what makes the movie file pipeline, whose
+ * orientation metadata connection cannot resolve a format here (1654x1240 against
+ * 1440x1080, v53), and with it the session's commit fails. A photograph needs none of it.
+ */
+static bool
+is_movie_output(id output)
+{
+	for (Class c = object_getClass(output); c != Nil; c = class_getSuperclass(c)) {
+		const char *name = class_getName(c);
+
+		if (name != NULL && strcmp(name, "AVCaptureMovieFileOutput") == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static BOOL (*original_can_add_output)(id, SEL, id);
+static void (*original_add_output)(id, SEL, id);
+static void (*original_add_output_no_connections)(id, SEL, id);
+
+static BOOL
+can_add_output(id self, SEL sel, id output)
+{
+	if (is_movie_output(output)) {
+		say("hakios: Camera: -canAddOutput: %s: NO (the movie file pipeline is left out)\n", object_getClassName(output));
+		return NO;
+	}
+	return original_can_add_output(self, sel, output);
+}
+
+static void
+add_output(id self, SEL sel, id output)
+{
+	if (is_movie_output(output)) {
+		say("hakios: Camera: -addOutput: %s: refused (the movie file pipeline is left out)\n", object_getClassName(output));
+		return;
+	}
+	say("hakios: Camera: -addOutput: %s\n", object_getClassName(output));
+	original_add_output(self, sel, output);
+}
+
+static void
+add_output_no_connections(id self, SEL sel, id output)
+{
+	if (is_movie_output(output)) {
+		say("hakios: Camera: -addOutputWithNoConnections: %s: refused (the movie file pipeline is left out)\n",
+		    object_getClassName(output));
+		return;
+	}
+	original_add_output_no_connections(self, sel, output);
+}
+
 typedef void (*void_fn)(id, SEL);
 static void_fn original_session_start, original_session_stop, original_session_begin, original_session_commit;
 
@@ -448,6 +502,9 @@ hook_session(void)
 		{ "_errorForFigCaptureSessionNotificationPayloadErrorStatus:userInfo:", "@@:i@", (IMP)error_for_status,
 		    (IMP *)&original_error_for_status },
 		{ "_postRuntimeError:", "v@:@", (IMP)post_runtime_error, (IMP *)&original_post_runtime_error },
+		{ "canAddOutput:", "B@:@", (IMP)can_add_output, (IMP *)&original_can_add_output },
+		{ "addOutput:", "v@:@", (IMP)add_output, (IMP *)&original_add_output },
+		{ "addOutputWithNoConnections:", "v@:@", (IMP)add_output_no_connections, (IMP *)&original_add_output_no_connections },
 	};
 
 	if (session_hooks) {

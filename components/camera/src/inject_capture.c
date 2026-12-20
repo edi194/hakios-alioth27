@@ -1439,10 +1439,14 @@ resolve_connection(id self, SEL selector)
 	BOOL resolved = original_resolve_connection(self, selector);
 
 	if (!resolved) {
-		static unsigned told;
+		static bool dumped;
+
 		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
-		if (told++ < 3) {
+		if (!dumped) {
+			dumped = true;
+			say("hakios: cameracaptured:   the dump begins\n");
 			dump_connection(self);
+			say("hakios: cameracaptured:   the dump ends\n");
 		}
 	}
 	return resolved;
