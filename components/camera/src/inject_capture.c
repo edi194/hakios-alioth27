@@ -38,6 +38,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
@@ -500,6 +501,19 @@ gnr_render(id self, __unused SEL selector, void *sample_buffer, __unused id inpu
 	}
 }
 
+/* the picture a four character code is */
+static const char *
+fourcc(unsigned code)
+{
+	static char buffers[4][8];
+	static unsigned n;
+	char *buffer = buffers[n++ % 4];
+
+	buffer[0] = (char)(code >> 24); buffer[1] = (char)(code >> 16); buffer[2] = (char)(code >> 8);
+	buffer[3] = (char)code; buffer[4] = 0;
+	return buffer;
+}
+
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
@@ -507,7 +521,27 @@ static emit_fn original_emit;
 static void
 emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 {
+	static unsigned told;
+
 	if (sample_buffer != NULL) {
+		if (told < 60) {
+			CMSampleBufferRef sample = (CMSampleBufferRef)sample_buffer;
+			id image = (id)CMSampleBufferGetImageBuffer(sample);
+			size_t width = image != NULL ? CVPixelBufferGetWidth((CVPixelBufferRef)image) : 0;
+			size_t height = image != NULL ? CVPixelBufferGetHeight((CVPixelBufferRef)image) : 0;
+			unsigned format = image != NULL ? CVPixelBufferGetPixelFormatType((CVPixelBufferRef)image) : 0;
+
+			{
+				id name = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("name"));
+				id node = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("node"));
+				const char *text = name != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(name, sel_registerName("UTF8String")) : NULL;
+
+				told++;
+				say("hakios: cameracaptured: emitted from %s %s (%s): %zux%zu %s (image %s)\n", node != NULL ?
+				    object_getClassName(node) : "?", text != NULL ? text : "?", object_getClassName(self), width, height,
+				    fourcc(format), image != NULL ? "yes" : "no");
+			}
+		}
 		original_emit(self, selector, sample_buffer);
 	}
 }
@@ -2045,6 +2079,10 @@ connect_output(id self, SEL selector, id output, id input, int stage, BOOL defer
                 (unsigned long)((((uintptr_t)frames[i]) & 0x0000ffffffffffffULL) - slide));
         }
     }
+    if (output != NULL && input != NULL) {
+        say("hakios: cameracaptured: the connect %s -> %s: input requirements %s\n", object_text(output),
+            object_text(input), object_text(attribute_of(input, "formatRequirements")));
+    }
     /*
      * safelyConnect... returns the graph's error code instead of throwing (BWGraph.h):
      * said, and the connection is left unmade when it refuses.
@@ -2314,8 +2352,12 @@ output_asked(id self, SEL selector)
         say("hakios: cameracaptured: the source node output %s is asked\n", sel_getName(selector));
         dump_node_outputs(self);
     } else {
-        say("hakios: cameracaptured: the source node output %s is asked: %s\n", sel_getName(selector),
-            output != NULL ? "set" : "nil");
+        static unsigned said;
+
+        if (said++ < 80) {
+            say("hakios: cameracaptured: the source node output %s is asked: %s\n", sel_getName(selector),
+                output != NULL ? "set" : "nil");
+        }
     }
     return output;
 }
