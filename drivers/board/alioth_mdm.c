@@ -5637,6 +5637,7 @@ alioth_mdm_quiesce(void)
 	if (dma_on || smmu_match != ~0u) {
 		mdm_stop(true);
 	}
+	mdm_milestones_replay();
 	if (mdm_kept_len != 0) {
 		for (const char *c = "mdm: what happened in this run, again (the log's middle is not kept):\n"; *c != 0; c++) {
 			loader_log_putc(*c);
@@ -5662,6 +5663,36 @@ alioth_mdm_quiesce(void)
 }
 
 /* ---- the steps ------------------------------------------------------------------------------------------ */
+
+/* Replays the milestone ring every 20 s whatever the bring-up thread does: when that thread stops
+ * logging (the 2026-12-20 run after its first QRTR packet) this still shows the last state, and the
+ * warning says how long nothing has moved. */
+static void
+mdm_watchdog_thread(__unused void *arg, __unused wait_result_t wr_result)
+{
+	uint32_t last_head = 0, last_count = 0, quiet_s = 0, warned = 0;
+
+	for (;;) {
+		delay(20 * 1000);
+		mdm_milestones_replay();
+		const uint32_t head = mdm_milestone_head, count = mdm_milestone_count;
+
+		if (head == last_head && count == last_count) {
+			quiet_s += 20;
+			if (quiet_s >= 120 && quiet_s != warned) {
+				warned = quiet_s;
+				say("mdm: cc: no new milestone for %u s (bring-up marked %u, link state %d, restarts %u)\n",
+				    quiet_s, __atomic_load_n(&mdm_bringing_up, __ATOMIC_ACQUIRE),
+				    __atomic_load_n(&mdm_link_state, __ATOMIC_RELAXED), mdm_restart_count);
+			}
+		} else {
+			quiet_s = 0;
+			warned = 0;
+		}
+		last_head = head;
+		last_count = count;
+	}
+}
 
 static void
 mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
@@ -5827,6 +5858,10 @@ alioth_mdm_init(void)
 	}
 	if (kernel_thread_start(mdm_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "alioth_mdm:mdm_thread");
+		thread_deallocate(thread);
+	}
+	if (mdm_cc && kernel_thread_start(mdm_watchdog_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_set_thread_name(thread, "alioth_mdm:watchdog");
 		thread_deallocate(thread);
 	}
 }
