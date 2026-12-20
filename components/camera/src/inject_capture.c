@@ -63,6 +63,8 @@ static unsigned level_said;
 
 static void
 say(const char *format, ...) __printflike(1, 2);
+static const char *
+object_text(id object);
 static void preview_path(void);
 static uintptr_t cache_slide(void);
 
@@ -515,6 +517,43 @@ fourcc(unsigned code)
 }
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
+/* the preview's way out: the image queue sink takes the buffers the window server shows */
+typedef void (*image_queue_render_fn)(id, SEL, void *, id);
+static image_queue_render_fn original_image_queue_render;
+
+static void
+image_queue_render(id self, SEL selector, void *sample_buffer, id input)
+{
+	static unsigned told;
+
+	if (sample_buffer != NULL && told < 20) {
+		CMSampleBufferRef sample = (CMSampleBufferRef)sample_buffer;
+		id image = (id)CMSampleBufferGetImageBuffer(sample);
+		size_t width = image != NULL ? CVPixelBufferGetWidth((CVPixelBufferRef)image) : 0;
+		size_t height = image != NULL ? CVPixelBufferGetHeight((CVPixelBufferRef)image) : 0;
+
+		told++;
+		say("hakios: cameracaptured: the image queue sink is given %zux%zu (image %s), input %s\n", width, height,
+		    image != NULL ? "yes" : "no", object_text(input));
+	}
+	original_image_queue_render(self, selector, sample_buffer, input);
+}
+
+typedef void (*ensure_image_queue_fn)(id, SEL);
+static ensure_image_queue_fn original_ensure_image_queue;
+
+static void
+ensure_image_queue(id self, SEL selector)
+{
+	static unsigned told;
+
+	if (told++ < 10) {
+		say("hakios: cameracaptured: the image queue sink makes its queue (slot %ld)\n",
+		    (long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("imageQueueSlot")));
+	}
+	original_ensure_image_queue(self, selector);
+}
+
 typedef void (*emit_fn)(id, SEL, void *);
 static emit_fn original_emit;
 
@@ -2742,6 +2781,19 @@ camera_init(void)
 		} else {
 			say("hakios: cameracaptured: no BWVideoFormat +formatByResolvingRequirements:printErrors: of a known type (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+		IMP was;
+
+		if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)image_queue_render, &was)) {
+			original_image_queue_render = (image_queue_render_fn)was;
+			say("hakios: cameracaptured: BWImageQueueSinkNode -renderSampleBuffer:forInput: hooked\n");
+		}
+		if (replace("BWImageQueueSinkNode", "_ensureImageQueue", "v@:", (IMP)ensure_image_queue, &was)) {
+			original_ensure_image_queue = (ensure_image_queue_fn)was;
+			say("hakios: cameracaptured: BWImageQueueSinkNode -_ensureImageQueue hooked\n");
 		}
 	}
 	{

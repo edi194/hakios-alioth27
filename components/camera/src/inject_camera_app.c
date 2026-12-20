@@ -313,6 +313,16 @@ set_contents(id self, SEL sel, id contents)
 	original_set_contents(self, sel, contents);
 }
 
+static void (*original_attach)(id, SEL, id);
+
+static void
+attach_to_fig(id self, SEL sel, id session)
+{
+	say("hakios: Camera: preview layer %s -attachToFigCaptureSession: %s\n", object_getClassName(self),
+	    object_getClassName(session));
+	original_attach(self, sel, session);
+}
+
 static void (*original_set_session)(id, SEL, id);
 
 static void
@@ -320,6 +330,9 @@ set_session(id self, SEL sel, id session)
 {
 	say("hakios: Camera: preview layer %s -setSession: %s\n", object_getClassName(self), object_getClassName(session));
 	original_set_session(self, sel, session);
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("connection"))) {
+		say("hakios: Camera:   its connection: %s\n", desc_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("connection"))));
+	}
 }
 
 static void
@@ -405,6 +418,14 @@ hook_layout(void)
 			say("hakios: Camera: no CALayer -setContents: of type v@:@ (%s)\n", m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		c = objc_getClass("AVCaptureVideoPreviewLayer");
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("attachToFigCaptureSession:")) : NULL;
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_attach = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)attach_to_fig);
+			say("hakios: Camera: AVCaptureVideoPreviewLayer -attachToFigCaptureSession: hooked\n");
+		} else {
+			say("hakios: Camera: no AVCaptureVideoPreviewLayer -attachToFigCaptureSession: of type v@:@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("setSession:")) : NULL;
 		if (m != NULL && types_are(m, "v@:@")) {
 			original_set_session = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_session);
