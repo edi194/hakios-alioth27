@@ -818,7 +818,9 @@ command(struct alioth_mhi *host, unsigned type, unsigned number)
 		say(host, "MHI: a command with MHI not in M0: status, control", status, control, 0);
 		return EIO;
 	}
-	if (host->ee != ALIOTH_MHI_EE_AMSS) {
+	/* The Sahara boot channels 2 and 3 are started while the SBL runs (EE 1); everything after
+	 * mission mode, IP_HW0 included, is the AMSS's. */
+	if (number != 2 && number != 3 && host->ee != ALIOTH_MHI_EE_AMSS) {
 		say(host, "MHI: a command in execution environment", host->ee, 0, 0);
 		return EIO;
 	}
