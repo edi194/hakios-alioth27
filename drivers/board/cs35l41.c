@@ -464,6 +464,13 @@ se_clocks_on(void)
 		say("cs35l41: the serial engine's rate generator does not take its configuration\n");
 		return false;
 	}
+	{
+		struct hakios_cc_rcg now = { 0 };
+		uint32_t khz = hakios_cc_rcg_get(&gcc_cc, board->cs35l41.se_clock + 0x04, 8, 19200, &now);
+
+		say("cs35l41: the serial engine's RCG reads back: source %u, %u halves, m %u n %u: %u kHz (19.2 MHz wanted)\n",
+		    now.source, now.halves, now.m, now.n, khz);
+	}
 	(void)hakios_cc_votes_on(&gcc_journal, &gcc_cc, board->cs35l41.vote_register, engine, "se");
 	for (unsigned i = 0; i < 1000; i++) {
 		if (hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.m_ahb_clock)) &&
@@ -480,27 +487,79 @@ se_clocks_on(void)
 	return false;
 }
 
-/* the engine set up for I2C at 100 kHz; false, and said, if it is not */
+/* the engine's registers mapped; false, and said, if they cannot be */
 static bool
-geni_setup(void)
+geni_map(void)
 {
 	const struct hakios_board *board = hakios_board();
-	const char *wrong;
 
 	geni.se.name = "the amplifiers' I2C engine";
-	geni.se.base = ml_io_map(board->cs35l41.serial_engine, GENI_SE_SIZE);
-	geni.source_hz = 19200000;      /* the rate se_clocks_on() set */
-	geni.clock_select = 0;
+	if (geni.se.base == 0) {
+		geni.se.base = ml_io_map(board->cs35l41.serial_engine, GENI_SE_SIZE);
+	}
 	if (geni.se.base == 0) {
 		say("cs35l41: the serial engine at %#x cannot be mapped\n", board->cs35l41.serial_engine);
 		return false;
 	}
+	return true;
+}
+
+/* the engine set up for I2C at 100 kHz; false, and said, if it is not */
+static bool
+geni_setup(void)
+{
+	const char *wrong;
+
+	geni.source_hz = 19200000;      /* the rate se_clocks_on() set */
+	geni.clock_select = 0;
 	wrong = hakios_geni_i2c_setup(&geni, 100000);
 	if (wrong != NULL) {
 		say("cs35l41: the I2C engine is not set up: %s\n", wrong);
 		return false;
 	}
 	return true;
+}
+
+/* the engine's own view, said: its status, the lines it sees (GENI_IOS: [0] and [1] the I2C inputs), its
+ * interrupts, the command and the FIFOs */
+static void
+geni_dump(const char *when)
+{
+	const struct hakios_geni_se *se = &geni.se;
+
+	say("cs35l41: the I2C engine %s: status %#x, IOS %#x, M_IRQ status %#x en %#x, M_CMD0 %#x, TX %#x RX %#x\n", when,
+	    hakios_geni_se_rd(se, GENI_SE_STATUS), hakios_geni_se_rd(se, GENI_SE_IOS),
+	    hakios_geni_se_rd(se, GENI_SE_M_IRQ_STATUS), hakios_geni_se_rd(se, GENI_SE_M_IRQ_EN),
+	    hakios_geni_se_rd(se, GENI_SE_M_CMD0), hakios_geni_se_rd(se, GENI_SE_TX_FIFO_STATUS),
+	    hakios_geni_se_rd(se, GENI_SE_RX_FIFO_STATUS));
+}
+
+/*
+ * Which function of the two pins the engine sees the bus through: with the engine idle, GENI_IOS says what
+ * its inputs are, and the right function has both lines high (the board's pull-ups). 1 is what the touch
+ * controller's engine uses; every function is looked at, and 0 (a plain GPIO) is the fallback.
+ */
+static unsigned
+pin_function_scan(void)
+{
+	unsigned best = 0;
+
+	for (unsigned f = 0; f <= 7; f++) {
+		uint32_t ios;
+
+		gpio_configure(bus.sda, f, PULL_NONE, 2, false);
+		gpio_configure(bus.scl, f, PULL_NONE, 2, false);
+		spin_us(10);
+		ios = hakios_geni_se_rd(&geni.se, GENI_SE_IOS);
+		say("cs35l41: gpio%u/%u in function %u: the engine sees IOS %#x (both I2C inputs high: %u)\n", bus.sda, bus.scl, f,
+		    ios, (ios & 3) == 3);
+		if (best == 0 && (ios & 3) == 3) {
+			best = f;
+		}
+	}
+	gpio_configure(bus.sda, 0, PULL_NONE, 2, false);
+	gpio_configure(bus.scl, 0, PULL_NONE, 2, false);
+	return best;
 }
 
 /* one 32-bit register of one amplifier, read through the I2C engine (4 bytes of address, then 4 of data) */
@@ -599,20 +658,26 @@ hakios_cs35l41_probe(void)
 	}
 	addresses_and_interrupts();
 	/* and the real engine, if the bit-bang was not believed: its clocks, the pins to its function, I2C set up */
-	if (se_clocks_on()) {
-		gpio_configure(bus.sda, 1, PULL_NONE, 2, false);       /* the serial engine's function on the two pins */
-		gpio_configure(bus.scl, 1, PULL_NONE, 2, false);
-		say("cs35l41: gpio%u/%u given to the serial engine (function 1)\n", bus.sda, bus.scl);
-		if (geni_setup()) {
-			(void)probe_amps_geni("through the I2C engine, ");
-			for (uint8_t address = 0x40; address <= 0x43; address++) {
-				uint32_t id = 0;
+	if (se_clocks_on() && geni_map()) {
+		unsigned f = pin_function_scan();
 
-				if (geni_read32(address, CS35L41_DEVID_REG, &id)) {
-					say("cs35l41: through the I2C engine, address %#x answers: chip ID %#x\n", address, id);
+		if (f != 0) {
+			gpio_configure(bus.sda, f, PULL_NONE, 2, false);
+			gpio_configure(bus.scl, f, PULL_NONE, 2, false);
+			say("cs35l41: gpio%u/%u given to the serial engine (function %u)\n", bus.sda, bus.scl, f);
+			if (geni_setup()) {
+				geni_dump("before the first command");
+				(void)probe_amps_geni("through the I2C engine, ");
+				geni_dump("after it");
+				for (uint8_t address = 0x40; address <= 0x43; address++) {
+					uint32_t id = 0;
+
+					if (geni_read32(address, CS35L41_DEVID_REG, &id)) {
+						say("cs35l41: through the I2C engine, address %#x answers: chip ID %#x\n", address, id);
+					}
 				}
+				hakios_geni_i2c_release(&geni);
 			}
-			hakios_geni_i2c_release(&geni);
 		}
 	}
 }
