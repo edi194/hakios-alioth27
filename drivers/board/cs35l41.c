@@ -488,6 +488,22 @@ se_clocks_on(void)
 		    now.source, now.halves, now.m, now.n, khz);
 	}
 	(void)hakios_cc_votes_on(&gcc_journal, &gcc_cc, board->cs35l41.vote_register, engine, "se");
+	/* the root again, now that the branch is voted for: clk-rcg2.c waits for ROOT_OFF to clear, and it may
+	 * only do that for a clock that has a consumer */
+	for (unsigned i = 0; i < 5; i++) {
+		uint32_t cmd = rd(gcc + board->cs35l41.se_clock + 0x04);
+
+		if (!(cmd & 0x80000000u)) {
+			break;
+		}
+		wr(gcc + board->cs35l41.se_clock + 0x04, (cmd & ~0x80000000u) | 2u);
+		spin_us(100);
+	}
+	say("cs35l41: after the votes, the SE3 RCG command is %#x (root %s); SE4's is %#x (root %s)\n",
+	    rd(gcc + board->cs35l41.se_clock + 0x04),
+	    (rd(gcc + board->cs35l41.se_clock + 0x04) & 0x80000000u) ? "off" : "on",
+	    board->touch.se_clock != 0 ? rd(gcc + board->touch.se_clock + 0x04) : 0,
+	    board->touch.se_clock != 0 && !(rd(gcc + board->touch.se_clock + 0x04) & 0x80000000u) ? "on" : "off");
 	for (unsigned i = 0; i < 1000; i++) {
 		if (hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.m_ahb_clock)) &&
 		    hakios_cc_cbcr_ready(rd(gcc + board->cs35l41.s_ahb_clock)) &&
