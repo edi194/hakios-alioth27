@@ -247,6 +247,8 @@ static bool bb_boot_image_sent, bb_hello_wanted, bb_modem_ready;
 static void bb_set_bootstage(int32_t stage, bool notify);
 static void bb_announce_ready(void);
 static void bb_reset_detected_notify(unsigned delay_ms);
+// Who asked for the 0xE3FF8000 reset event, for the milestone (the details are lost with the log).
+static const char *bb_reset_reason = "unknown";
 // The X55's transport died (umi_bb_modem_lost) and has not come back (umi_bb_modem_ready): ABM's QMUX
 // requests are dropped without a reply so its own ATCS timer fires and CommCenter resets the baseband
 // (v29t: 25 s to "Reset requested"; with a synthetic error answer it never does). Never derived from
@@ -2168,7 +2170,10 @@ public:
         restart ? "restart" : bringing ? "bring-up in progress" : transport ? "refused" : "impossible");
     }
     IOLockUnlock(bb_lock);
-    if (reset_event) bb_reset_detected_notify(10);
+    if (reset_event) {
+      bb_reset_reason = "ABM selector";
+      bb_reset_detected_notify(10);
+    }
     if (result == CBC_UNSUPPORTED) BB_LOG("AppleBaseband selector %u unsupported\n", selector);
     // Every board call while ABM boots: what it asked and what it was told (scalars only).
     static uint32_t logged;
@@ -2747,8 +2752,8 @@ bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
   bb_control.in_reset = 1;
   IOLockUnlock(bb_lock);
   (void)bb_nub_service->messageClients(0xE3FF8000u, nullptr, 0);
-  BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent\n");
-  mdm_milestone("reset event 0xE3FF8000 to ABM");
+  BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent (%s)\n", bb_reset_reason);
+  mdm_milestone("reset event 0xE3FF8000 (%s)", bb_reset_reason);
 }
 
 static void
@@ -3123,6 +3128,7 @@ extern "C" void umi_bb_modem_lost(void)
   IOLockUnlock(bb_lock);
   bb_set_bootstage(0, true);   /* PBL: to ABM the baseband is down again */
   bb_set_baseband_state(0);
+  bb_reset_reason = "X55 transport lost";
   bb_reset_detected_notify(10);   /* AppleBaseband 0xE3FF8000 reset detected */
   BB_LOG("X55 transport lost: %u QMI services and %u clients dropped, %u requests answered here, %u queued frames dropped\n",
          servers, freed, answered, queued);
