@@ -11,7 +11,9 @@
  * configuration as the boot chain left it (function, pull, drive, level) is said first.
  *
  * chgprobe=1: the look is made; 2: and a look every 5 s after it, its figures in one line each time
- * (usbpd's negotiation, the charger's state), until the run ends. Without it nothing is touched.
+ * (usbpd's negotiation, the charger's state), until the run ends; 3: and the PD PHY's own configuration
+ * and status registers, and the Type-C block's, are said too -- read only, the RX buffer never (reading
+ * it takes a message out).  Without chgprobe nothing is touched.
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -100,6 +102,7 @@ static struct smb5_part smb5_parts[] = {
 	{ "DCDC", 0x0211 },             /* the buck-boost (DCDC_BASE 0x1100) */
 	{ "USBIN", 0x0213 },             /* the USB input (USBIN_BASE 0x1300) */
 	{ "TYPEC", 0x0215 },             /* the Type-C block (TYPEC_BASE 0x1500) */
+	{ "PDPHY", 0x0217 },             /* the USB PD PHY (pm8150b.dtsi: qcom,usb-pdphy@1700) */
 };
 
 /* One register of a peripheral, read; said with its name. */
@@ -135,7 +138,7 @@ smb5_part(const char *name)
 }
 
 static void
-smb5_look(void)
+smb5_look(uint32_t on)
 {
 	struct smb5_part *p;
 
@@ -187,6 +190,26 @@ smb5_look(void)
 		say_smb5(p, 0x08, "Type-C source status");
 		say_smb5(p, 0x09, "Type-C state machine");
 		say_smb5(p, 0x0b, "Type-C misc status");
+		if (on >= 3) {
+			say_smb5(p, 0x07, "Type-C sink debug accessory status");
+			say_smb5(p, 0x0d, "Type-C legacy cable status");
+			say_smb5(p, 0x0f, "Type-C uUSB status");
+		}
+	}
+	if (on >= 3 && (p = smb5_part("PDPHY")) != NULL) {
+		/*
+		 * The PD PHY's registers of mainline's qcom_pmic_typec_pdphy.c: what is read here is read only, and
+		 * the RX buffer (0x80) is not read -- taking a frame out of it would be a change.
+		 */
+		say_smb5(p, 0x40, "PD PHY message config (data/power role, spec revision)");
+		say_smb5(p, 0x42, "PD PHY TX size");
+		say_smb5(p, 0x44, "PD PHY TX control");
+		say_smb5(p, 0x46, "PD PHY enable control");
+		say_smb5(p, 0x48, "PD PHY RX size");
+		say_smb5(p, 0x4a, "PD PHY RX status");
+		say_smb5(p, 0x4b, "PD PHY RX acknowledge");
+		say_smb5(p, 0x4c, "PD PHY frame filter");
+		say_smb5(p, 0x4e, "PD PHY BIST mode");
 	}
 }
 
@@ -320,7 +343,7 @@ hakios_charging_init(void)
 		say_pin(SE16_SDA, "given back (SE16 data)");
 		say_pin(SE16_SCL, "given back (SE16 clock)");
 	}
-	smb5_look();
+	smb5_look(on);
 	if (on >= 2) {
 		thread_t thread;
 

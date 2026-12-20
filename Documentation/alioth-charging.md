@@ -2,7 +2,7 @@
 
 What the charger is made of, what the firmware and HakiOS each own, and what has been
 measured. The probe's boot argument is `chgprobe=` (board/charging.c): 1 looks once,
-2 looks again every 5 s.
+2 looks again every 5 s, and 3 reads the PD PHY's configuration and status as well.
 
 ## The parts
 
@@ -86,3 +86,32 @@ This is a multi-stage project, and a wrong write to a charger can hurt the batte
 or the phone. The safe order is: read-only monitoring first (`chgprobe=2`), then a
 gated single-write experiment on a discharged battery with the JEITA limits left as
 they are, then the pump only with a PD contract, and the PD policy last.
+
+## The PD PHY, and whether PD can be driven from HakiOS
+
+The USB PD PHY is a peripheral of PM8150B of its own (SPMI slave 2, 0x1700; the vendor
+tree's `qcom,usb-pdphy@1700`). Mainline's `qcom_pmic_typec_pdphy.c` names its registers:
+a message config (data and power role, spec revision), TX size and control, enable
+control, RX size, status and acknowledge, a frame filter and a BIST mode; received
+frames are taken from an RX buffer (reading it takes a message out, so the probe
+never does).
+
+Android runs the PD policy on the application processor: `usbpd` and
+`pd_policy_manager` drive this PHY, `usbpd_pm` manages the BQ2597x pump, and the
+ADSP's charger service is only a proxy for the figures. Two things are missing for
+the same in HakiOS:
+
+- the Type-C/PD policy itself (source capabilities, the request, PPS, roles), and
+- somewhere for the negotiated power to go: the main charger's limits and JEITA are
+  owned by the resident UEFI charger stack, which also holds PMIC GLINK (the ADSP's
+  charger PD is UNINIT and the DSP's battery manager never opens its channel).
+
+A read-only look at the PHY's config and status (`chgprobe=3`) is safe and says what
+state the firmware left it in. Driving the PHY is not safe while the UEFI stack owns
+the charger: two masters of the PMIC would fight, and a PD contract without
+coordinating the main charger and the pump would not charge anyway.
+
+Recommendation: leave charging to the firmware for now. If fast charging from
+HakiOS is wanted, the project is to take the charger over completely -- stop the
+resident UEFI charger stack, run PD policy, the pump and JEITA from XNU -- rather
+than to add a PD client beside it.
