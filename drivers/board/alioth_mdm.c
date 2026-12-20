@@ -1723,10 +1723,13 @@ void
 mdm_mhi_link_down(const char *what)
 {
 	const uint32_t id = rd(conf), command = rd(conf + 4), link = rd(dbi + 0x80), ltssm = rd(parf + 0x24);
+	const int ap = gpio_in(GPIO_MDM2AP_STATUS), errfatal = gpio_in(GPIO_MDM2AP_ERRFATAL);
 
-	mdm_milestone("MHI %s", what);
-	say("mdm: MHI %s: endpoint id %#x command %#x; root link control/status %#x LTSSM %#x; MDM2AP_STATUS %d ERRFATAL %d\n",
-	    what, id, command, link, ltssm, gpio_in(GPIO_MDM2AP_STATUS), gpio_in(GPIO_MDM2AP_ERRFATAL));
+	/* The values go into the milestone itself: the say line is in the part of the log that is
+	 * dropped, the replayed milestone is not. */
+	mdm_milestone("MHI %s: id %#x cmd %#x link %#x ltssm %#x ap %d errorfatal %d", what, id, command, link, ltssm, ap, errfatal);
+	say("mdm: MHI %s: endpoint id %#x command %#x; root link control/status %#x LTSSM %#x; MHISTATUS %#x; MDM2AP_STATUS %d ERRFATAL %d\n",
+	    what, id, command, link, ltssm, rd(bar + 0x48), ap, errfatal);
 }
 
 /*
@@ -5694,11 +5697,15 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 		}
 		ok = images_ready();
 	}
+	/* A link that went away once is first tried again without a power-on (the X55 may have reset
+	 * itself and be back in PBL): at most two such tries per boot, and they spend no restart. */
+	bool soft = false;
+	unsigned soft_tries = 0;
 	for (;;) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 		__atomic_store_n(&mdm_bringing_up, 1u, __ATOMIC_RELEASE);
 		bool powered = false;
-		if (ok && mdm_step >= 2) {
+		if (ok && mdm_step >= 2 && !soft) {
 			uint32_t twice = 0;
 
 			powered = true;
@@ -5724,6 +5731,20 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 			ok = mdm_cc ? step_cc() : step_qrtr();
 		}
 		if (mdm_step >= 3 && (!ok || mdm_step < 5 || !mdm_keep || mdm_cc)) {
+			uint32_t soft_arg = 1;
+
+			/* Before the PERST and the SMMU teardown: try the MHI bring-up again on the link as it
+			 * is. No power-on, no restart spent; if it fails the normal restart follows. */
+			if (!soft && soft_tries < 2 && mhi.poisoned &&
+			    (!PE_parse_boot_argn("mdm_soft_recover", &soft_arg, sizeof(soft_arg)) || soft_arg != 0)) {
+				soft_tries++;
+				soft = true;
+				mdm_milestone("soft recovery %u, no power-on", soft_tries);
+				say("mdm: cc: soft recovery %u: the MHI bring-up again without a power-on\n", soft_tries);
+				ok = true;
+				continue;
+			}
+			soft = false;
 			mdm_stop(false);
 		}
 		mdm_milestones_replay();
