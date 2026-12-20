@@ -457,6 +457,267 @@ scroll_pages(double pages)
 	}
 }
 
+/* =================================================================================================================
+ * Cellular: what the page sees, and why it says "single sim"
+ * ================================================================================================================= */
+
+static void
+ui_log_methods(Class cls, const char *filter)
+{
+	unsigned int count = 0, i;
+	Method *list;
+	char buffer[900];
+	size_t used = 0;
+
+	if (cls == Nil) {
+		return;
+	}
+	list = class_copyMethodList(cls, &count);
+	buffer[0] = 0;
+	for (i = 0; list != NULL && i < count; i++) {
+		const char *name = sel_getName(method_getName(list[i]));
+		size_t length;
+
+		if (filter != NULL && strstr(name, filter) == NULL) {
+			continue;
+		}
+		length = strlen(name);
+		if (used + length + 2 >= sizeof buffer) {
+			break;
+		}
+		memcpy(buffer + used, name, length);
+		used += length;
+		buffer[used++] = ' ';
+		buffer[used] = 0;
+	}
+	free(list);
+	if (buffer[0] != 0) {
+		say("ui-cell: %s methods %s: %s\n", class_getName(cls), filter != NULL ? filter : "(all)", buffer);
+	}
+}
+
+static void
+ui_log_ivars(id object, const char *tag)
+{
+	unsigned int count = 0, i;
+	Ivar *ivars;
+	Class cls;
+
+	if (object == nil) {
+		return;
+	}
+	cls = object_getClass(object);
+	ivars = class_copyIvarList(cls, &count);
+	for (i = 0; ivars != NULL && i < count && i < 80; i++) {
+		const char *name = ivar_getName(ivars[i]);
+		const char *type = ivar_getTypeEncoding(ivars[i]);
+		long offset = (long)ivar_getOffset(ivars[i]);
+		char line[360];
+
+		if (name == NULL || type == NULL) {
+			continue;
+		}
+		if (type[0] == '@') {
+			id value = object_getIvar(object, ivars[i]);
+			NSString *description = value != nil ? [value description] : nil;
+			const char *text = description != nil ? description.UTF8String : "(nil)";
+
+			snprintf(line, sizeof line, "ui-cell: %s %s.%s = %.190s\n", tag, class_getName(cls), name, text);
+			say("%s", line);
+		} else if (strchr("cBiIqQ", type[0]) != NULL) {
+			const char *at = (const char *)(__bridge void *)object + offset;
+			long long value = 0;
+
+			switch (type[0]) {
+			case 'c':
+			case 'B': value = *(const char *)at; break;
+			case 'i': value = *(const int *)at; break;
+			case 'I': value = *(const unsigned *)at; break;
+			case 'q': value = *(const long long *)at; break;
+			case 'Q': value = (long long)*(const unsigned long long *)at; break;
+			}
+			snprintf(line, sizeof line, "ui-cell: %s %s.%s = %lld\n", tag, class_getName(cls), name, value);
+			say("%s", line);
+		}
+	}
+	free(ivars);
+}
+
+static void
+ui_hook(Class cls, const char *name, IMP replacement, IMP *original)
+{
+	Method method;
+
+	if (cls == Nil) {
+		return;
+	}
+	method = class_getInstanceMethod(cls, sel_registerName(name));
+	if (method == NULL) {
+		say("ui-cell: no -%s on %s\n", name, class_getName(cls));
+		return;
+	}
+	if (method_getImplementation(method) == replacement || (original != NULL && *original != NULL)) {
+		return;
+	}
+	if (original != NULL) {
+		*original = method_getImplementation(method);
+	}
+	method_setImplementation(method, replacement);
+	say("ui-cell: hooked -%s on %s\n", name, class_getName(cls));
+}
+
+static NSArray *(*ui_orig_specifiers)(id, SEL);
+static void (*ui_orig_setup)(id, SEL);
+static BOOL (*ui_orig_isdual)(id, SEL);
+static BOOL (*ui_orig_devdual)(id, SEL);
+static NSArray *(*ui_orig_planitems)(id, SEL);
+static NSArray *(*ui_orig_carrieritems)(id, SEL);
+static NSArray *(*ui_orig_remoteplans)(id, SEL);
+
+static NSArray *
+ui_specifiers(id self, SEL _cmd)
+{
+	static int times;
+	static int reloaded;
+	NSArray *result = ui_orig_specifiers(self, _cmd);
+
+	if (boot_arg("ui_force_dualsim", 0) != 0 && !reloaded) {
+		reloaded = 1;
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if ([self respondsToSelector:sel_registerName("reloadSpecifiers")]) {
+				((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("reloadSpecifiers"));
+				say("ui-cell: reloaded the specifiers once with ui_force_dualsim=1\n");
+			}
+		});
+	}
+	if (times++ < 3) {
+		say("ui-cell: -[PSUICellularController specifiers] -> %u specifier(s)\n", (unsigned)result.count);
+		ui_log_ivars(self, "specifiers");
+		for (id spec in result) {
+			NSString *description = [spec description];
+
+			say("ui-cell:   %.190s\n", description != nil ? description.UTF8String : "(nil)");
+		}
+	}
+	return result;
+}
+
+static void
+ui_setup(id self, SEL _cmd)
+{
+	static int times;
+
+	if (times++ < 4) {
+		say("ui-cell: setUpSubscriptionContextMenusGroup: before\n");
+		ui_log_ivars(self, "setup");
+	}
+	ui_orig_setup(self, _cmd);
+	if (times <= 4) {
+		say("ui-cell: setUpSubscriptionContextMenusGroup: after\n");
+		ui_log_ivars(self, "setup-after");
+	}
+}
+
+static BOOL
+ui_isdual(id self, SEL _cmd)
+{
+	static int logged;
+	BOOL was = ui_orig_isdual != NULL ? ui_orig_isdual(self, _cmd) : NO;
+	BOOL force = boot_arg("ui_force_dualsim", 0) != 0;
+
+	if (logged++ < 6) {
+		say("ui-cell: PSUICellularPlanManagerCache isDualSimSupported %d%s\n", was,
+		    force ? " -> forced 1" : "");
+		if (logged == 1) {
+			ui_log_ivars(self, "plan-cache");
+		}
+	}
+	return force ? YES : was;
+}
+
+static NSArray *
+ui_planitems(id self, SEL _cmd)
+{
+	static int logged;
+	NSArray *result = ui_orig_planitems(self, _cmd);
+
+	if (logged++ < 6) {
+		say("ui-cell: PSUICellularPlanManagerCache planItems %u\n", (unsigned)result.count);
+	}
+	return result;
+}
+
+static NSArray *
+ui_carrieritems(id self, SEL _cmd)
+{
+	static int logged;
+	NSArray *result = ui_orig_carrieritems(self, _cmd);
+
+	if (logged++ < 6) {
+		say("ui-cell: PSUICellularPlanManagerCache carrierItems %u\n", (unsigned)result.count);
+	}
+	return result;
+}
+
+static NSArray *
+ui_remoteplans(id self, SEL _cmd)
+{
+	static int logged;
+	NSArray *result = ui_orig_remoteplans(self, _cmd);
+
+	if (logged++ < 6) {
+		say("ui-cell: PSUICellularPlanManagerCache remotePlans %u\n", (unsigned)result.count);
+	}
+	return result;
+}
+
+static BOOL
+ui_devdual(id self, SEL _cmd)
+{
+	static int logged;
+	BOOL was = ui_orig_devdual != NULL ? ui_orig_devdual(self, _cmd) : NO;
+	BOOL force = boot_arg("ui_force_dualsim", 0) != 0;
+
+	if (logged++ < 6) {
+		say("ui-cell: deviceIsDualSIMCapableAndPlansExist %d%s\n", was, force ? " -> forced 1" : "");
+	}
+	return force ? YES : was;
+}
+
+static void
+ui_cellular_hooks(void)
+{
+	static int controller_done, cache_done, said_controller, said_cache;
+	Class controller = objc_getClass("PSUICellularController");
+	Class cache = objc_getClass("PSUICellularPlanManagerCache");
+
+	if (controller == Nil && !said_controller) {
+		said_controller = 1;
+		say("ui-cell: PSUICellularController is not loaded yet; the hooks wait\n");
+	}
+	if (cache == Nil && !said_cache) {
+		said_cache = 1;
+		say("ui-cell: PSUICellularPlanManagerCache is not loaded yet; the hooks wait\n");
+	}
+	if (controller != Nil && !controller_done) {
+		controller_done = 1;
+		ui_hook(controller, "specifiers", (IMP)ui_specifiers, (IMP *)&ui_orig_specifiers);
+		ui_hook(controller, "setUpSubscriptionContextMenusGroup:", (IMP)ui_setup, (IMP *)&ui_orig_setup);
+		ui_hook(controller, "deviceIsDualSIMCapableAndPlansExist", (IMP)ui_devdual, (IMP *)&ui_orig_devdual);
+		ui_log_methods(controller, "sim");
+		ui_log_methods(controller, "ubscription");
+	}
+	if (cache != Nil && !cache_done) {
+		cache_done = 1;
+		ui_hook(cache, "isDualSimSupported", (IMP)ui_isdual, (IMP *)&ui_orig_isdual);
+		ui_hook(cache, "planItems", (IMP)ui_planitems, (IMP *)&ui_orig_planitems);
+		ui_hook(cache, "carrierItems", (IMP)ui_carrieritems, (IMP *)&ui_orig_carrieritems);
+		ui_hook(cache, "remotePlans", (IMP)ui_remoteplans, (IMP *)&ui_orig_remoteplans);
+		ui_log_methods(cache, "plan");
+		ui_log_methods(cache, "sim");
+	}
+}
+
 static void
 plan_log(NSString *format, ...)
 {
@@ -486,6 +747,7 @@ run_plan(void)
 		return;
 	}
 	plan_log(@"running %s", [path UTF8String]);
+	ui_cellular_hooks();
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		unsigned number = 0;
 
@@ -510,6 +772,7 @@ run_plan(void)
 			}
 			dispatch_sync(dispatch_get_main_queue(), ^{
 				if ([command isEqualToString:@"dump"]) {
+					ui_cellular_hooks();
 					dump_tree();
 				} else if ([command isEqualToString:@"tap"] && [words count] > 1) {
 					tap_text([[words subarrayWithRange:NSMakeRange(1, [words count] - 1)] componentsJoinedByString:@" "]);

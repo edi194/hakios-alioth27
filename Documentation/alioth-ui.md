@@ -129,3 +129,149 @@ matter, not a ui-savant change.
   pattern as needToLaunchSetUpeSIM), so Preferences does not wait on CommCenter.
 - cellular9b (plan logging, ui_stub_cpd=0 option, dualsim=1, frozen modem kernel
   13a6cebd) is queued, not built yet: no payload SHA.
+
+## 2026-12-20: cellular9b, the SIGBUS and the second SIM
+
+cellular9b (run27-modem-savant-ui-cellular9.bin, c2dbaabe..., root r3x, kernel 13a6cebd, dualsim=1):
+
+- CT returned SlotOne and SlotTwo (SIM present, good, exposed, voice+data); CommCenter
+  showed Orange_pl (kOne) and Play_pl (kTwo). Preferences still logged "showing single sim
+  specifiers" at 22:21:20.008 and the subscription menus group was given only SlotOne,
+  while DataSpecifier saw 2 subscription contexts and 0 plan items.
+- In SettingsCellularUI (extracted from the dyld shared cache with ipsw),
+  -[PSUICellularController deviceIsDualSIMCapableAndPlansExist] checks the plan, carrier
+  and remote plan arrays; the CellularPlanDaemon stub leaves them empty. libhakios-ui now
+  logs the controller and plan-cache ivars and, with ui_force_dualsim=1, answers YES and
+  reloads the specifiers once.
+- CommCenter[41] ended with SIGBUS (signal 10) at pc 100b9819c = CommCenter+0x96019c,
+  a function prologue on the same 16 KB page as the needToLaunch patch at 0x960420.
+  cap_make_writable asked for RW|COPY without EXECUTE and never restored the page; code
+  now gets EXECUTE and the page is restored to RX after the write.
+- getSIMToolkitMenuForContext was the last request before the watchdog-like restart in
+  cellular8-r3w. libhakios-commcenter scans the class list for it and, for a void
+  (context, block) method, answers the block with an empty NSArray.
+
+cellular10 is built and not run: run27-modem-savant-ui-cellular10.bin
+eaadaa43b4a90be8abb4aff3deed9cba67f29bc8539f4dd20f197ee36306116c, root
+root26-ui-savant-settings-r3y.apfs
+c154b3c59c08bda2a73a62542369ad258b3cd2e9e47056eced78b1ebd40629f0, frozen modem kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4 (modem-savant
+4a95b3fa). rc.jobs.modem-ui-cellular2 opens Cellular and About by URL, and
+ui-plan-cellular3 dumps Cellular, scrolls twice and dumps About. The cmdline has
+dualsim=1 ui_force_dualsim=1 ui_plan=ui-plan-cellular3. Test 130 s, screenshots
+60/90/115; look for "ui-plan: line ..." (now timestamped through oslog), the Orange and
+Play sections, and deviceIsDualSIMCapableAndPlansExist 1.
+
+## 2026-12-20: cellular10 was locked; cellular10b
+
+cellular10 (eaadaa43...) ran 130 s, but the device was locked: the 60 s frame is
+the loader, and 90 s and 115 s are the lock screen. Settings ran in the
+background, so ui-plan-cellular3 dumped the Settings sidebar (65 elements), and
+no ui-cell line appeared because SettingsCellularUI was never loaded. The root
+r3y does carry rc.jobs.modem-ui-cellular2 (checked in /etc/rc.jobs), so the URL
+commands were issued; the lock screen kept Settings from being shown. The
+CellularPlanDaemon STK stub did work (getSIMToolkitMenuForContext:completion: on
+CTXPCClientHandler, types v32@0:8@16@?24, stubbed), and CommCenter kept PID 41
+for the whole log.
+
+fa7d92b8 fixes the test: the job swipes up twice before opening Preferences, the
+plan dumps 6 s after launch, scrolls, dumps, and dumps About 8 s later, and
+libhakios-ui says once when PSUICellularController or the plan cache is not
+loaded yet.
+
+cellular10b is built and not run: run27-modem-savant-ui-cellular10b.bin
+ab1996a842c779dec1be4712d009b27b1128e7464e4bf24657f5e1bc6f81b7e0, root
+root26-ui-savant-settings-r3z.apfs
+ebf8ff8aff59080a60cf1f31464631c566da915c0bd37e89c52405590377fd46, kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4, libhakios-ui
+c3345c7ca2ab6d7a596e2f893e91013efbe3dfab68ffe03bc488f401ff7ecdd1. Test 130 s,
+screenshots 60/90/115.
+
+## 2026-12-20: cellular10b, the Wallet alert, and cellular10c
+
+cellular10b (ab1996a8...) ran its plan fully (line 2 wait 6 through line 10
+wait 15), and the STK stub worked, but Settings never opened Cellular: the
+Wallet notification alert is SpringBoard's, not in Preferences' tree, so
+ui-plan's "tap Allow" found nothing (no Allow of 165 elements), and the
+ui-ax dumps were the Settings sidebar. libhakios-ui said once that
+PSUICellularController and the plan cache were not loaded yet, and then no
+ui-cell line followed. The URL prefs:root=Cellular was asked of SpringBoard but
+left Settings on its sidebar. CommCenter stayed PID 41 (no crash) and reported
+2 plans. The unlock swipes worked; the alert was the blocker.
+
+d485bdcd fixes the test: the job taps Don't Allow twice at 0.28/0.596 after
+Settings is up, opens Cellular with prefs:root=MOBILE_DATA_SETTINGS_ID (the URL
+the earlier Cellular job used), and the plan dumps 25 s after launch, scrolls and
+dumps About 12 s later.
+
+cellular10c is built and not run: run27-modem-savant-ui-cellular10c.bin
+4d8473704cb72e80ce988cecd41d55d0a71abfe2c3bbf2e17413a0757db9a6fb, root
+root26-ui-savant-settings-r4a.apfs
+abc1ee059ecb727dc3949cbb59d8e6b34a7c2fa4c8d225859e5a2b5a55c96b10, kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4. It also has
+ui_stub_cpd=0, so the real CellularPlanDaemon is asked instead of the stub (the
+plan cache was empty with the stub). Test 130 s, screenshots 60/90/115.
+
+## 2026-12-20: cellular10c and cellular10d
+
+cellular10c (4d847370...) ran 130 s with no CommCenter/MAD crash (PID 41 the
+whole log), phase 2 4000 ms after phase 1, both CT slots, and no WDS wedge. The
+Wallet alert was gone by the 115 s frame, which shows the Settings root. But
+Cellular did not open: rwtouch's prefs:root=MOBILE_DATA_SETTINGS_ID was reported
+opened by UIApplication, yet Settings stayed on its root, and no ui-cell hook
+ran (only the two "not loaded yet" lines).
+
+The root r4a was checked in APFS: /etc/ui-plan-cellular3 is the new plan and
+/etc/rc.jobs is rc.jobs.modem-ui-cellular2. "wait 25" is line 2 of the new plan,
+so the log stopping after it is not an old plan; the run ended before the
+following dump (the main thread had repeated stuck samples) or the line was
+not flushed.
+
+a7ae41db taps the Cellular row at 0.5/0.669 (the coordinate that opened it in
+cellular8) two seconds after the Wallet touch, keeps the About URL for the
+second screen, and the plan dumps 30 s after launch, scrolls, and dumps again
+8 s later.
+
+cellular10d is built and not run: run27-modem-savant-ui-cellular10d.bin
+fe42da1f5f094231a44f48017da051d922fb5c9bfc0366575a453bdc81221556, root
+root26-ui-savant-settings-r4b.apfs
+1a22e7c87fdfcffa540a527b9ab43635e42ef7f654c78dfd77b8b66067ab9e36, kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4. Test 130 s,
+screenshots 60/90/115.
+
+## 2026-12-20: cellular10d -- dual SIM in the UI (closed)
+
+cellular10d (fe42da1f..., root r4b, 130 s) shows the dual-SIM Cellular page:
+Cellular Data -> Primary, Default Voice Line -> Primary, and SIMs with Primary
+(+48 453 109 744) On and Travel On (the second line, Play).
+
+Preferences[325] logs "setUpCellularListGroup: showing dual sim cellular plans
+list group" (9415), a Regular plan item with selected/activeData/defaultVoice
+and carrier Orange (9419), and a plan item with activeData 0, defaultVoice 0 and
+carrier Play (9422), then "setUpDefaultVoiceGroup",
+"setUpCellularDataOptionsGroup" and "plan items count is non-zero; continuing
+with normal specifier layout".
+
+The difference from 10c is ui_stub_cpd=0: the real CellularPlanDaemon answered
+("ui-xpc: the plan daemon is not stubbed", 6763) and gave two plan items. The
+ui_force_dualsim hook did not run (ui-cell still only says the classes were not
+loaded before the dumps), so the dual layout came from the real plan data, not
+from the force.
+
+The Wallet alert was gone, the plan ran from wait 30, and the Cellular row tap
+opened the page. 0 CommCenter/MAD crashes (PID 41), phase 2 4000 ms after phase
+1, no WDS wedge. Two PMX55 HARD resets remain with the frozen modem v3 kernel
+(356d0326); the integration should use modem v5 e44d1754.
+
+## Final state of the UI thread (2026-12-20)
+
+- About opens and draws (3u); Cellular is dual SIM in the UI (10d), Primary and
+  Travel from the real plan daemon.
+- MAD fc9717fc: the activation state is read by type, no "iPhone is not
+  Activated" alert.
+- CommCenter: needToLaunchSetUpeSIM answered NO; the SIM toolkit handler is
+  stubbed; the patched page is restored to RX after the write (the SIGBUS).
+- The joint job unlocks, touches the Wallet alert away, taps the Cellular row,
+  and opens About by URL; the plan dumps after 30 s, scrolls, and dumps About.
+- Use modem v5 (e44d1754) with this UI in the integration; v3 still hard-resets
+  the modem.
