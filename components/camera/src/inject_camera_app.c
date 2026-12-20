@@ -313,14 +313,94 @@ set_contents(id self, SEL sel, id contents)
 	original_set_contents(self, sel, contents);
 }
 
-static void (*original_attach)(id, SEL, id);
+static void (*original_attach)(id, SEL, void *);
 
 static void
-attach_to_fig(id self, SEL sel, id session)
+attach_to_fig(id self, SEL sel, void *session)
 {
-	say("hakios: Camera: preview layer %s -attachToFigCaptureSession: %s\n", object_getClassName(self),
-	    object_getClassName(session));
+	say("hakios: Camera: preview layer %s -attachToFigCaptureSession: %p\n", object_getClassName(self), session);
 	original_attach(self, sel, session);
+}
+
+/* the session's connections, and what each is */
+static void
+say_session_connections(const char *what, id session)
+{
+	id connections;
+	long count;
+
+	if (session == nil) {
+		return;
+	}
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(session, sel_registerName("respondsToSelector:"),
+	    sel_registerName("connections"))) {
+		say("hakios: Camera: %s: %s has no connections\n", what, object_getClassName(session));
+		return;
+	}
+	connections = ((id (*)(id, SEL))objc_msgSend)(session, sel_registerName("connections"));
+	count = connections != nil ? ((long (*)(id, SEL))objc_msgSend)(connections, sel_registerName("count")) : 0;
+	say("hakios: Camera: %s: %ld connection(s)\n", what, count);
+	for (long i = 0; i < count && i < 8; i++) {
+		id connection = ((id (*)(id, SEL, long))objc_msgSend)(connections, sel_registerName("objectAtIndex:"), i);
+
+		say("hakios: Camera:   %s\n", desc_of(connection));
+	}
+}
+
+static void (*original_add_input)(id, SEL, id);
+static void (*original_add_connection)(id, SEL, id);
+
+static void
+add_input(id self, SEL sel, id input)
+{
+	original_add_input(self, sel, input);
+	say("hakios: Camera: -addInput: %s\n", object_getClassName(input));
+	say_session_connections("after addInput", self);
+}
+
+static void
+add_connection(id self, SEL sel, id connection)
+{
+	say("hakios: Camera: -addConnection: %s\n", desc_of(connection));
+	original_add_connection(self, sel, connection);
+	say_session_connections("after addConnection", self);
+}
+
+/* the layer's image queue, when the session gives it one: the slot and the queue are what fills its contents */
+typedef struct { double width, height; } layer_size;
+static void (*original_did_update)(id, SEL, unsigned, id, double, layer_size);
+
+static void
+did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, layer_size size)
+{
+	say("hakios: Camera: preview layer %s didUpdate: slot %u, image queue %s (%p), rotation %.0f, size %gx%g\n",
+	    object_getClassName(self), slot, object_getClassName(image_queue), image_queue, rotation, size.width, size.height);
+	original_did_update(self, sel, slot, image_queue, rotation, size);
+}
+
+static BOOL (*original_preview_add_connection)(id, SEL, id, id *);
+
+static BOOL
+preview_add_connection(id self, SEL sel, id connection, id *error)
+{
+	BOOL added = original_preview_add_connection(self, sel, connection, error);
+
+	say("hakios: Camera: preview layer -addConnection: %s: %d, error %s\n", desc_of(connection), (int)added,
+	    error != NULL && *error != NULL ? desc_of(*error) : "none");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("session"))) {
+		say_session_connections("after the preview layer's addConnection",
+		    ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("session")));
+	}
+	return added;
+}
+
+static void (*original_set_vpl)(id, SEL, id);
+
+static void
+set_vpl(id self, SEL sel, id layer)
+{
+	say("hakios: Camera: AVCaptureConnection -setVideoPreviewLayer: %s\n", object_getClassName(layer));
+	original_set_vpl(self, sel, layer);
 }
 
 static void (*original_set_session)(id, SEL, id);
@@ -328,11 +408,30 @@ static void (*original_set_session)(id, SEL, id);
 static void
 set_session(id self, SEL sel, id session)
 {
+	static bool told;
+
 	say("hakios: Camera: preview layer %s -setSession: %s\n", object_getClassName(self), object_getClassName(session));
 	original_set_session(self, sel, session);
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("connection"))) {
 		say("hakios: Camera:   its connection: %s\n", desc_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("connection"))));
 	}
+	if (!told) {
+		Class cls = object_getClass(self);
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(cls, &count);
+
+		told = true;
+		say("hakios: Camera: %s, %u method(s); the ones of a connection, a session or contents:\n", class_getName(cls), count);
+		for (unsigned i = 0; i < count; i++) {
+			const char *name = sel_getName(method_getName(methods[i]));
+
+			if (strstr(name, "onnection") != NULL || strstr(name, "ession") != NULL || strstr(name, "ontents") != NULL) {
+				say("hakios: Camera:   -%s type %s\n", name, method_getTypeEncoding(methods[i]));
+			}
+		}
+		free(methods);
+	}
+	say_session_connections("after setSession", session);
 }
 
 static void
@@ -417,13 +516,36 @@ hook_layout(void)
 		} else {
 			say("hakios: Camera: no CALayer -setContents: of type v@:@ (%s)\n", m != NULL ? method_getTypeEncoding(m) : "none");
 		}
+		c = objc_getClass("AVSpatialOverCaptureVideoPreviewLayer");
+		if (c == Nil) {
+			c = objc_getClass("AVCaptureVideoPreviewLayer");
+		}
+		m = c != Nil ? class_getInstanceMethod(c,
+		    sel_registerName("didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size:")) : NULL;
+		if (m != NULL && types_are(m, "v@:I@d{}")) {
+			original_did_update = (void (*)(id, SEL, unsigned, id, double, layer_size))method_setImplementation(m,
+			    (IMP)did_update);
+			say("hakios: %s -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: of type v@:I@d{} (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("addConnection:error:")) : NULL;
+		if (m != NULL && types_are(m, "B@:@@")) {
+			original_preview_add_connection = (BOOL (*)(id, SEL, id, id *))method_setImplementation(m,
+			    (IMP)preview_add_connection);
+			say("hakios: Camera: %s -addConnection:error: hooked\n", class_getName(c));
+		} else {
+			say("hakios: Camera: no -addConnection:error: of type B@:@@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
 		c = objc_getClass("AVCaptureVideoPreviewLayer");
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("attachToFigCaptureSession:")) : NULL;
-		if (m != NULL && types_are(m, "v@:@")) {
-			original_attach = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)attach_to_fig);
+		if (m != NULL && types_are(m, "v@:^{}")) {
+			original_attach = (void (*)(id, SEL, void *))method_setImplementation(m, (IMP)attach_to_fig);
 			say("hakios: Camera: AVCaptureVideoPreviewLayer -attachToFigCaptureSession: hooked\n");
 		} else {
-			say("hakios: Camera: no AVCaptureVideoPreviewLayer -attachToFigCaptureSession: of type v@:@ (%s)\n",
+			say("hakios: Camera: no AVCaptureVideoPreviewLayer -attachToFigCaptureSession: of type v@:^{} (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("setSession:")) : NULL;
@@ -538,6 +660,7 @@ session_start(id self, SEL sel)
 	original_session_start(self, sel);
 	say("hakios: Camera: AVCaptureSession -startRunning returned (running %d, application state %d)\n",
 	    (int)((BOOL (*)(id, SEL))objc_msgSend)(self, sel_registerName("isRunning")), application_state());
+	say_session_connections("after startRunning", self);
 }
 
 static void
@@ -619,6 +742,8 @@ hook_session(void)
 		{ "_errorForFigCaptureSessionNotificationPayloadErrorStatus:userInfo:", "@@:i@", (IMP)error_for_status,
 		    (IMP *)&original_error_for_status },
 		{ "_postRuntimeError:", "v@:@", (IMP)post_runtime_error, (IMP *)&original_post_runtime_error },
+		{ "addInput:", "v@:@", (IMP)add_input, (IMP *)&original_add_input },
+		{ "addConnection:", "v@:@", (IMP)add_connection, (IMP *)&original_add_connection },
 		{ "canAddOutput:", "B@:@", (IMP)can_add_output, (IMP *)&original_can_add_output },
 		{ "addOutput:", "v@:@", (IMP)add_output, (IMP *)&original_add_output },
 		{ "addOutputWithNoConnections:", "v@:@", (IMP)add_output_no_connections, (IMP *)&original_add_output_no_connections },
