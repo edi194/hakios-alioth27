@@ -3459,10 +3459,14 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   if (bb_wds_wedged_at == 0) {
     for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
       if (bb_pdp_clients[i].stop_pending && bb_now_ms() - bb_wds_stop_at[i] >= BB_WDS_STOP_MS) {
-        bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
-        BB_LOG("WDS wedged: the Stop of port 0x%x has no answer in %u ms; the modem is restarted in %u ms\n",
-               CBQ_PORT_BASE + i, BB_WDS_STOP_MS, BB_WDS_WEDGE_MS);
-        mdm_milestone("WDS Stop wedge, port 0x%x", CBQ_PORT_BASE + i);
+        // Not a modem restart any more: the cycle that got here had activation and registration, and the
+        // restart threw them away. The host is answered (the Stop's own txn) and the client let go; a link
+        // that is really gone is caught by the MHI poll separately.
+        BB_LOG("WDS Stop of port 0x%x still unanswered after %u ms: answered here, the modem is left running\n",
+               CBQ_PORT_BASE + i, BB_WDS_STOP_MS);
+        mdm_milestone("WDS Stop unanswered %u ms, no restart", BB_WDS_STOP_MS);
+        bb_answer_error(0, CBD_SVC_WDS, bb_qmux.client[i].cid, bb_pdp_clients[i].stop_txn, CBP_STOP, 0x0fu, "X55 silent");
+        bb_pdp_clients[i].stop_pending = 0;
         break;
       }
     }
@@ -3538,11 +3542,10 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
            late.txn, late.cid, late.logical_port);
     if (cbq_client_find(&bb_qmux, late.channel, late.service, late.cid) == (int)(late.logical_port - CBQ_PORT_BASE))
       bb_answer_error(late.channel, late.service, late.cid, late.txn, late.message, UBP_ERR_INTERNAL, "X55 silent");
-    // A Stop that is never answered is the wedge: a Start can be slow (attach), a Stop cannot.
-    if (late.service == CBD_SVC_WDS && late.message == CBP_STOP && bb_wds_wedged_at == 0) {
-      bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
-      BB_LOG("WDS wedged: no answer to the Stop txn %u cid %u; the modem is restarted in %u ms\n", late.txn, late.cid,
-             BB_WDS_WEDGE_MS);
+    // A Stop that is never answered no longer restarts the modem: the cycles that reached activation and
+    // registration were thrown away by it. The host has its answer (above); a dead link is the MHI poll's.
+    if (late.service == CBD_SVC_WDS && late.message == CBP_STOP) {
+      mdm_milestone("WDS Stop txn %u unanswered, no restart", late.txn);
     }
   }
   IOLockUnlock(bb_lock);
