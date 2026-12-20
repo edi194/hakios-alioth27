@@ -97,3 +97,32 @@ Phone (the main agent only): first the probe payload, then firmware, then a quie
 - The calibration files are not in the handoff firmware.
 - The protection firmware and coefficients are Cirrus's, not ours: private, never committed.
 - The MI2S half must be integrated from `audio-research` before the amplifier can be heard.
+
+## probe28: the protection firmware (2026-12-20)
+
+`cs35l41_fw=1` (with `cs35l41=1 sound=2`) ports the 16.5 driver's HALO path from
+`xiongnemo/hakios-alioth` (`devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.speaker.c`):
+
+- the HALO v3 `cs35l41-dsp1-spk-prot-revb2.wmfw` and the per-channel WMDR
+  `cs35l41-dsp1-spk-prot-revb2.bin` / `...-RCV-revb2.bin` are read from `/fw` of the root
+  (`root26-darwin.apfs` already carries them: no image change);
+- every memory region and coefficient record is validated against the DSP windows, written
+  in 60-byte bursts with readback, then the HALO core's bank geometry, restricted registers
+  and boot are set;
+- the HALO heartbeat, CSPL state and protection error word are read; for the K11A firmware
+  (version `0xd00`) the amplifier power is expected to read `0x3321`;
+- the protected output is started (analog mute, DAC from the protection DSP, `GLOBAL_EN`,
+  mailbox 2, -20 dB, unmuted), and the IRQ1 status words are cleared (W1C) with every mask
+  cleared before the tone.
+
+After the tone it reads `PWR_CTRL1/2`, `OUT_MUTE`, `VOL`, `AMP_GAIN_CTRL` (`0x6c04`),
+`DAC_SRC`, `PCM1`/`PCM2`, `ASP_CTRL`, `FS_MON0`, `SP_FORMAT`/`RX_WL`/`RX_SLOT`, the IRQ1
+status/raw/mask words, the HALO heartbeat and the CSPL error. The ASP is 16-bit RX at
+48 kHz, the RX slot as the 16.5 port has it (`0x40`: `0x100`, `0x41`: `0x1`). If the firmware
+path fails, the amplifiers are reset and the simple start of probe24-27 runs, so the tone
+and its diagnostics still happen.
+
+Built on 2026-12-20 through the build queue, not tested on the phone yet:
+`run27-speaker-savant-probe28.bin` sha256 `2087b427643f656200737b15591ed6ebcf6fa1d6dbda8dba4a6b004ba141e7d2`
+(kernel `aeda709a28d6ac04c17d0aa469e071ff8813ee88c03f166da63692d29a3d399f`); the command line is
+`adsp=1 sound=2 sound_secs=10 cs35l41=1 cs35l41_fw=1`.

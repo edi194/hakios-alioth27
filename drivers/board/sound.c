@@ -469,6 +469,13 @@ afe_on(void)
 		struct afe_i2s i2s = { 1, 16, 2, 1, 1, RATE, 0, 0 };
 
 		say("sound: the sound's MI2S port %#x (speaker { } sound-port), its bit clock %#x\n", PORT, CLOCK_MI2S_IBIT);
+		/* The routing as it is asked for: 0x1004 is the tertiary MI2S RX (a playback port), so the
+		 * AFE's port is an input of samples from the DSP; the interface is stereo, 16 bits a slot,
+		 * internal word select: two slots a frame, FL then FR. No TDM slot mask is used here. */
+		say("sound: MI2S routing: port %#x is the tertiary MI2S RX (playback to the amplifiers; ADM opens it in direction %u); "
+		    "bit clock id %#x at %u Hz; I2S %u bits, channel mode %u, stereo %u, WS source %u, %u Hz, format %u; "
+		    "two 16-bit slots a frame (FL, FR), no TDM slot mask\n", PORT, 1u /* ADM_PATH_PLAYBACK */, CLOCK_MI2S_IBIT,
+		    RATE * 16 * 2, i2s.bits, i2s.channel_mode, i2s.stereo, i2s.ws_source, i2s.rate, i2s.data_format);
 		announce("the DSP is asked for the MI2S interface, its bit clock and the port's start (AFE)");
 		if (!afe_port_param("the MI2S configuration: stereo 16-bit, internal WS, 48 kHz", AFE_MODULE_AUDIO_DEV_INTERFACE,
 		    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
@@ -929,7 +936,8 @@ stream_on(void)
 	copp_open = true;
 	copp = answer.words[1] & 0xffff;        /* (the upper half is reserved) */
 	route.copp[0] = (uint16_t)copp;
-	say("sound: the device path is open: COPP %u\n", copp);
+	say("sound: the device path is open: COPP %u; port %#x, direction %u (playback), %u channels of %u bits at %u Hz, "
+	    "channel map FL FR\n", copp, PORT, ADM_PATH_PLAYBACK, open.channels, open.bits, open.rate);
 	if (!command("the stream, opened for writing: 16-bit linear PCM, no processing", APR_SVC_ASM, STREAM_PORT,
 	    ASM_STREAM_CMD_OPEN_WRITE_V3, &write, sizeof(write), 0, NULL)) {
 		return false;

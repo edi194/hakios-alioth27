@@ -159,7 +159,17 @@ read32(uint8_t address, uint32_t reg, uint32_t *value)
 #define CS35L41_IRQ1_STATUS1     0x00010010u
 #define CS35L41_AMP_DIG_VOL_CTRL 0x00006000u
 #define CS35L41_AMP_OUT_MUTE    0x00002024u
+#define CS35L41_AMP_GAIN_CTRL   0x00006c04u
 #define CS35L41_PUP_DONE         0x01000000u
+/* the protection DSP's window, as the 16.5 port (xiongnemo's hakios-alioth) has it */
+#define CS35L41_HALO_BASE       0x02800000u
+#define CS35L41_DSP_BASE        0x02b80000u
+#define CS35L41_DSP_BOOT_CTRL   0x02bc1000u
+#define CS35L41_MBOX_CMD        0x00013020u
+#define CS35L41_MBOX_STATE      0x00013004u
+#define CS35L41_IRQ2_STATUS2    0x00010814u
+#define CS35L41_IRQ1_STATUS2    0x00010014u
+#define CS35L41_IRQ2_MASK2      0x00010914u
 
 /* one 32-bit register of one amplifier written (4 bytes of address, then 4 of data) */
 static bool
@@ -188,6 +198,516 @@ amp_update(uint8_t address, uint32_t reg, uint32_t mask, uint32_t value)
 	uint32_t old = 0;
 
 	return read32(address, reg, &old) && write32(address, reg, (old & ~mask) | (value & mask));
+}
+
+/* ---- the protection firmware (HALO v3 and WMDR), as the 16.5 port loads it --------------------- */
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+static uint32_t amp_halo_xm[2], amp_cspl_xm[2], amp_halo_fw_version[2];
+static bool amp_fw_loaded[2];
+
+static uint32_t
+amp_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint32_t
+amp_be32(const uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* A burst of 32-bit registers: the address, then 'length' bytes, written or read. */
+static bool
+amp_bytes(uint8_t address, uint32_t reg, uint8_t *values, uint32_t length, bool write)
+{
+	bool answered;
+
+	if (length == 0 || length > 60 || (length & 3) || (reg & 3) || !i2c_gpio_take(&bus)) {
+		return false;
+	}
+	i2c_gpio_start(&bus);
+	answered = i2c_gpio_write(&bus, (uint8_t)(address << 1));
+	for (int shift = 24; answered && shift >= 0; shift -= 8) {
+		answered = i2c_gpio_write(&bus, (uint8_t)(reg >> shift));
+	}
+	if (!write && answered) {
+		i2c_gpio_start(&bus);
+		answered = i2c_gpio_write(&bus, (uint8_t)(address << 1 | 1));
+	}
+	for (uint32_t i = 0; answered && i < length; i++) {
+		if (write) {
+			answered = i2c_gpio_write(&bus, values[i]);
+		} else {
+			values[i] = i2c_gpio_read(&bus, i + 1 < length);
+		}
+	}
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	return answered;
+}
+
+/* DSP memory, in chunks, every one read back before the next: what the 16.5 port does after its
+ * misframed reads; a chunk that does not read back as written is written again, twice at most. */
+static bool
+amp_memory(uint8_t address, uint32_t reg, const uint8_t *data, uint32_t length)
+{
+	uint8_t chunk[60], readback[60];
+
+	for (uint32_t done = 0; done < length;) {
+		uint32_t n = length - done;
+
+		if (n > sizeof(chunk)) {
+			n = sizeof(chunk);
+		}
+		memcpy(chunk, data + done, n);
+		for (unsigned attempt = 0;; attempt++) {
+			bool wrote, read;
+			uint32_t at = 0;
+
+			wrote = amp_bytes(address, reg + done, chunk, n, true);
+			read = wrote && amp_bytes(address, reg + done, readback, n, false);
+			if (read && memcmp(chunk, readback, n) == 0) {
+				break;
+			}
+			if (attempt < 2) {
+				continue;
+			}
+			while (read && at < n && chunk[at] == readback[at]) {
+				at++;
+			}
+			if (!wrote || !read) {
+				say("cs35l41: %#x: DSP memory at %#x: the %s was not answered\n", address, reg + done,
+				    wrote ? "read back" : "write");
+			} else {
+				say("cs35l41: %#x: DSP memory at %#x: byte %u read back %#x, written %#x\n", address,
+				    reg + done, at, readback[at], chunk[at]);
+			}
+			return false;
+		}
+		done += n;
+		wait_ms(1);
+	}
+	return true;
+}
+
+/* The memory windows of the DSP: no firmware record may address the amplifier's controls. */
+static bool
+amp_region(uint32_t type, uint32_t offset, uint32_t length, bool coeff, uint32_t *reg)
+{
+	uint32_t base, limit, scale;
+
+	switch (type) {
+	case 0x10: base = 0x03800000; limit = 0x4fec; scale = 5; break;
+	case 0x11: base = 0x02000000; limit = 0x2ff4; scale = 3; break;
+	case 0x12: base = 0x02c00000; limit = 0x17f4; scale = 3; break;
+	case 5:    base = 0x02800000; limit = 0x3ff8; scale = 4; break;
+	case 6:    base = 0x03400000; limit = 0x1ff8; scale = 4; break;
+	default: return false;
+	}
+	uint64_t at = (uint64_t)offset * scale;
+
+	if (type == 0x11 || type == 0x12) {
+		at &= ~3ull;
+	}
+	if ((type == 0x10 && length % 20) || ((type == 0x11 || type == 0x12) && length % 12)) {
+		return false;
+	}
+	if (coeff) {
+		at = offset;           /* WMDR's offset is already in bytes */
+	}
+	if ((at & 3) || (length & 3) || length == 0 || at > limit || length > limit - at) {
+		return false;
+	}
+	*reg = base + (uint32_t)at;
+	return true;
+}
+
+struct amp_algorithm { uint32_t id, xm, ym; };
+
+/* The Rev B2 errata sequence and the boost limits the 16.5 port's board set-up writes (its OTP
+ * trims are not ported yet): Xiaomi's Cirrus driver has the patch, and the limits are from the
+ * UMI device tree (1 uH, 15 uF, 4000 mA peak). */
+static bool
+amp_board_setup(uint8_t address)
+{
+	static const struct { uint32_t reg, value; } patch[] = {
+		{ 0x00000040, 0x5555 }, { 0x00000040, 0xaaaa }, { 0x00004100, 0 }, { 0x00004310, 0 },
+		{ 0x00004400, 0 }, { 0x0000381c, 0x51 }, { 0x02bc20e0, 0 }, { 0x02bc2020, 0 },
+		{ 0x00004854, 0x01010000 }, { 0x00000040, 0xcccc }, { 0x00000040, 0x3333 },
+	};
+
+	for (unsigned i = 0; i < sizeof(patch) / sizeof(patch[0]); i++) {
+		if (!write32(address, patch[i].reg, patch[i].value)) {
+			return false;
+		}
+	}
+	return amp_update(address, 0x00003810, 0xffff, 0x2424) &&
+	    amp_update(address, 0x00003814, 0xff03, 0x7500) &&
+	    amp_update(address, 0x00003808, 0x7f, 0x40) &&
+	    amp_update(address, 0x0000201c, 0x1000, 0x1000) &&
+	    write32(address, 0x00006404, 0x0200530e);
+}
+
+/* The HALO firmware and the WMDR tuning of one amplifier into its DSP memory: every region
+ * validated first, then written and read back, then the tuning; the core is left stopped. */
+static bool
+amp_preload(unsigned which)
+{
+	uint8_t address = hakios_board()->cs35l41.address[which];
+	uint64_t size = 0, coeff_size = 0;
+	const uint8_t *fw = NULL, *coeff;
+	const char *coeff_name = which == 0 ? "cs35l41-dsp1-spk-prot-RCV-revb2.bin" : "cs35l41-dsp1-spk-prot-revb2.bin";
+
+	for (unsigned retry = 0; retry < 10 && fw == NULL; retry++) {
+		fw = hakios_image_file("fw", "cs35l41-dsp1-spk-prot-revb2.wmfw", &size, NULL);
+		if (fw == NULL) {
+			wait_ms(100);
+		}
+	}
+	coeff = hakios_image_file("fw", coeff_name, &coeff_size, NULL);
+	if (!fw || size < 40 || size > 128 * 1024 || memcmp(fw, "WMFW", 4) || amp_le32(fw + 4) != 40 ||
+	    fw[10] != 4 || fw[11] != 3 || !coeff || coeff_size < 16 || coeff_size > 64 * 1024 ||
+	    memcmp(coeff, "WMDR", 4) || amp_le32(coeff + 4) != 16 || coeff[11] != 1) {
+		say("cs35l41: %#x: missing or unsupported HALO v3 / WMDR v1 firmware\n", address);
+		return false;
+	}
+	/* Validate the whole WMFW before touching the chip. */
+	unsigned regions = 0;
+
+	for (uint64_t p = 40; p < size;) {
+		if (size - p < 8) {
+			return false;
+		}
+		uint32_t hdr = amp_le32(fw + p), length = amp_le32(fw + p + 4), reg;
+		uint32_t type = hdr >> 24;
+
+		if (length > size - p - 8) {
+			return false;
+		}
+		if (type == 0xf2 || type == 0xfe || type == 0xff) {
+			/* control descriptions and text, never register writes */
+		} else if (!amp_region(type, hdr & 0xffffff, length, false, &reg)) {
+			say("cs35l41: %#x: invalid firmware memory record type %#x offset %#x length %u\n", address, type,
+			    hdr & 0xffffff, length);
+			return false;
+		} else {
+			regions++;
+		}
+		p += 8 + length;
+	}
+	uint32_t value;
+
+	if (!regions || !read32(address, 0x0001001cu, &value) || !(value & 2) ||
+	    !read32(address, 0x00010018u, &value) || (value & 0x80000000u) ||
+	    !read32(address, CS35L41_PWR_CTRL1, &value) || (value & 1u) ||
+	    !write32(address, CS35L41_DSP_BOOT_CTRL, 0) || !read32(address, CS35L41_DSP_BOOT_CTRL, &value) ||
+	    value != 0) {
+		say("cs35l41: %#x: the OTP, core or power state is not what a firmware load needs\n", address);
+		return false;
+	}
+	say("cs35l41: %#x: loading %u HALO memory regions, with full readback\n", address, regions);
+	for (uint64_t p = 40; p < size;) {
+		uint32_t hdr = amp_le32(fw + p), length = amp_le32(fw + p + 4), reg;
+
+		if (amp_region(hdr >> 24, hdr & 0xffffff, length, false, &reg)) {
+			if (!amp_memory(address, reg, fw + p + 8, length)) {
+				return false;
+			}
+			say("cs35l41: %#x: verified %u firmware bytes at %#x\n", address, length, reg);
+		}
+		p += 8 + length;
+	}
+	uint8_t header[40];
+
+	if (!amp_bytes(address, CS35L41_HALO_BASE, header, sizeof(header), false)) {
+		return false;
+	}
+	uint32_t algorithms = amp_be32(header + 36), fw_id = amp_be32(header + 12);
+	struct amp_algorithm alg[17];
+
+	if ((amp_be32(header + 4) >> 16) != 3 || algorithms > 16) {
+		say("cs35l41: %#x: unexpected HALO algorithm header (block %#x, count %u)\n", address,
+		    amp_be32(header + 4), algorithms);
+		return false;
+	}
+	alg[0] = (struct amp_algorithm){ fw_id, amp_be32(header + 20), amp_be32(header + 28) };
+	for (uint32_t i = 0; i < algorithms; i++) {
+		uint8_t entry[24];
+
+		if (!amp_bytes(address, CS35L41_HALO_BASE + 0x28 + i * 24, entry, sizeof(entry), false)) {
+			return false;
+		}
+		alg[i + 1] = (struct amp_algorithm){ amp_be32(entry), amp_be32(entry + 8), amp_be32(entry + 16) };
+	}
+	for (uint32_t i = 0; i <= algorithms; i++) {
+		if (alg[i].xm > 4082 || alg[i].ym > 2046) {
+			return false;
+		}
+	}
+	amp_halo_xm[which] = CS35L41_HALO_BASE + 4 * alg[0].xm;
+	amp_halo_fw_version[which] = amp_be32(header + 16);
+	for (uint32_t i = 1; i <= algorithms; i++) {
+		if (alg[i].id == 0xcd) {
+			amp_cspl_xm[which] = CS35L41_HALO_BASE + 4 * alg[i].xm;
+		}
+	}
+	say("cs35l41: %#x: HALO firmware %#x version %#x, %u algorithms\n", address, fw_id,
+	    amp_halo_fw_version[which], algorithms);
+	/* Two passes: every coefficient record is validated before any tuning is applied. */
+	for (unsigned pass = 0; pass < 2; pass++) {
+		for (uint64_t p = 16; p < coeff_size;) {
+			uint32_t reg = 0;
+
+			if (coeff_size - p < 20) {
+				return false;
+			}
+			uint32_t offset = coeff[p] | (uint32_t)coeff[p + 1] << 8;
+			uint32_t type = coeff[p + 2] | (uint32_t)coeff[p + 3] << 8;
+			uint32_t id = amp_le32(coeff + p + 4), length = amp_le32(coeff + p + 16);
+
+			if (length > coeff_size - p - 20) {
+				return false;
+			}
+			if (type != 0xfc00 && type != 0xfe00 && type != 0xff00) {
+				uint32_t a;
+
+				for (a = 0; a <= algorithms && alg[a].id != id; a++) {
+				}
+				if (a > algorithms) {
+					say("cs35l41: %#x: coefficient algorithm %#x missing\n", address, id);
+					return false;
+				}
+				uint32_t base = type == 5 || type == 0x11 ? alg[a].xm : alg[a].ym;
+				uint64_t at = (uint64_t)base * (type == 5 || type == 6 ? 4 : 3);
+
+				if (type == 0x11 || type == 0x12) {
+					at &= ~3ull;
+				}
+				at += offset;
+				if (at > 0xffffffffu || !amp_region(type, (uint32_t)at, length, true, &reg)) {
+					return false;
+				}
+				if (pass) {
+					if (!amp_memory(address, reg, coeff + p + 20, length)) {
+						return false;
+					}
+					say("cs35l41: %#x: verified %u tuning bytes at %#x\n", address, length, reg);
+				}
+			}
+			p = (p + 20 + length + 3) & ~3ull;
+			if (p > coeff_size) {
+				return false;
+			}
+		}
+	}
+	say("cs35l41: %#x: the protection firmware and %s are in DSP memory; the core is stopped\n", address, coeff_name);
+	return true;
+}
+
+/* The HALO mailbox: the command written, its acknowledgement and the state it leaves. */
+static bool
+amp_mailbox(uint8_t address, uint32_t cmd, uint32_t expected)
+{
+	uint32_t status = 0;
+	bool ack = false;
+
+	if (!write32(address, CS35L41_IRQ2_STATUS2, 1u << 20) ||
+	    !write32(address, CS35L41_IRQ1_STATUS2, 1u << 21) ||
+	    !amp_update(address, CS35L41_IRQ2_MASK2, 1u << 20, 0) ||
+	    !write32(address, CS35L41_MBOX_CMD, cmd)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 30; i++) {
+		wait_ms(1);
+		if (!read32(address, CS35L41_IRQ1_STATUS2, &status)) {
+			break;
+		}
+		if (status & (1u << 21)) {
+			ack = true;
+			break;
+		}
+	}
+	(void)write32(address, CS35L41_IRQ1_STATUS2, 1u << 21);
+	(void)amp_update(address, CS35L41_IRQ2_MASK2, 1u << 20, 1u << 20);
+	if (!read32(address, CS35L41_MBOX_STATE, &status)) {
+		return false;
+	}
+	say("cs35l41: %#x HALO mailbox cmd %u: ack=%u state=%u (expected %u)\n", address, cmd, ack, status, expected);
+	return ack && status == expected;
+}
+
+/* The DSP started: the ASP configured for the running MI2S (16-bit RX, 48 kHz, PLL from SCLK at
+ * 1.536 MHz), the HALO core's bank geometry and boot, then the heartbeat and the protection
+ * error word read. GLOBAL_EN stays 0: the host owns it, and the firmware prepares AMP_EN. */
+static bool
+amp_dsp_boot(unsigned which)
+{
+	uint8_t address = hakios_board()->cs35l41.address[which];
+
+	if (!write32(address, CS35L41_AMP_DIG_VOL_CTRL, 0x2004) ||
+	    !amp_update(address, CS35L41_GLOBAL_CLK_CTRL, 0x1f, 3) ||
+	    !amp_update(address, CS35L41_SP_FORMAT, 0xff000755u, 0x10000200) ||
+	    !amp_update(address, CS35L41_SP_RX_WL, 0x3f, 16) ||
+	    !amp_update(address, CS35L41_SP_FRAME_RX_SLOT, 0x3f3f, which == 1 ? 1 : 0x100) ||
+	    !write32(address, 0x00004c40, 8) || !write32(address, 0x00004c44, 8) ||
+	    !amp_update(address, 0x00004800, 0x30000, 0x10000) ||
+	    !amp_update(address, CS35L41_PLL_CLK_CTRL, 0x800, 0x800) ||
+	    !amp_update(address, CS35L41_PLL_CLK_CTRL, 0x7e0, 0x1b << 5) ||
+	    !amp_update(address, CS35L41_PLL_CLK_CTRL, 0x10, 0) ||
+	    !amp_update(address, CS35L41_PLL_CLK_CTRL, 7, 0) ||
+	    !amp_update(address, CS35L41_PLL_CLK_CTRL, 0x800, 0) ||
+	    !amp_update(address, CS35L41_PLL_CLK_CTRL, 0x10010, 0x10010)) {
+		say("cs35l41: %#x: a register of the ASP or PLL set-up did not answer\n", address);
+		return false;
+	}
+	uint32_t xm_bank, ym_bank, xm_size, ym_size;
+
+	if (!read32(address, 0x025e0038, &xm_bank) || !read32(address, 0x025e003c, &ym_bank) ||
+	    !read32(address, 0x025e0010, &xm_size) || !read32(address, 0x025e0018, &ym_size) ||
+	    !xm_bank || !ym_bank || xm_size % xm_bank || ym_size % ym_bank ||
+	    xm_size / xm_bank == 0 || xm_size / xm_bank > 31 || ym_size / ym_bank == 0 || ym_size / ym_bank > 31) {
+		say("cs35l41: %#x: invalid HALO memory-bank geometry\n", address);
+		return false;
+	}
+	say("cs35l41: %#x HALO geometry: XM %u/%u, YM %u/%u\n", address, xm_size, xm_bank, ym_size, ym_bank);
+	for (unsigned i = 0; i < 8; i++) {
+		if (!amp_update(address, CS35L41_DSP_BASE + 0x80 + 8 * i, 0x1f, 1) ||
+		    !amp_update(address, CS35L41_DSP_BASE + 0x280 + 8 * i, 0x1f, 1)) {
+			return false;
+		}
+	}
+	/* Clear HALO stream arbitration before its firmware owns it. */
+	for (unsigned i = 0; i < 6; i++) {
+		for (unsigned j = 0; j < 3; j++) {
+			if (!write32(address, CS35L41_DSP_BASE + 0x45000 + 16 * i + 4 * j, 0)) {
+				return false;
+			}
+		}
+	}
+	for (unsigned i = 0; i < 8; i++) {
+		if (!write32(address, CS35L41_DSP_BASE + 0x45200 + 8 * i, 0xfc) ||
+		    !write32(address, CS35L41_DSP_BASE + 0x45400 + 8 * i, 0xfc) ||
+		    !write32(address, CS35L41_DSP_BASE + 0x45600 + 16 * i, 0xfc) ||
+		    !write32(address, CS35L41_DSP_BASE + 0x45604 + 16 * i, 0)) {
+			return false;
+		}
+	}
+	if (!write32(address, CS35L41_DSP_BASE + 0x46020, 0xffffff) ||
+	    !write32(address, CS35L41_DSP_BASE + 0x46008, 0) ||
+	    !write32(address, CS35L41_DSP_BASE + 0x43140, 0x5555) ||
+	    !write32(address, CS35L41_DSP_BASE + 0x43140, 0xaaaa) ||
+	    !write32(address, CS35L41_DSP_BASE + 0x43000, (1u << (xm_size / xm_bank)) - 1) ||
+	    !write32(address, CS35L41_DSP_BASE + 0x43004, (1u << (ym_size / ym_bank)) - 1)) {
+		return false;
+	}
+	static const uint32_t restricted[] = {
+		0x43008, 0x4300c, 0x43014, 0x43018, 0x4301c, 0x43020, 0x43024, 0x4302c,
+		0x43030, 0x43034, 0x43038, 0x4303c, 0x43044, 0x43048, 0x4304c, 0x43050, 0x43054, 0x4305c,
+	};
+	for (unsigned i = 0; i < sizeof(restricted) / sizeof(restricted[0]); i++) {
+		if (!write32(address, CS35L41_DSP_BASE + restricted[i], 0)) {
+			return false;
+		}
+	}
+	/* The speaker's resistance for the protection: no per-unit calibration file is in the image,
+	 * so the 16.5 port's fallback. (The OTP trims are not ported yet.) */
+	{
+		uint32_t xm = amp_cspl_xm[which], resistance = 8392;
+
+		if (!xm ||
+		    !amp_update(address, xm + 7 * 4, 0xffffff, resistance) ||
+		    !amp_update(address, xm + 9 * 4, 0xffffff, 1) ||
+		    !amp_update(address, xm + 10 * 4, 0xffffff, resistance + 1) ||
+		    !write32(address, 0x00004c50, 0x28) || !write32(address, 0x00004c54, 0x21) ||
+		    !write32(address, 0x00004c58, 0x3a) || !write32(address, 0x00004c5c, 0x3b)) {
+			return false;
+		}
+		say("cs35l41: %#x: protection calibration R=%u (fallback): no cal file in the image\n", address,
+		    resistance);
+	}
+	if (!write32(address, CS35L41_DSP_BASE + 0x43140, 0) || !write32(address, CS35L41_DSP_BOOT_CTRL, 1)) {
+		return false;
+	}
+	wait_ms(30);
+	uint32_t power, amp;
+
+	if (!read32(address, CS35L41_PWR_CTRL1, &power) || !read32(address, CS35L41_PWR_CTRL2, &amp)) {
+		return false;
+	}
+	say("cs35l41: %#x after HALO start: global power %#x, amplifier power %#x\n", address, power, amp);
+	if (power & 1u) {
+		return false;
+	}
+	uint32_t heartbeat1 = 0, heartbeat2 = 0, cspl_state = 0, cspl_error = 0;
+	uint32_t halo_xm = amp_halo_xm[which], cspl_xm = amp_cspl_xm[which];
+
+	if (!halo_xm || !cspl_xm || !read32(address, halo_xm + 4, &heartbeat1)) {
+		return false;
+	}
+	wait_ms(20);
+	if (!read32(address, halo_xm + 4, &heartbeat2) || !read32(address, cspl_xm + 8, &cspl_state) ||
+	    !read32(address, cspl_xm + 12, &cspl_error)) {
+		return false;
+	}
+	say("cs35l41: %#x HALO heartbeat %u -> %u; CSPL state %u, error %#x\n", address, heartbeat1, heartbeat2,
+	    cspl_state, cspl_error);
+	if (amp_halo_fw_version[which] == 0xd00) {
+		/* K11A firmware: no mailbox while GLOBAL_EN is 0; it brings the amplifier up itself */
+		bool ran = (amp & 0xffff) == 0x3321 && cspl_error == 0;
+
+		say("cs35l41: %#x K11A protection firmware %s (amplifier power %#x, CSPL error %#x); the mailbox is tried at start\n",
+		    address, ran ? "running" : "NOT PROVEN", amp, cspl_error);
+		return cspl_error == 0;         /* (start() proves the mailbox; a mismatch is said, not fatal) */
+	}
+	return amp_mailbox(address, 1, 1) && amp_mailbox(address, 2, 0);
+}
+
+/* The protected output started: the analog mute kept while power comes up, the DAC from the
+ * protection DSP, GLOBAL_EN and the mailbox, then -20 dB and the mute released. */
+static bool
+amp_fw_start(unsigned which)
+{
+	uint8_t address = hakios_board()->cs35l41.address[which];
+
+	if (!amp_update(address, CS35L41_AMP_OUT_MUTE, 0x10, 0x10) ||
+	    !write32(address, CS35L41_AMP_DIG_VOL_CTRL, 0x2004) ||
+	    !write32(address, CS35L41_DAC_PCM1_SRC, 0x32) ||         /* the DAC from the protection DSP */
+	    !amp_update(address, 0x00006c04, 0x3e0, 18u << 5) ||
+	    !amp_update(address, 0x0000201c, 0x100010, 0x100010) ||
+	    !write32(address, CS35L41_IRQ1_STATUS1, 0xffffffffu) ||
+	    !write32(address, 0x00000040, 0x5555) || !write32(address, 0x00000040, 0xaaaau) ||
+	    !write32(address, 0x00002084, 0x002f1aa0) ||
+	    !write32(address, 0x00000040, 0xccccu) || !write32(address, 0x00000040, 0x3333u) ||
+	    !amp_update(address, CS35L41_PWR_CTRL1, 1, 1)) {
+		say("cs35l41: %#x: a register of the output start did not answer\n", address);
+		return false;
+	}
+	wait_ms(2);
+	if (!amp_mailbox(address, 2, 0)) {
+		return false;
+	}
+	if (!amp_update(address, CS35L41_AMP_DIG_VOL_CTRL, 0x3fff, 0x8000) ||        /* 0 dB, HPF on (Linux's unmute) */
+	    !amp_update(address, CS35L41_AMP_OUT_MUTE, 0x10, 0)) {
+		return false;
+	}
+	say("cs35l41: %#x: the protected output started (GLOBAL_EN 1, mailbox 2, 0 dB, unmuted)\n", address);
+	return true;
+}
+
+/* Before the tone: the interrupt status words cleared and every mask cleared, so what is read
+ * after it is what the tone set. */
+static void
+amp_irq_prepare(uint8_t address)
+{
+	for (uint32_t reg = 0x00010010u; reg <= 0x0001001cu; reg += 4) {
+		(void)write32(address, reg, 0xffffffffu);
+	}
+	for (uint32_t reg = 0x00010110u; reg <= 0x0001011cu; reg += 4) {
+		(void)write32(address, reg, 0);
+	}
+	say("cs35l41: %#x: the IRQ1 status words cleared (W1C) and every mask cleared, before the tone\n", address);
 }
 
 /* The amplifier started, as mainline alioth has it working: I2S slave, 16-bit RX, 48 kHz, the PLL from
@@ -225,7 +745,7 @@ amp_start(uint8_t address)
 		uint32_t pwr1 = 0, pwr2 = 0, mute = 0, vol = 0, fmt = 0, pll = 0, dac = 0, irq = 0;
 
 		(void)write32(address, CS35L41_IRQ1_STATUS1, CS35L41_PUP_DONE);         /* cleared */
-		(void)write32(address, CS35L41_AMP_DIG_VOL_CTRL, 0x8000);               /* 0 dB, the chip's own default */
+		(void)write32(address, CS35L41_AMP_DIG_VOL_CTRL, 0x8000);               /* 0 dB, HPF on (Linux's unmute) */
 		(void)read32(address, CS35L41_PWR_CTRL1, &pwr1);
 		(void)read32(address, CS35L41_PWR_CTRL2, &pwr2);
 		(void)read32(address, CS35L41_AMP_OUT_MUTE, &mute);
@@ -261,6 +781,7 @@ hakios_cs35l41_after_tone(void)
 	for (unsigned i = 0; i < 2; i++) {
 		uint8_t address = board->cs35l41.address[i];
 		uint32_t s1 = 0, s2 = 0, s3 = 0, s4 = 0, mute = 0, vol = 0;
+		uint32_t pwr1 = 0, pwr2 = 0, gain = 0, dac = 0, pcm1 = 0, pcm2 = 0, asp = 0;
 
 		if (!read32(address, CS35L41_IRQ1_STATUS1, &s1)) {
 			say("cs35l41: after the tone, %#x does not answer\n", address);
@@ -271,15 +792,34 @@ hakios_cs35l41_after_tone(void)
 		(void)read32(address, 0x0001001cu, &s4);
 		(void)read32(address, CS35L41_AMP_OUT_MUTE, &mute);
 		(void)read32(address, CS35L41_AMP_DIG_VOL_CTRL, &vol);
-		say("cs35l41: after the tone, %#x: IRQ1 %#x %#x %#x %#x, OUT_MUTE %#x, VOL %#x\n", address, s1, s2, s3, s4, mute, vol);
+		(void)read32(address, CS35L41_PWR_CTRL1, &pwr1);
+		(void)read32(address, CS35L41_PWR_CTRL2, &pwr2);
+		(void)read32(address, CS35L41_AMP_GAIN_CTRL, &gain);
+		(void)read32(address, CS35L41_DAC_PCM1_SRC, &dac);
+		(void)read32(address, 0x00004c40u, &pcm1);
+		(void)read32(address, 0x00004c44u, &pcm2);
+		(void)read32(address, 0x00004800u, &asp);
+		say("cs35l41: after the tone, %#x: IRQ1 %#x %#x %#x %#x, OUT_MUTE %#x, VOL %#x, PWR_CTRL1 %#x, PWR_CTRL2 %#x, AMP_GAIN %#x, DAC_SRC %#x, PCM1 %#x, PCM2 %#x, ASP_CTRL %#x\n",
+		    address, s1, s2, s3, s4, mute, vol, pwr1, pwr2, gain, dac, pcm1, pcm2, asp);
 		/* the frame sync monitor and the ASP configuration read back: did it see frames, and is it what we set? */
 		{
-			uint32_t fs_mon = 0, rx_wl = 0, rx_slot = 0;
+			uint32_t fs_mon = 0, rx_wl = 0, rx_slot = 0, sp_format = 0;
 
 			(void)read32(address, 0x00002d10u, &fs_mon);
 			(void)read32(address, CS35L41_SP_RX_WL, &rx_wl);
 			(void)read32(address, CS35L41_SP_FRAME_RX_SLOT, &rx_slot);
-			say("cs35l41: after the tone, %#x: FS_MON0 %#x, SP_RX_WL %#x, SP_FRAME_RX_SLOT %#x\n", address, fs_mon, rx_wl, rx_slot);
+			(void)read32(address, CS35L41_SP_FORMAT, &sp_format);
+			say("cs35l41: after the tone, %#x: FS_MON0 %#x, SP_RX_WL %#x, SP_FRAME_RX_SLOT %#x, SP_FORMAT %#x\n",
+			    address, fs_mon, rx_wl, rx_slot, sp_format);
+		}
+		if (amp_fw_loaded[i] && amp_halo_xm[i] != 0 && amp_cspl_xm[i] != 0) {
+			uint32_t heartbeat = 0, cspl_state = 0, cspl_error = 0;
+
+			(void)read32(address, amp_halo_xm[i] + 4, &heartbeat);
+			(void)read32(address, amp_cspl_xm[i] + 8, &cspl_state);
+			(void)read32(address, amp_cspl_xm[i] + 12, &cspl_error);
+			say("cs35l41: after the tone, %#x: HALO heartbeat %u, CSPL state %u, protection error %#x\n",
+			    address, heartbeat, cspl_state, cspl_error);
 		}
 		/* the raw words and the masks: a status bit whose mask bit is 0 is no error of the driver's */
 		{
@@ -1036,9 +1576,39 @@ hakios_cs35l41_probe(void)
 	interrupts_look();             /* the interrupt pins as the tree wires them, before the bus is tried */
 	i2c_trace(board->cs35l41.address[0]);
 	i2c_trace(board->cs35l41.address[1]);
-	/* the amplifiers started (the bit clock runs): the tone that sound=2 plays comes after this */
-	(void)amp_start(board->cs35l41.address[0]);
-	(void)amp_start(board->cs35l41.address[1]);
+	/* The amplifiers started (the bit clock runs): the tone that sound=2 plays comes after this.
+	 * With cs35l41_fw=1 the 16.5 port's way is taken first: the HALO protection firmware and its
+	 * WMDR tuning loaded, the DSP booted, then the protected output. A failure of it falls back to
+	 * the simple start, after a reset, so the tone and its diagnostics still run. */
+	{
+		uint32_t fw = 0;
+		bool use_fw = PE_parse_boot_argn("cs35l41_fw", &fw, sizeof(fw)) && fw != 0;
+		bool fw_ok = use_fw;
+
+		if (use_fw) {
+			for (unsigned i = 0; i < 2 && fw_ok; i++) {
+				fw_ok = amp_board_setup(board->cs35l41.address[i]) && amp_preload(i) && amp_dsp_boot(i);
+			}
+			for (unsigned i = 0; i < 2 && fw_ok; i++) {
+				fw_ok = amp_fw_start(i);
+			}
+			if (fw_ok) {
+				for (unsigned i = 0; i < 2; i++) {
+					amp_fw_loaded[i] = true;
+					amp_irq_prepare(board->cs35l41.address[i]);
+				}
+				say("cs35l41: the protection firmware of both amplifiers runs; the tone comes after this\n");
+			} else {
+				say("cs35l41: the firmware path did not finish: a reset, then the simple start\n");
+				reset_release();
+				wait_ms(100);
+			}
+		}
+		if (!fw_ok) {
+			(void)amp_start(board->cs35l41.address[0]);
+			(void)amp_start(board->cs35l41.address[1]);
+		}
+	}
 	{
 		/* The pins' roles are the board's word (sda 119, scl 120): the SE3 group names them in no order, so
 		 * the other way round is tried too, as is a slower clock for the bus's rise time. */
