@@ -275,3 +275,29 @@ opened the page. 0 CommCenter/MAD crashes (PID 41), phase 2 4000 ms after phase
   and opens About by URL; the plan dumps after 30 s, scrolls, and dumps About.
 - Use modem v5 (e44d1754) with this UI in the integration; v3 still hard-resets
   the modem.
+
+## 2026-12-20: the long integration plan (ui-plan-cellular4)
+
+The integration smoke (v16/v20, ui_plan=ui-plan-cellular3) showed Bluetooth and a
+Cellular Data usage page: rc.jobs.modem-ui-cellular2 tapped Don't Allow and the
+Cellular row blindly, so when the Wallet alert was absent those taps navigated
+into other rows. ui-plan-cellular4 and rc.jobs.ui-cellular4 fix that: the job
+only unlocks and opens Preferences, with no blind taps; the plan goes back to the
+Settings root, opens Cellular by its label, scrolls once, returns to the top, and
+dumps again every 60 s.
+
+run27-ui-savant-cellular4.bin is built: 39ac6028ad84daa94275dc7883615e0623b236a5e216458a122fb1d33ac3e659
+(59 531 848 B), root root26-ui-savant-cellular4.apfs
+756dbee28da29ea40a6078b60c80b1db4f2e6d1daaccc8b636b20db67d970dc6, kernel
+kernel-ui-savant-cellular4.bin
+fe2b67d4a34ab2b4a58eff8096de4920023d925278e1ee8b3c23672c5ea41057. It is the
+ui-savant payload with the integration cmdline (dualsim=1, mdm_cc=1,
+ui_stub_cpd=0, ui_force_dualsim=1, main_prof=100000,
+oslog=Preferences,CommCenter,CommCenterMobileHelper, ui_plan=ui-plan-cellular4).
+The kernel is ui-savant's, not the integration kernel, so modem v6 is not in it;
+the integration will combine the UI with its modem.
+
+Test 290 s, screenshots 120/240/280. All three should show Settings -> Cellular
+with Cellular Data Primary and the SIMs section (Primary +48 453 109 744,
+Secondary/Travel). The first dump may still be the Settings root; the late dumps
+are Cellular at the top.
