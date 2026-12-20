@@ -234,6 +234,9 @@ static volatile int mdm_link_state;
 /* 1 while the bring-up steps run (step_power .. step_cc), 0 while waiting for a restart request: an ABM
  * reset asked during a bring-up must not queue another restart. */
 static volatile uint32_t mdm_bringing_up;
+/* Restarts allowed per boot. Each is a full X55 bring-up, and the known cold-boot IP_HW0 fault uses one
+ * every boot; 4 was used up before the last MHI error of 2026-12-20, which then left the modem dead. */
+#define MDM_MAX_RESTARTS 6u
 static volatile uint32_t mdm_wake_seq, mdm_restart_req, mdm_restart_count;
 static uint32_t mdm_auto_restart_ms = 1000;    /* (mdm_auto_restart_ms=N overrides: 4000 was the old test value) */
 static uint32_t mdm_modem_node = 2;
@@ -3896,7 +3899,7 @@ umi_modem_bringing_up(void)
 int
 umi_modem_restart(void)
 {
-	if (!mdm_cc || umi_modem_state() != 2 || mdm_restart_count >= 4 || mdm_quiescing) {
+	if (!mdm_cc || umi_modem_state() != 2 || mdm_restart_count >= MDM_MAX_RESTARTS || mdm_quiescing) {
 		return 0;
 	}
 	__atomic_store_n(&mdm_restart_req, 1, __ATOMIC_RELEASE);
@@ -5515,11 +5518,13 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 			mdm_stop(false);
 		}
 		__atomic_store_n(&mdm_bringing_up, 0u, __ATOMIC_RELEASE);
-		if (!mdm_cc || mdm_quiescing || mdm_restart_count >= 4) {
+		if (!mdm_cc || mdm_quiescing || mdm_restart_count >= MDM_MAX_RESTARTS) {
+			say("mdm: cc: not restarting: mdm_cc %d, quiescing %d, restarts %u/%u\n", mdm_cc, mdm_quiescing,
+			    mdm_restart_count, MDM_MAX_RESTARTS);
 			break;
 		}
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
-		say("mdm: cc: waiting for restart request (restarts %u/4%s)\n", mdm_restart_count,
+		say("mdm: cc: waiting for restart request (restarts %u/%u%s)\n", mdm_restart_count, MDM_MAX_RESTARTS,
 		    mdm_auto_restart_ms ? ", auto-restart armed" : "");
 		uint32_t waited_ms = 0;
 		while (!mdm_quiescing && __atomic_load_n(&mdm_restart_req, __ATOMIC_ACQUIRE) == 0) {
