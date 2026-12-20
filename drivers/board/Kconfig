@@ -302,6 +302,14 @@ config HAPTIC
 	help
 	  The haptic driver chip on I2C (Awinic AW86927 or AW8697) and the motor Darwin plays (board/haptic.c, haptic=).
 
+config CHARGING_PROBE
+	bool "The charger's parts on I2C, looked at"
+	default y
+	select QCOM_TLMM
+	help
+	  A read-only look at the charge pump (BQ2597x), the LN8282 and the wireless receiver on the
+	  charger's I2C bus (board/charging.c, chgprobe=). Nothing is written to them.
+
 config NFC_SN100U
 	bool "The NFC controller (NXP SN100U on I2C)"
 	default y

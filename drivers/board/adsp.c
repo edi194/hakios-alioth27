@@ -2376,6 +2376,16 @@ static struct {
 	uint32_t service, instance, node, port;
 	bool there;
 } qrtr_servers[64];
+/*
+ * What we offer on this DSP's router: the service registry's locator (service 64), which the DSP's
+ * protection domains ask where a service is (servreg_start below).  The modem's router has the same
+ * (board/mpss.c, from the phone's *.jsn).
+ */
+static struct {
+	uint32_t service, instance, port;       /* port 0: not offered */
+} qrtr_our_servers[2];
+static void qrtr_announce(uint32_t node, unsigned server, bool end);
+static void qrtr_announce_all(uint32_t node);
 static uint32_t qrtr_peer, qrtr_in, qrtr_out, qrtr_hellos, qrtr_lookups;
 static uint32_t qrtr_hello_answered;    /* the opening of "IPCRTR" (its count) whose hello has been answered; 0: none */
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT;
@@ -2440,6 +2450,32 @@ qrtr_tell(uint32_t service, uint32_t instance, uint32_t node, uint32_t port, boo
 	}
 }
 
+/* Tell NODE of one of our servers (or, END, that there are no more): the name service's announcement. */
+static void
+qrtr_announce(uint32_t node, unsigned server, bool end)
+{
+	struct qrtr_control packet = { .command = QRTR_NEW_SERVER };
+
+	if (!end) {
+		packet.words[0] = qrtr_our_servers[server].service;
+		packet.words[1] = qrtr_our_servers[server].instance;
+		packet.words[2] = QRTR_US;
+		packet.words[3] = qrtr_our_servers[server].port;
+	}
+	qrtr_out_packet(QRTR_NEW_SERVER, QRTR_CONTROL, node, QRTR_CONTROL, &packet, sizeof(packet));
+}
+
+static void
+qrtr_announce_all(uint32_t node)
+{
+	for (unsigned i = 0; i < sizeof(qrtr_our_servers) / sizeof(qrtr_our_servers[0]); i++) {
+		if (qrtr_our_servers[i].port != 0) {
+			qrtr_announce(node, i, false);
+		}
+	}
+	qrtr_announce(node, 0, true);
+}
+
 static void
 qrtr_control(const struct qrtr_header *header, const struct qrtr_control *control)
 {
@@ -2464,6 +2500,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		qrtr_hello_answered = opening;
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
 		printf("adsp: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
+		qrtr_announce_all(header->from_node);
 		break;
 	case QRTR_NEW_SERVER:
 		lck_mtx_lock(&qrtr_lock);
@@ -2508,13 +2545,24 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			}
 		}
 		break;
-	case QRTR_NEW_LOOKUP:
-		/* the DSP looks for a service of ours (a protection domain's locator, say): there are none */
+	case QRTR_NEW_LOOKUP: {
+		/* the DSP looks for a service: ours that match, then the empty "new server" that ends the answer */
+		unsigned matches = 0;
+
+		for (unsigned i = 0; i < sizeof(qrtr_our_servers) / sizeof(qrtr_our_servers[0]); i++) {
+			if (qrtr_our_servers[i].port != 0 && (control->words[0] == 0 || qrtr_our_servers[i].service == control->words[0]) &&
+			    (control->words[1] == 0 || qrtr_our_servers[i].instance == control->words[1])) {
+				qrtr_announce(header->from_node, i, false);
+				matches++;
+			}
+		}
+		qrtr_announce(header->from_node, 0, true);
 		if (qrtr_lookups++ < 16) {
-			tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: nobody here offers it\n", control->words[0],
-			    control->words[0], control->words[1]);
+			tell("adsp: qrtr: the DSP looks for service %u (%#x), instance %u: %u of ours\n", control->words[0],
+			    control->words[0], control->words[1], matches);
 		}
 		break;
+	}
 	default:
 		break;
 	}
@@ -2678,6 +2726,331 @@ qrtr_close(struct hakios_qrtr_port *port)
 }
 
 static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
+
+/* ---- the service registry's locator on this DSP's router ------------------------------------------- */
+
+/*
+ * The audio DSP's protection domains ask a locator (QMI service 64) where a service is: board/mpss.c is the
+ * modem's side of the same, and says how the answer is made.  Here it is for this DSP: its own domains are
+ * root_pd and audio_pd (fw/mdm/adspr.jsn and adspua.jsn, instance 74), and charger_pd, the protection domain the
+ * charger's PMIC GLINK service runs in (Android's pmic_glink looks it up as "msm/adsp/charger_pd", and another
+ * Xiaomi phone's device tree names it too); the battery manager, PMIC_RTR_ADSP_APPS, is the charger's own.
+ * adsp_servreg=1 offers the locator (the default: nothing offered, as before), and every request is said.
+ */
+#define SERVREG_SERVICE         64
+#define SERVREG_INSTANCE        0x101           /* version 1, instance 1 */
+#define SERVREG_GET_DOMAIN_LIST 0x21
+#define SERVREG_PFR             0x24
+#define SERVREG_QMI_REQUEST     0
+#define SERVREG_QMI_RESPONSE    2
+#define SERVREG_DOMAIN_INSTANCE 74              /* the audio DSP's QMI instance (adspr.jsn) */
+static const struct {
+	const char *service, *domain;
+} servreg_domains[] = {
+	/* fw/mdm/adspr.jsn: */
+	{ "tms/servreg", "msm/adsp/root_pd" },
+	{ "tms/pdr_enabled", "msm/adsp/root_pd" },
+	{ "tms/pddump_disabled", "msm/adsp/root_pd" },
+	/* fw/mdm/adspua.jsn: */
+	{ "tms/servreg", "msm/adsp/audio_pd" },
+	{ "avs/audio", "msm/adsp/audio_pd" },
+	/* the charger's (battmgr.jsn on Android; not on this root): */
+	{ "tms/servreg", "msm/adsp/charger_pd" },
+};
+static struct hakios_qrtr_port *servreg_port;
+
+static const uint8_t *
+servreg_tlv(const uint8_t *m, size_t length, uint8_t type, uint16_t *size)
+{
+	size_t at = 7;
+
+	while (at + 3 <= length) {
+		uint16_t len = (uint16_t)(m[at + 1] | m[at + 2] << 8);
+
+		if (at + 3 + len > length) {
+			return NULL;
+		}
+		if (m[at] == type) {
+			*size = len;
+			return m + at + 3;
+		}
+		at += 3 + len;
+	}
+	return NULL;
+}
+
+/*
+ * The PDR client: a listener for the charger's protection domain.  The DSP's servreg notifier (service 66,
+ * QMI_SERVICE_ID_SERVREG_NOTIF, the domain's instance 74) starts a PD when somebody registers interest in it;
+ * Linux's pdr_interface.c does exactly this for pmic_glink (pdr_add_lookup("tms/servreg",
+ * "msm/adsp/charger_pd")), and the charger PD is what makes its PMIC GLINK channel, PMIC_RTR_ADSP_APPS.
+ */
+#define SERVREG_NOTIF_SERVICE    66
+#define SERVREG_REGISTER_LISTENER 0x20
+#define SERVREG_STATE_UPDATED   0x22
+#define SERVREG_SET_ACK         0x23
+static const char *const servreg_paths[] = { "msm/adsp/root_pd", "msm/adsp/charger_pd" };
+static bool servreg_path_sent[2];
+static int servreg_pdr_state = -1;
+
+static unsigned
+servreg_put_tlv(uint8_t *at, uint8_t type, const void *value, uint16_t length)
+{
+	at[0] = type;
+	at[1] = (uint8_t)length;
+	at[2] = (uint8_t)(length >> 8);
+	if (length != 0 && value != NULL) {
+		memcpy(at + 3, value, length);
+	}
+	return 3u + length;
+}
+
+/* A QMI message to NODE:PORT: the 7-byte header, then TLVS. The transaction sent, or -1 if not sent. */
+static int
+servreg_send(uint32_t node, uint32_t port, uint8_t message, const void *tlvs, unsigned length)
+{
+	uint8_t packet[160];
+	static uint16_t transaction = 1;
+	uint16_t sent = transaction;
+
+	if (7 + length > sizeof(packet)) {
+		return -1;
+	}
+	bzero(packet, 7);
+	packet[0] = 0;                          /* a request */
+	packet[1] = (uint8_t)sent;
+	packet[2] = (uint8_t)(sent >> 8);
+	transaction++;
+	packet[3] = message;
+	packet[5] = (uint8_t)length;
+	packet[6] = (uint8_t)(length >> 8);
+	memcpy(packet + 7, tlvs, length);
+	return qrtr_send(servreg_port, node, port, packet, 7 + length) == 0 ? (int)sent : -1;
+}
+
+/*
+ * An answer or an indication from the notifier: the listener's answer (result 0x02, the state 0x10), or a state
+ * change (0x22: the state 0x01, the service's path 0x02, its transaction 0x03) which is answered with SET_ACK
+ * (0x23: the path 0x01, the transaction 0x02), as Linux's pdr_interface.c does.
+ */
+static void
+servreg_notifier_input(uint32_t node, uint32_t port, const uint8_t *m, size_t length)
+{
+	uint16_t message = (uint16_t)(m[3] | m[4] << 8), size = 0, transaction = (uint16_t)(m[1] | m[2] << 8);
+	const uint8_t *value;
+	static unsigned said;
+
+	if (said++ < 24) {
+		tell("adsp: servreg: < type %u, message %#x, transaction %u, %u bytes\n", m[0], message, transaction,
+		    (unsigned)length);
+	}
+	if (message == SERVREG_REGISTER_LISTENER) {
+		value = servreg_tlv(m, length, 0x02, &size);
+		if (value != NULL && size >= 4) {
+			tell("adsp: servreg: the notifier's answer to transaction %u: result %u, error %u\n", transaction,
+			    value[0] | value[1] << 8, value[2] | value[3] << 8);
+		}
+		value = servreg_tlv(m, length, 0x10, &size);
+		if (value != NULL && size >= 4) {
+			servreg_pdr_state = (int)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+			tell("adsp: servreg: the PD of transaction %u has state %#x (up: %s)\n", transaction,
+			    (unsigned)servreg_pdr_state, servreg_pdr_state == 0x1fffffff ? "yes" : "not yet");
+		}
+	} else if (message == SERVREG_STATE_UPDATED) {
+		uint8_t ack[96];
+		unsigned at = 0;
+		uint16_t transaction = 0;
+
+		value = servreg_tlv(m, length, 0x01, &size);
+		if (value != NULL && size >= 4) {
+			servreg_pdr_state = (int)(value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24);
+		}
+		value = servreg_tlv(m, length, 0x02, &size);
+		at += servreg_put_tlv(ack + at, 0x01, value, size);
+		value = servreg_tlv(m, length, 0x03, &size);
+		if (value != NULL && size >= 2) {
+			transaction = (uint16_t)(value[0] | value[1] << 8);
+		}
+		at += servreg_put_tlv(ack + at, 0x02, &transaction, sizeof(transaction));
+		tell("adsp: servreg: the charger PD is now %#x; the indication acknowledged\n", (unsigned)servreg_pdr_state);
+		(void)servreg_send(node, port, SERVREG_SET_ACK, ack, at);
+	} else {
+		tell("adsp: servreg: an answer from the notifier this does not know (%#x)\n", message);
+	}
+}
+
+/* A question to the locator, answered. From the link's thread. */
+static void
+servreg_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data, *value;
+	uint8_t answer[512];
+	uint16_t message, size = 0;
+	unsigned at = 7 + 7, found = 0;
+	char wanted[64] = "";
+
+	if (length < 7) {
+		return;
+	}
+	if (m[0] != SERVREG_QMI_REQUEST) {      /* an answer (2) or an indication (4) from the notifier */
+		servreg_notifier_input(node, port, m, length);
+		return;
+	}
+	message = (uint16_t)(m[3] | m[4] << 8);
+	bzero(answer, sizeof(answer));
+	answer[0] = SERVREG_QMI_RESPONSE;
+	answer[1] = m[1];
+	answer[2] = m[2];
+	answer[3] = m[3];
+	answer[4] = m[4];
+	answer[7] = 2;                          /* result: success */
+	answer[8] = 4;
+	if (message == SERVREG_GET_DOMAIN_LIST) {
+		value = servreg_tlv(m, length, 1, &size);
+		if (value != NULL) {
+			snprintf(wanted, sizeof(wanted), "%.*s", (int)(size < 63 ? size : 63), (const char *)value);
+		}
+		for (unsigned i = 0; i < sizeof(servreg_domains) / sizeof(servreg_domains[0]); i++) {
+			found += strcmp(servreg_domains[i].service, wanted) == 0;
+		}
+		/* TLV 0x10: how many domains in all; 0x11: the table's revision; 0x12: the list, each a string with a
+		 * byte of length, the instance (4 bytes), and the service data (a byte of validity, 4 bytes) */
+		answer[at++] = 0x10;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = (uint8_t)found;
+		answer[at++] = (uint8_t)(found >> 8);
+		answer[at++] = 0x11;
+		answer[at++] = 2;
+		answer[at++] = 0;
+		answer[at++] = 1;
+		answer[at++] = 0;
+		if (found != 0) {
+			unsigned list = at;
+
+			answer[at++] = 0x12;
+			at += 2;                /* the length, filled in below */
+			answer[at++] = (uint8_t)found;
+			for (unsigned i = 0; i < sizeof(servreg_domains) / sizeof(servreg_domains[0]) && at + 64 < sizeof(answer); i++) {
+				size_t len;
+
+				if (strcmp(servreg_domains[i].service, wanted) != 0) {
+					continue;
+				}
+				len = strlen(servreg_domains[i].domain);
+				answer[at++] = (uint8_t)len;
+				memcpy(answer + at, servreg_domains[i].domain, len);
+				at += (unsigned)len;
+				for (unsigned b = 0; b < 4; b++) {
+					answer[at++] = (uint8_t)(SERVREG_DOMAIN_INSTANCE >> (8 * b));
+				}
+				answer[at++] = 0;       /* no service data */
+				at += 4;
+			}
+			answer[list + 1] = (uint8_t)(at - list - 3);
+			answer[list + 2] = (uint8_t)((at - list - 3) >> 8);
+		}
+		tell("adsp: servreg: the DSP asks where \"%s\" is: %u domain%s\n", wanted, found, found == 1 ? "" : "s");
+	} else if (message == SERVREG_PFR) {
+		value = servreg_tlv(m, length, 1, &size);
+		tell("adsp: servreg: the DSP reports a failure of \"%.*s\"\n", value != NULL ? (int)size : 0,
+		    value != NULL ? (const char *)value : "");
+	} else {
+		tell("adsp: servreg: a request this does not know (%#x): left unanswered\n", message);
+		return;
+	}
+	answer[5] = (uint8_t)(at - 7);
+	answer[6] = (uint8_t)((at - 7) >> 8);
+	(void)qrtr_send(servreg_port, node, port, answer, at);
+}
+
+/*
+ * Register the listeners once the notifier is among the DSP's services (the comment above says why): the
+ * charger's, and the root PD's beside it -- up already, its state says whether the notifier gives real ones.
+ */
+static void
+servreg_pdr_try(void)
+{
+	uint8_t tlvs[96];
+	uint32_t node = 0, port = 0;
+	uint8_t enable = 1;
+
+	if (servreg_port == NULL) {
+		return;
+	}
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		if (qrtr_servers[i].there && qrtr_servers[i].service == SERVREG_NOTIF_SERVICE &&
+		    (qrtr_servers[i].instance >> 8) == SERVREG_DOMAIN_INSTANCE) {
+			node = qrtr_servers[i].node;
+			port = qrtr_servers[i].port;
+			break;
+		}
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	if (port == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(servreg_paths) / sizeof(servreg_paths[0]); i++) {
+		unsigned at = 0;
+		int transaction;
+
+		if (servreg_path_sent[i]) {
+			continue;
+		}
+		at += servreg_put_tlv(tlvs + at, 0x01, &enable, sizeof(enable));
+		at += servreg_put_tlv(tlvs + at, 0x02, servreg_paths[i], (uint16_t)strlen(servreg_paths[i]) + 1);
+		transaction = servreg_send(node, port, SERVREG_REGISTER_LISTENER, tlvs, at);
+		if (transaction >= 0) {
+			servreg_path_sent[i] = true;
+			tell("adsp: servreg: a listener for \"%s\" is registered with the notifier at node %u port %u "
+			    "(transaction %d)\n", servreg_paths[i], node, port, transaction);
+		}
+	}
+}
+
+/* adsp_servreg=1: the locator offered (the comment above says why); from the DSP's own thread, once it is up. */
+static void
+servreg_start(void)
+{
+	uint32_t on = 0;
+
+	PE_parse_boot_argn("adsp_servreg", &on, sizeof(on));
+	if (!on || servreg_port != NULL) {
+		return;
+	}
+	servreg_port = qrtr_open(servreg_receive, NULL, NULL);
+	if (servreg_port == NULL) {
+		tell("adsp: servreg: no QRTR port is free for the locator\n");
+		return;
+	}
+	qrtr_our_servers[0].service = SERVREG_SERVICE;
+	qrtr_our_servers[0].instance = SERVREG_INSTANCE;
+	qrtr_our_servers[0].port = servreg_port->number;
+	tell("adsp: servreg: the locator is offered on port %u, %u domain%s (adsp_servreg=1)\n", servreg_port->number,
+	    (unsigned)(sizeof(servreg_domains) / sizeof(servreg_domains[0])),
+	    sizeof(servreg_domains) / sizeof(servreg_domains[0]) == 1 ? "" : "s");
+	if (qrtr_peer != 0) {
+		qrtr_announce_all(qrtr_peer);
+	}
+	/* what the DSP offers, so the log says whether the servreg notifier (66) is among it */
+	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+		uint32_t service = 0, instance = 0, node = 0, port = 0;
+
+		lck_mtx_lock(&qrtr_lock);
+		if (qrtr_servers[i].there) {
+			service = qrtr_servers[i].service;
+			instance = qrtr_servers[i].instance;
+			node = qrtr_servers[i].node;
+			port = qrtr_servers[i].port;
+		}
+		lck_mtx_unlock(&qrtr_lock);
+		if (service != 0) {
+			tell("adsp: servreg: the DSP offers service %u (%#x), instance %u, at node %u port %u\n", service,
+			    service, instance, node, port);
+		}
+	}
+}
 
 /* The audio DSP's QRTR for the rest of the kernel: NULL until the link is up (sys/board/qrtr.h). */
 const struct hakios_qrtr_ops *
@@ -2916,7 +3289,8 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
  * answer, or 2, a notice; an opcode) and its words; a property is asked for with opcode 0x30 (the
  * battery's) or 0x32 (the USB port's), the battery's number (0), the property's number and a word
  * that a get does not use, and is answered with the property's number, its value and a result (0:
- * good). Only gets are sent from here: nothing is set, no limit, no current, no notice asked for.
+ * good). Only gets are sent from here, but for the one input current limit charger_icl asks for: nothing
+ * else is set, no charge current, no voltage, no notice asked for.
  * With adsp=1 (battmgr=0: not) it is asked every BATTMGR_SECONDS while the DSP runs, and what it says
  * goes to bsd/dev/board/battery.c (hakios_battery_report()), and from there to the power source
  * that Darwin reads (iokit/Kernel/BoardBattery.cpp). battmgr=2: every property once, for the log.
@@ -2936,22 +3310,35 @@ apr_ask(uint8_t service, uint32_t opcode, const void *payload, uint32_t length, 
 #define BATTMGR_REQUEST         1
 #define BATTMGR_NOTICE          2
 #define BATTMGR_BATTERY_GET     0x30
+#define BATTMGR_BATTERY_SET     0x31            /* as Android's qti_battery_charger: the same words, the third the value */
 #define BATTMGR_USB_GET         0x32
+#define BATTMGR_USB_SET         0x33
 #define BATT_STATUS             0               /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */
 #define BATT_HEALTH             1
 #define BATT_PRESENT            2
+#define BATT_CHG_TYPE           3               /* Linux's POWER_SUPPLY_CHARGE_TYPE_*: 1 trickle, 2 fast, 3 standard ... */
 #define BATT_CAPACITY           4
 #define BATT_VOLT_NOW           7
+#define BATT_VOLT_MAX           8               /* uV: the voltage the charger aims for */
 #define BATT_CURR_NOW           9
+#define BATT_CHG_CTRL_LIM       10              /* Linux's CHARGE_CONTROL_LIMIT: a level for thermal mitigation */
+#define BATT_CHG_CTRL_LIM_MAX   11
 #define BATT_TEMP               13              /* hundredths of a degree: 3900 when Android says 39.0 */
 #define BATT_CHG_COUNTER        15              /* the charge in the battery now, uAh */
 #define BATT_CYCLE_COUNT        16
 #define BATT_CHG_FULL_DESIGN    17              /* 5000000 uAh */
 #define BATT_CHG_FULL           18              /* the full charge as the fuel gauge has learnt it, uAh */
-#define USB_VOLT_NOW            1               /* uV */
-#define USB_CURR_NOW            3               /* uA, what the port gives */
-#define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
 #define USB_ONLINE              0
+#define USB_VOLT_NOW            1               /* uV */
+#define USB_VOLT_MAX            2               /* uV: what the port may give up to */
+#define USB_CURR_NOW            3               /* uA, what the port gives */
+#define USB_CURR_MAX            4               /* uA: what it may give up to */
+#define USB_INPUT_CURR_LIMIT    5               /* uA: the limit the charger draws (the one property that is set) */
+#define USB_TYPE                6               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 here, a computer's port */
+#define USB_ADAP_TYPE           7               /* the same, as Android reads it */
+#define USB_TEMP                10              /* tenths of a degree */
+#define USB_REAL_TYPE           11
+#define USB_TYPEC_COMPLIANT     12
 #define BATTMGR_SECONDS         10
 #include "plug_watch_core.h"         /* when a plug between two rounds calls for one at once */
 
@@ -3021,6 +3408,58 @@ battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 	return false;
 }
 
+/*
+ * One property set and its answer waited for (a second at most).  The request's third word is the value, and the
+ * answer is the set's own opcode with a result (0: taken) -- its property word is not to be trusted, so it is not
+ * looked at (Android's qti_battery_charger checks only the length and the result).  Only INPUT_CURRENT_LIMIT is
+ * ever set (charger_icl_round): the charger's own limits and JEITA stay the firmware's.
+ */
+static bool
+battmgr_set(uint32_t opcode, uint32_t property, uint32_t value)
+{
+	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, value } };
+	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+
+	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
+		return false;
+	}
+	for (unsigned ms = 0; ms < 1000; ms++) {
+		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+			if (battmgr.opcode != opcode || battmgr.length < sizeof(struct battmgr_message)) {
+				before = battmgr.answers;       /* (somebody else's answer: wait on) */
+				continue;
+			}
+			return battmgr.result == 0;
+		}
+		sleep_ms(1);
+	}
+	return false;
+}
+
+/* The port's type as it is said: Linux's POWER_SUPPLY_USB_TYPE_*, and Qualcomm's above 0x80. */
+static const char *
+battmgr_usb_type_name(uint32_t type)
+{
+	switch (type) {
+	case 0: return "unknown";
+	case 1: return "SDP";
+	case 2: return "DCP";
+	case 3: return "CDP";
+	case 4: return "ACA";
+	case 5: return "USB-C";
+	case 6: return "PD";
+	case 7: return "PD DRP";
+	case 8: return "PD PPS";
+	case 9: return "Apple brick";
+	case 0x80: return "HVDCP";
+	case 0x81: return "HVDCP 3";
+	case 0x82: return "HVDCP 3.5";
+	case 0x83: return "USB float";
+	case 0x84: return "HVDCP 3 class B";
+	default: return "?";
+	}
+}
+
 /* Some gauges report the charge counter in 1/100 uAh, unlike their full and design capacity fields
  * (Linux's qti_battery_charger.c divides the property by 100 for POWER_SUPPLY_PROP_CHARGE_COUNTER):
  * the board's adsp { } charge_counter_divisor says which. */
@@ -3028,6 +3467,84 @@ static uint32_t
 battmgr_charge_uah(uint32_t raw)
 {
 	return (uint32_t)((raw + charge_counter_divisor / 2ull) / charge_counter_divisor);
+}
+
+/*
+ * charger_icl=UA: the input current limit to ask the battery manager for (USB_INPUT_CURR_LIMIT, the one
+ * property Android's qti_battery_charger lets be set), once, while a charger is on the port and the battery
+ * is neither cold nor warm; 0 (the default): nothing is set, as before.  It is clamped to what the port
+ * declares and to CHARGER_ICL_MAX_UA, and asked for only of the adapter types the vendor driver allows it
+ * on (SDP, CDP or PD): a DCP or HVDCP charger gives what it gives.  Should the battery turn warm
+ * (CHARGER_WARM_C) after it was set, the limit is put back to CHARGER_ICL_FLOOR_UA.  The battery's own
+ * protection -- the firmware's JEITA and charge current -- is not touched.
+ */
+#define CHARGER_ICL_MAX_UA      3000000u
+#define CHARGER_ICL_FLOOR_UA    500000u
+#define CHARGER_COOL_C          50              /* hundredths of a degree: 0.5 C ... */
+#define CHARGER_WARM_C          4500            /* ... and 45.0 C, where the limit is put back */
+
+static uint32_t charger_icl_wanted;      /* what charger_icl asked, uA; 0: nothing */
+static int charger_icl_set = -1;         /* the limit asked for and taken, uA; -1 nothing yet, -2 not taken */
+static bool charger_icl_guarded;         /* the warmth guard has brought the limit down already */
+
+static void
+charger_icl_round(bool online, uint32_t usb_type, uint32_t usb_curr_max, uint32_t temp)
+{
+	uint32_t limit;
+
+	if (charger_icl_wanted == 0) {
+		return;
+	}
+	if (!online) {
+		charger_icl_set = -1;           /* (the next charger is looked at afresh) */
+		charger_icl_guarded = false;
+		return;
+	}
+	if (charger_icl_set > 0 && !charger_icl_guarded &&
+	    (temp < CHARGER_COOL_C || temp > CHARGER_WARM_C)) {
+		charger_icl_guarded = true;
+		charger_icl_set = -2;
+		if (battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, CHARGER_ICL_FLOOR_UA)) {
+			charger_icl_set = (int)CHARGER_ICL_FLOOR_UA;
+		}
+		tell("adsp: battmgr: charger_icl: the battery is at %d C, not %d..%d: the input current limit is put "
+		    "back to %u uA (%s)\n", (int)temp, CHARGER_COOL_C, CHARGER_WARM_C, CHARGER_ICL_FLOOR_UA,
+		    charger_icl_set > 0 ? "taken" : "NOT taken");
+		return;
+	}
+	if (charger_icl_set != -1 || temp < CHARGER_COOL_C || temp > CHARGER_WARM_C) {
+		return;
+	}
+	if (usb_type != 1 && usb_type != 3 && usb_type != 6 && usb_type != 7 && usb_type != 8) {
+		charger_icl_set = -2;
+		tell("adsp: battmgr: charger_icl: the port is type %u (%s), not one the limit is set on: nothing set\n",
+		    usb_type, battmgr_usb_type_name(usb_type));
+		return;
+	}
+	limit = charger_icl_wanted;
+	if (usb_type == 1 && limit > 900000) {
+		limit = 900000;                 /* a computer's port: 900 mA at most (USB 3) */
+	}
+	if (usb_type == 3 && limit > 1500000) {
+		limit = 1500000;                /* a charging port: 1.5 A at most */
+	}
+	if (usb_curr_max >= CHARGER_ICL_FLOOR_UA && limit > usb_curr_max) {
+		limit = usb_curr_max;           /* what the port says it may give */
+	}
+	if (limit > CHARGER_ICL_MAX_UA) {
+		limit = CHARGER_ICL_MAX_UA;
+	}
+	if (limit < CHARGER_ICL_FLOOR_UA) {
+		limit = CHARGER_ICL_FLOOR_UA;
+	}
+	if (battmgr_set(BATTMGR_USB_SET, USB_INPUT_CURR_LIMIT, limit)) {
+		charger_icl_set = (int)limit;
+		tell("adsp: battmgr: charger_icl: the input current limit is %u uA (asked %u, port type %u, port max %u)\n",
+		    limit, charger_icl_wanted, usb_type, usb_curr_max);
+	} else {
+		charger_icl_set = -2;
+		tell("adsp: battmgr: charger_icl: the DSP did not take the input current limit (%u uA)\n", limit);
+	}
 }
 
 static void
@@ -3040,9 +3557,15 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 	/* boot-arg battmgr_plug=MS: the port looked at that often between rounds; 0: not at all (this part's head) */
 	PE_parse_boot_argn("battmgr_plug", &look_ms, sizeof(look_ms));
 	look_ms = plug_watch_look_ms(look_ms);
+	/* charger_icl=UA: the input current limit asked for once (charger_icl_round above), 0: nothing asked */
+	PE_parse_boot_argn("charger_icl", &charger_icl_wanted, sizeof(charger_icl_wanted));
+	if (charger_icl_wanted != 0) {
+		tell("adsp: battmgr: charger_icl: %u uA asked for\n", charger_icl_wanted);
+	}
 	plug_watch_reset(&watch);
-	for (unsigned ms = 0; ms < 15000 && battmgr.wanted && !glink.channel[CHANNEL_PMIC].open; ms += 10) {
-		sleep_ms(10);
+	for (unsigned ms = 0; ms < 15000 && battmgr.wanted && !glink.channel[CHANNEL_PMIC].open; ms += 500) {
+		servreg_pdr_try();             /* (adsp_servreg=1: the charger's PD asked for while we wait) */
+		sleep_ms(500);
 	}
 	if (!glink.channel[CHANNEL_PMIC].open) {
 		tell("adsp: battmgr: the DSP has not opened PMIC_RTR_ADSP_APPS: nothing is asked\n");
@@ -3060,7 +3583,7 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 
 			tell("adsp: battmgr: battery property %u: %s %u (%d)\n", p, ok ? "" : "NO ANSWER", v, (int)v);
 		}
-		for (uint32_t p = 0; mode == 2 && p < 12; p++) {
+		for (uint32_t p = 0; mode == 2 && p < 16; p++) {
 			uint32_t v = 0;
 			bool ok = battmgr_get(BATTMGR_USB_GET, p, &v);
 
@@ -3071,6 +3594,9 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 		struct hakios_battery_state b = { .size = sizeof(b) };
 		uint32_t capacity = 0, status = 0, present = 0, volt = 0, curr = 0, temp = 0, usb = 0;
 		uint32_t usb_type = 0, usb_volt = 0, usb_curr = 0, charge = 0;
+		uint32_t usb_volt_max = 0, usb_curr_max = 0, usb_icl = 0, usb_adap = 0, usb_temp = 0;
+		uint32_t usb_real = 0, usb_typec = 0, chg_type = 0, volt_max = 0, chg_ctrl = 0, chg_ctrl_max = 0;
+		static uint32_t said_usb_type = ~0u, said_usb_adap = ~0u, said_usb_icl = ~0u, said_usb_volt_max = ~0u;
 		static uint32_t full, design, cycles;
 		bool good = battmgr_get(BATTMGR_BATTERY_GET, BATT_CAPACITY, &capacity) &&
 		    battmgr_get(BATTMGR_BATTERY_GET, BATT_STATUS, &status) &&
@@ -3086,9 +3612,20 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			charge = battmgr_charge_uah(charge);
 			if (usb) {
 				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPE, &usb_type);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_ADAP_TYPE, &usb_adap);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_NOW, &usb_volt);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_VOLT_MAX, &usb_volt_max);
 				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_NOW, &usb_curr);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_CURR_MAX, &usb_curr_max);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_INPUT_CURR_LIMIT, &usb_icl);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_TEMP, &usb_temp);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_REAL_TYPE, &usb_real);
+				(void)battmgr_get(BATTMGR_USB_GET, USB_TYPEC_COMPLIANT, &usb_typec);
 			}
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_TYPE, &chg_type);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_VOLT_MAX, &volt_max);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM, &chg_ctrl);
+			(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_CTRL_LIM_MAX, &chg_ctrl_max);
 			if (round % 30 == 0 || full == 0) {
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL, &full);
 				(void)battmgr_get(BATTMGR_BATTERY_GET, BATT_CHG_FULL_DESIGN, &design);
@@ -3109,6 +3646,20 @@ battmgr_thread(__unused void *parameter, __unused wait_result_t result)
 			b.usb_voltage_uv = (int32_t)usb_volt;
 			b.usb_current_ua = (int32_t)usb_curr;
 			hakios_battery_report(&b);
+			/* what the port and the charger say of themselves, said when it changes (and now and then) */
+			if (usb && (round < 3 || round % 6 == 0 || usb_type != said_usb_type || usb_adap != said_usb_adap ||
+			    usb_icl != said_usb_icl || usb_volt_max != said_usb_volt_max)) {
+				said_usb_type = usb_type;
+				said_usb_adap = usb_adap;
+				said_usb_icl = usb_icl;
+				said_usb_volt_max = usb_volt_max;
+				tell("adsp: battmgr: the port: type %u (%s), adapter %u (%s), real %u, typec compliant %u: %u uV "
+				    "(max %u) %u uA (max %u, input limit %u), %d C; the battery: charge type %u, voltage max %u uV, "
+				    "charge control limit %u of %u\n", usb_type, battmgr_usb_type_name(usb_type), usb_adap,
+				    battmgr_usb_type_name(usb_adap), usb_real, usb_typec, usb_volt, usb_volt_max, usb_curr,
+				    usb_curr_max, usb_icl, (int)usb_temp / 10, chg_type, volt_max, chg_ctrl, chg_ctrl_max);
+			}
+			charger_icl_round(usb != 0, usb_adap != 0 ? usb_adap : usb_type, usb_curr_max, temp);
 		}
 		if (round < 3 || round % 6 == 0 || !good) {
 			tell("adsp: battmgr: %s capacity %u (hundredths of a percent), status %u, present %u, %d uV, %d uA, temperature %d "
@@ -3612,6 +4163,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, board/mic.c) */
+		servreg_start();                /* (adsp_servreg=1: the locator the protection domains ask) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */

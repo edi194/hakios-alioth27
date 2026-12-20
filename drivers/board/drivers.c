@@ -152,6 +152,9 @@ hakios_drivers_init(void)
 	if (CONFIG_HAPTIC) {
 		hakios_haptic_init();  /* boot-arg haptic=N: the vibration motor */
 	}
+	if (CONFIG_CHARGING_PROBE) {
+		hakios_charging_init();  /* boot-arg chgprobe=1: the charger's parts on I2C, read only */
+	}
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
 	}
