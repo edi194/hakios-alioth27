@@ -1501,11 +1501,45 @@ dump_connection(id connection)
 	}
 }
 
+/*
+ * The output of the connection whose format will not resolve is a passthrough
+ * output without a format (v56: passthrough 1, driving input 0, resolved format
+ * nil), and a passthrough output is refused without the driving input's format.
+ * The passthrough mode is taken away for the resolution, so that a format is
+ * resolved from the requirements instead; it is put back if that fails, and kept
+ * off if it succeeds (a passthrough without a format is no use to the graph).
+ */
 static BOOL
 resolve_connection(id self, SEL selector)
 {
-	BOOL resolved = original_resolve_connection(self, selector);
+	id output = attribute_of(self, "output");
+	id configuration = attribute_of(output, "primaryMediaConfiguration");
+	int passthrough = -1;
+	BOOL resolved;
 
+	if (configuration != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration,
+	    sel_registerName("respondsToSelector:"), sel_registerName("passthroughMode")) &&
+	    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration, sel_registerName("respondsToSelector:"),
+	    sel_registerName("setPassthroughMode:"))) {
+		passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("passthroughMode"));
+		if (passthrough != 0) {
+			((id (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("retain"));
+			((void (*)(id, SEL, int))objc_msgSend)(configuration, sel_registerName("setPassthroughMode:"), 0);
+			say("hakios: cameracaptured: the passthrough of %s set 0 (was %d) for the resolution\n",
+			    object_text(output), passthrough);
+		}
+	}
+	resolved = original_resolve_connection(self, selector);
+	if (passthrough > 0) {
+		/* (only on the same configuration: resolution may have replaced it, and then it has been freed) */
+		if (attribute_of(output, "primaryMediaConfiguration") == configuration && !resolved) {
+			((void (*)(id, SEL, int))objc_msgSend)(configuration, sel_registerName("setPassthroughMode:"), passthrough);
+			say("hakios: cameracaptured: the passthrough %d put back\n", passthrough);
+		} else {
+			say("hakios: cameracaptured: the passthrough %d kept off (resolution %d)\n", passthrough, (int)resolved);
+		}
+		((void (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("release"));
+	}
 	if (!resolved) {
 		static unsigned dumped;
 
