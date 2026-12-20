@@ -211,3 +211,30 @@ abc1ee059ecb727dc3949cbb59d8e6b34a7c2fa4c8d225859e5a2b5a55c96b10, kernel
 356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4. It also has
 ui_stub_cpd=0, so the real CellularPlanDaemon is asked instead of the stub (the
 plan cache was empty with the stub). Test 130 s, screenshots 60/90/115.
+
+## 2026-12-20: cellular10c and cellular10d
+
+cellular10c (4d847370...) ran 130 s with no CommCenter/MAD crash (PID 41 the
+whole log), phase 2 4000 ms after phase 1, both CT slots, and no WDS wedge. The
+Wallet alert was gone by the 115 s frame, which shows the Settings root. But
+Cellular did not open: rwtouch's prefs:root=MOBILE_DATA_SETTINGS_ID was reported
+opened by UIApplication, yet Settings stayed on its root, and no ui-cell hook
+ran (only the two "not loaded yet" lines).
+
+The root r4a was checked in APFS: /etc/ui-plan-cellular3 is the new plan and
+/etc/rc.jobs is rc.jobs.modem-ui-cellular2. "wait 25" is line 2 of the new plan,
+so the log stopping after it is not an old plan; the run ended before the
+following dump (the main thread had repeated stuck samples) or the line was
+not flushed.
+
+a7ae41db taps the Cellular row at 0.5/0.669 (the coordinate that opened it in
+cellular8) two seconds after the Wallet touch, keeps the About URL for the
+second screen, and the plan dumps 30 s after launch, scrolls, and dumps again
+8 s later.
+
+cellular10d is built and not run: run27-modem-savant-ui-cellular10d.bin
+fe42da1f5f094231a44f48017da051d922fb5c9bfc0366575a453bdc81221556, root
+root26-ui-savant-settings-r4b.apfs
+1a22e7c87fdfcffa540a527b9ab43635e42ef7f654c78dfd77b8b66067ab9e36, kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4. Test 130 s,
+screenshots 60/90/115.
