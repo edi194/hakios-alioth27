@@ -1001,6 +1001,8 @@ static uint8_t bb_iccid[2][CBD_ICCID_BYTES], bb_imsi[2][CBD_IMSI_BYTES], bb_icci
 static uint8_t bb_slot_prov_ready[2];
 static uint32_t bb_iccid_time[2];
 static uint32_t bb_act_phase1_ms;   // when the last phase 1 indication was sent
+static uint32_t bb_act_phase2_ms;   // when phase 2 was last sent
+static uint8_t bb_act_phase2_sent;  // phase 2 indications since phase 1 (it is repeated once: one can be lost)
 static uint8_t bb_act_dirty;        // phase 2 owes an update (phase 1 sent, or an ICCID read since the last one)
 // UIM session to physical slot (1, 4, 6 and 0 are slot one; 2, 3, 5, 7 slot two): the provisioning session of the
 // secondary GW is 2, so 0 and 2 alone are not enough.
@@ -1021,8 +1023,15 @@ static void bb_activation_indicate(bool include_sim_identity)
   if (!n) return;
   bb_push(bb_act_channel, bb_out, n);
   const uint32_t now = bb_now_ms();
-  if (include_sim_identity) bb_act_dirty = 0;
-  else { bb_act_phase1_ms = now ? now : 1u; bb_act_dirty = 1; }
+  if (include_sim_identity) {
+    bb_act_dirty = 0;
+    bb_act_phase2_ms = now;
+    if (bb_act_phase2_sent < 255) bb_act_phase2_sent++;
+  } else {
+    bb_act_phase1_ms = now ? now : 1u;
+    bb_act_phase2_sent = 0;
+    bb_act_dirty = 1;
+  }
   static uint32_t sent;
   if (sent++ < 8) {
     if (include_sim_identity)
@@ -1044,8 +1053,12 @@ static void bb_activation_prov_poll(uint32_t now)
     bb_act_dirty = 1;
     BB_LOG("slot %u activation provisioning released after %u ms\n", s + 1u, now - bb_iccid_time[s]);
   }
-  if (!bb_act_dirty || !bb_act_phase1_ms || now - bb_act_phase1_ms < 4000u) return;
+  if (!bb_act_phase1_ms || now - bb_act_phase1_ms < 4000u) return;
   if (!bb_slot_prov_ready[0] && !bb_slot_prov_ready[1]) return;
+  if (!bb_act_dirty) {
+    // the first phase 2 may have been lost while CommCenter reset its BSP client: repeat it once
+    if (bb_act_phase2_sent != 1 || now - bb_act_phase2_ms < 6000u) return;
+  }
   bb_activation_indicate(true);
 }
 
