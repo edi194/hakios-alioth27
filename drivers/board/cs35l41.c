@@ -73,6 +73,29 @@ reset_restore(void)
 	wr(GPIO_IO(reset), reset_io & 2);
 }
 
+/* START, the address byte, then the acknowledgement bit, SDA said as it is sampled at each of the nine:
+ * the chip pulling the ninth low is an acknowledgement, a ninth high is none. */
+static void
+i2c_trace(uint8_t address)
+{
+	char seen[10];
+
+	if (!i2c_gpio_take(&bus)) {
+		say("cs35l41: the trace of %#x: the bus is not at rest (gpio%u %u, gpio%u %u)\n", address, bus.sda,
+		    i2c_gpio_level(bus.sda), bus.scl, i2c_gpio_level(bus.scl));
+		return;
+	}
+	i2c_gpio_start(&bus);
+	for (int i = 7; i >= 0; i--) {
+		seen[7 - i] = i2c_gpio_bit(&bus, (uint8_t)(address << 1) >> i & 1) ? '1' : '0';
+	}
+	seen[8] = i2c_gpio_bit(&bus, true) ? '1' : '0';
+	seen[9] = 0;
+	i2c_gpio_stop(&bus);
+	i2c_gpio_give_back(&bus);
+	say("cs35l41: the address %#x bit by bit, SDA as sampled: %s (the last is the acknowledgement)\n", address, seen);
+}
+
 /* one 32-bit register of one amplifier, read; false if it did not answer, saying where */
 static bool
 read32(uint8_t address, uint32_t reg, uint32_t *value)
@@ -854,7 +877,10 @@ hakios_cs35l41_probe(void)
 	regulators_look();             /* the PMICs' regulators as they are, read only */
 	boost_on();
 	reset_release();
+	wait_ms(400);                  /* half a second after the reset is released, before the first byte */
 	interrupts_look();             /* the interrupt pins as the tree wires them, before the bus is tried */
+	i2c_trace(board->cs35l41.address[0]);
+	i2c_trace(board->cs35l41.address[1]);
 	{
 		/* The pins' roles are the board's word (sda 119, scl 120): the SE3 group names them in no order, so
 		 * the other way round is tried too, as is a slower clock for the bus's rise time. */
@@ -863,6 +889,8 @@ hakios_cs35l41_probe(void)
 			{ true,  0,  "with the bit clock, the two lines swapped, " },
 			{ false, 20, "with the bit clock at 25 kHz, " },
 			{ true,  20, "with the bit clock at 25 kHz, the two lines swapped, " },
+			{ false, 100, "with the bit clock at 5 kHz, " },
+			{ true,  100, "with the bit clock at 5 kHz, the two lines swapped, " },
 		};
 		unsigned sda = bus.sda, scl = bus.scl;
 		bool answered = false;
