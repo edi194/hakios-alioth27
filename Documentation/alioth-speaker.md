@@ -98,31 +98,67 @@ Phone (the main agent only): first the probe payload, then firmware, then a quie
 - The protection firmware and coefficients are Cirrus's, not ours: private, never committed.
 - The MI2S half must be integrated from `audio-research` before the amplifier can be heard.
 
-## probe28: the protection firmware (2026-12-20)
+## probe28: the protection firmware, and the first sound (2026-12-20)
 
-`cs35l41_fw=1` (with `cs35l41=1 sound=2`) ports the 16.5 driver's HALO path from
-`xiongnemo/hakios-alioth` (`devices/redmi-k40/overlays/xnu/files/bsd/dev/hakios.speaker.c`):
+Probe28 is the first one that made sound: the user heard a loud 1 kHz tone. The recipe is in
+`drivers/board/cs35l41.c` (probe: `cs35l41_fw=1`; the sound's path: `hakios_cs35l41_prepare()`,
+called once by `board/sound.c` when the amplifiers are to play, guarded by a static bit).
 
-- the HALO v3 `cs35l41-dsp1-spk-prot-revb2.wmfw` and the per-channel WMDR
-  `cs35l41-dsp1-spk-prot-revb2.bin` / `...-RCV-revb2.bin` are read from `/fw` of the root
-  (`root26-darwin.apfs` already carries them: no image change);
-- every memory region and coefficient record is validated against the DSP windows, written
-  in 60-byte bursts with readback, then the HALO core's bank geometry, restricted registers
-  and boot are set;
-- the HALO heartbeat, CSPL state and protection error word are read; for the K11A firmware
-  (version `0xd00`) the amplifier power is expected to read `0x3321`;
-- the protected output is started (analog mute, DAC from the protection DSP, `GLOBAL_EN`,
-  mailbox 2, -20 dB, unmuted), and the IRQ1 status words are cleared (W1C) with every mask
-  cleared before the tone.
+1. **Pins, rails, reset.** The amplifier I2C is bit-banged on GPIO119 (SDA) and GPIO120 (SCL),
+   both as plain GPIOs (function 0); the shared reset is GPIO114 and must be an output:
+   `GPIO_CFG(114) = CFG_DRIVE_MA(8) | CFG_OUTPUT` (low 10 ms, then high 100 ms, then 400 ms before
+   the first byte). The speaker enables GPIO26/127 are driven high. PM8150 SMPS4 (`smpa4`) is
+   asked for 1800 mV through RPMh. The amplifiers answer at 0x40 (left/RCV) and 0x41 (right/SPK).
+2. **Chip check.** `0x1001c` bit 1 (OTP/core ready) is waited for; register 0 reads
+   `0x00035a40` (CS35L41), register 4 `0xb2` (rev B2).
+3. **HALO and WMDR.** `/fw/cs35l41-dsp1-spk-prot-revb2.wmfw` (WMFW, HALO v3) and
+   `/fw/cs35l41-dsp1-spk-prot-revb2.bin` (0x41) / `...-RCV-revb2.bin` (0x40) are read from the
+   root APFS (`root26-darwin.apfs` already has them). Every memory record is validated against
+   the DSP windows (XM `0x02800000`, YM `0x03400000`, ...), written in 60-byte bursts and read
+   back; the WMDR coefficient records are validated twice and then written the same way.
+4. **DSP boot.** `SP_FORMAT 0x10180200` (16-bit RX, I2S), `SP_RX_WL 0x10`,
+   `SP_FRAME_RX_SLOT 0x100` for 0x40 and `0x1` for 0x41 (RX1/RX2 slots; mainline and the 16.5
+   port agree: left = RX1 0/RX2 1, right = RX1 1/RX2 0), `GLOBAL_CLK_CTRL` = 3 (48 kHz),
+   `DSP1_RX1_SRC = DSP1_RX2_SRC = 8`, `SP_ENABLES |= 0x10000`, and the PLL sequence ending at
+   `PLL_CLK_CTRL = 0x10370` (refclk `0x1b` = 1.536 MHz from SCLK, PLL on; the simple path writes
+   `0x370`). The core's geometry is read (XM 4096/2048, YM 2048/2048), its banks and restricted
+   registers set, and `0x02bc1000 = 1` boots it.
+5. **Firmware seen.** `HALO firmware 0x400a4 version 0xd00, 1 algorithms`; after boot
+   `global power 0, amplifier power 0x3321` and the K11A protection firmware runs
+   (`CSPL state 0, error 0`, heartbeat 7166 on 0x40 and 7162 on 0x41).
+6. **Calibration.** The 16.5 port writes the speaker resistance into the CSPL XM. No per-unit
+   calibration file exists in the 16.5 tree, the DSU or the Android firmware pull (`/fw`,
+   `/vendor/firmware`): the driver uses `R = 8392` (`protection calibration R=8392 (fallback)`).
+   The real value is per-unit on Android's persist partition.
+7. **Protected output.** Analog mute on, `0x6000 = 0x2004`, `DAC_PCM1_SRC = 0x32` (the DAC
+   from the protection DSP), `AMP_GAIN_CTRL (0x6c04) = 18 << 5`, `0x201c |= 0x100010`,
+   status cleared, the OTP key sequence, `GLOBAL_EN = 1`, then mailbox 2. The digital volume is
+   set with `0x6000` (mask `0xbfff`, HPF on): probe28 was 0 dB, probe29 -20 dB.
+   `PWR_CTRL2 = 0x3321`, `AMP_GAIN 0x253`, `OUT_MUTE 0`, `DAC_SRC 0x32`, `PCM1/PCM2 8`,
+   `ASP_CTRL 0x10000`.
+8. **The DSP port.** The tone goes through ADSP/ADM/ASM to AFE port `0x1004` (tertiary MI2S
+   RX, playback), bit clock `0x104` at 1.536 MHz, I2S stereo 16-bit, 48 kHz, GPIO133 BCLK,
+   GPIO135 WS, GPIO137 SD1. No TDM slot mask: two 16-bit slots a frame (FL, FR).
+9. **After the tone.** IRQ1 status/raw/mask, `PWR_CTRL1/2`, `OUT_MUTE`, `VOL`, `AMP_GAIN`,
+   `DAC_SRC`, `PCM1/2`, `ASP_CTRL`, `FS_MON0` (`0x20016`), `SP_FORMAT/RX_WL/RX_SLOT`,
+   heartbeat/CSPL. Probe28's unmasked raw words were `0x41406000 0x0a000000 0x2000000f
+   0x2000002`: PUP_DONE and OTP_BOOT_DONE set, none of AMP_SHORT/BST_SHORT/BST_OVP/
+   BST_DCM_UVP/TEMP_WARN/TEMP_ERR. The other bits are unnamed in Linux's header, not errors.
 
-After the tone it reads `PWR_CTRL1/2`, `OUT_MUTE`, `VOL`, `AMP_GAIN_CTRL` (`0x6c04`),
-`DAC_SRC`, `PCM1`/`PCM2`, `ASP_CTRL`, `FS_MON0`, `SP_FORMAT`/`RX_WL`/`RX_SLOT`, the IRQ1
-status/raw/mask words, the HALO heartbeat and the CSPL error. The ASP is 16-bit RX at
-48 kHz, the RX slot as the 16.5 port has it (`0x40`: `0x100`, `0x41`: `0x1`). If the firmware
-path fails, the amplifiers are reset and the simple start of probe24-27 runs, so the tone
-and its diagnostics still happen.
-
-Built on 2026-12-20 through the build queue, not tested on the phone yet:
+Payload (built through the queue, 2026-12-20):
 `run27-speaker-savant-probe28.bin` sha256 `2087b427643f656200737b15591ed6ebcf6fa1d6dbda8dba4a6b004ba141e7d2`
-(kernel `aeda709a28d6ac04c17d0aa469e071ff8813ee88c03f166da63692d29a3d399f`); the command line is
-`adsp=1 sound=2 sound_secs=10 cs35l41=1 cs35l41_fw=1`.
+(kernel `aeda709a28d6ac04c17d0aa469e071ff8813ee88c03f166da63692d29a3d399f`);
+cmdline `adsp=1 sound=2 sound_secs=10 cs35l41=1 cs35l41_fw=1`.
+
+## probe29: the sound's own path (2026-12-20)
+
+The same protected path, moved out of the probe: `sound=3` with `cs35l41=1` calls
+`hakios_cs35l41_prepare()` once (guard: "already loaded"), then `hakios_cs35l41_volume()`.
+The tone is 2 s of 1 kHz and then a 2 s sweep 200 Hz to 8 kHz (`sound_sweep=2000`,
+`sound_below=160` = -20 dB). The Awinic `speaker.c` is still chosen on boards that have it;
+on alioth the CS35L41 functions are used for prepare/start/volume/health/stop/monitor.
+
+Built through the queue, not tested on the phone yet:
+`run27-speaker-savant-probe29.bin` sha256 `1952128a97080c27cb6cf49a5599de08c903e0eaae7c48bc1ecd2487fea9e8fa`
+(kernel `4bee9f4a6a7ac605a15546c573b94479b95059ff4a73bfbb27a76a88e5a44c74`); cmdline
+`adsp=1 sound=3 sound_secs=4 sound_sweep=2000 sound_below=160 cs35l41=1`.
