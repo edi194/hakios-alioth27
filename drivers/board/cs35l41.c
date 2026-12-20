@@ -460,6 +460,18 @@ se_clocks_on(void)
 	(void)hakios_cc_votes_on(&gcc_journal, &gcc_cc, board->cs35l41.vote_register, group, "qup wrapper");
 	/* the engine's rate from us, not its preset table, and the crystal undivided: 19.2 MHz */
 	wr(gcc + board->cs35l41.se_clock + 0x18, rd(gcc + board->cs35l41.se_clock + 0x18) & ~1u);
+	{
+		/* the RCG's own command: [31] root off, [1] root enable (clk-rcg2.c): a root left off gives the
+		 * branch no clock to pass, however its CBCR reads */
+		uint32_t cmd = rd(gcc + board->cs35l41.se_clock + 0x04);
+
+		say("cs35l41: the serial engine's RCG command was %#x (root %s)\n", cmd,
+		    (cmd & 0x80000000u) ? "off" : (cmd & 2u) ? "on" : "neither said");
+		if (cmd & (0x80000000u | 2u)) {
+			wr(gcc + board->cs35l41.se_clock + 0x04, (cmd & ~0x80000000u) | 2u);
+			say("cs35l41: the RCG root enabled: command now %#x\n", rd(gcc + board->cs35l41.se_clock + 0x04));
+		}
+	}
 	if (!hakios_cc_rcg_set(&gcc_journal, &gcc_cc, board->cs35l41.se_clock + 0x04, &xo, 8, "se")) {
 		say("cs35l41: the serial engine's rate generator does not take its configuration\n");
 		return false;
@@ -532,9 +544,10 @@ qup_reset(void)
 
 	say("cs35l41: QUP wrapper 0 reset: BCR %#x; asserted\n", bcr);
 	wr(gcc + 0x17000, bcr | 1u);
-	spin_us(5);
+	say("cs35l41: BCR with the reset asked for: %#x\n", rd(gcc + 0x17000));
+	spin_us(1000);                 /* a millisecond: the reset crosses on the always-on clock */
 	wr(gcc + 0x17000, rd(gcc + 0x17000) & ~1u);
-	spin_us(50);
+	wait_ms(5);
 	say("cs35l41: QUP wrapper 0 reset: BCR now %#x\n", rd(gcc + 0x17000));
 }
 
@@ -699,9 +712,11 @@ hakios_cs35l41_probe(void)
 	}
 	addresses_and_interrupts();
 	/* and the real engine, if the bit-bang was not believed: its clocks, the pins to its function, I2C set up */
-	if (se_clocks_on()) {
+	if (se_clocks_on() && geni_map()) {
+		geni_dump("before the QUP reset");
 		qup_reset();
-		if (geni_map()) {
+		geni_dump("after the QUP reset");
+		{
 			unsigned f = pin_function_scan();
 
 			if (f != 0) {
