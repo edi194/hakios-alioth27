@@ -161,3 +161,28 @@ ui-plan-cellular3 dumps Cellular, scrolls twice and dumps About. The cmdline has
 dualsim=1 ui_force_dualsim=1 ui_plan=ui-plan-cellular3. Test 130 s, screenshots
 60/90/115; look for "ui-plan: line ..." (now timestamped through oslog), the Orange and
 Play sections, and deviceIsDualSIMCapableAndPlansExist 1.
+
+## 2026-12-20: cellular10 was locked; cellular10b
+
+cellular10 (eaadaa43...) ran 130 s, but the device was locked: the 60 s frame is
+the loader, and 90 s and 115 s are the lock screen. Settings ran in the
+background, so ui-plan-cellular3 dumped the Settings sidebar (65 elements), and
+no ui-cell line appeared because SettingsCellularUI was never loaded. The root
+r3y does carry rc.jobs.modem-ui-cellular2 (checked in /etc/rc.jobs), so the URL
+commands were issued; the lock screen kept Settings from being shown. The
+CellularPlanDaemon STK stub did work (getSIMToolkitMenuForContext:completion: on
+CTXPCClientHandler, types v32@0:8@16@?24, stubbed), and CommCenter kept PID 41
+for the whole log.
+
+fa7d92b8 fixes the test: the job swipes up twice before opening Preferences, the
+plan dumps 6 s after launch, scrolls, dumps, and dumps About 8 s later, and
+libhakios-ui says once when PSUICellularController or the plan cache is not
+loaded yet.
+
+cellular10b is built and not run: run27-modem-savant-ui-cellular10b.bin
+ab1996a842c779dec1be4712d009b27b1128e7464e4bf24657f5e1bc6f81b7e0, root
+root26-ui-savant-settings-r3z.apfs
+ebf8ff8aff59080a60cf1f31464631c566da915c0bd37e89c52405590377fd46, kernel
+356d0326d8db790126de0497c54df7336231107da0209553a28ca3fdccc32bd4, libhakios-ui
+c3345c7ca2ab6d7a596e2f893e91013efbe3dfab68ffe03bc488f401ff7ecdd1. Test 130 s,
+screenshots 60/90/115.
