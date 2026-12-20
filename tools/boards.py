@@ -171,6 +171,9 @@ BOARD_SCHEMA = {
     'speaker': {'sda': (int, True), 'scl': (int, True), 'addresses': ([int], True), 'interrupts': ([int], True),
                 'sound_pins': ([int], True), 'sound_function': (int, True), 'sound_functions': ([int], False),
                 'sound_port': (int, False), 'tdm': (int, False)},
+    'cs35l41': {'sda': (int, True), 'scl': (int, True), 'reset': (int, True), 'addresses': ([int], True),
+                'interrupts': ([int], True), 'enables': ([int], False), 'serial_engine': (int, False),
+                'clocks': ([int], False), 'vote_register': (int, False), 'votes': ([int], False)},
     'buttons': {'pon': (int, True), 'volume_up': (int, True), 'pon_name': (str, False), 'volume_up_name': (str, False)},
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
@@ -209,7 +212,7 @@ FEATURE_NEEDS = {'bluetooth-wcn-uart': ('pins', 'clocks', 'rpmh', 'spmi'), 'virt
                  # for a part's supply, and give a device its addresses in the SMMU
                  'touch-goodix': ('pins', 'clocks', 'rpmh'), 'touch-ft3658u': ('pins', 'clocks', 'rpmh'),
                  'touch-ft5x06': ('pins',),      # (and rpmh, if its touch_i2c names a supply: feature_needs())
-                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'haptic-aw86927': ('pins',), 'haptic-aw8697': ('pins',),
+                 'speaker-aw88261': ('pins', 'clocks', 'rpmh', 'smmu'), 'speaker-cs35l41': ('pins',), 'haptic-aw86927': ('pins',), 'haptic-aw8697': ('pins',),
                  'imu-lsm6dso': ('pins',), 'imu-bmi160': ('pins',), 'nfc-sn100u': ('pins',),
                  'adsp': ('rpmh', 'ipc'), 'slpi': ('rpmh', 'ipc', 'smmu'), 'wifi-wcn6750': ('rpmh', 'pins', 'spmi', 'ipc', 'smmu'), 'mic-wcd938x': ('pins', 'lpass'),
                  'bluetooth-wcn6750': ('pins', 'clocks', 'rpmh'),
@@ -237,6 +240,7 @@ FEATURE_BOOTARGS = {
     'touch-ft3658u': 'touchscreen=1',
     'touch-ft5x06': 'touchscreen=-1 looks; touchscreen=1',
     'speaker-aw88261': 'speaker_probe=N looks; sound=N with adsp=1',
+    'speaker-cs35l41': 'cs35l41=1 looks',
     'haptic-aw86927': 'haptic=N',
     'haptic-aw8697': 'haptic=N',
     'nfc-sn100u': 'nfc=1 looks; nfc=2 is the reader for programs',
@@ -257,7 +261,7 @@ FEATURE_BOOTARGS = {
 PART_DRIVERS = ('bluetooth', 'touch', 'speaker', 'haptic', 'imu', 'torch', 'camera', 'wifi', 'mic', 'modem', 'nfc')
 # ... and of the board's own file
 FEATURE_NEEDS_OF_BOARD = {'bluetooth-wcn-uart': 'bluetooth', 'gpu-a660': 'gpu', 'adsp': 'adsp', 'slpi': 'slpi', 'buttons-pmic': 'buttons', 'torch-pm8350c': 'torch',
-                          'torch-pm8150l': 'torch', 'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
+                          'torch-pm8150l': 'torch', 'haptic-aw86927': 'haptic', 'haptic-aw8697': 'haptic', 'speaker-aw88261': 'speaker', 'speaker-cs35l41': 'cs35l41', 'mic-wcd938x': 'mic', 'touch-goodix': 'touch',
                           'touch-ft3658u': 'touch', 'touch-ft5x06': 'touch_i2c', 'camera-sm7325': 'camera', 'imu-lsm6dso': 'imu',
                           'imu-bmi160': 'imu', 'bluetooth-wcn6750': 'bt_wcn6750',
                           'bluetooth-qca6390': 'bt_qca6390', 'nfc-sn100u': 'nfc'}
@@ -1275,6 +1279,18 @@ def table_text(socs, boards):
                        f'.sound_function_count = {len(amps.get("sound_functions", []))}, '
                        f'.sound_functions = {{ {", ".join(str(v) for v in amps.get("sound_functions", [0, 0, 0, 0]))} }}, '
                        f'.sound_port = {amps.get("sound_port", 0):#06x} }},')
+        cs35l41 = board.get('cs35l41')
+        if cs35l41:
+            clocks = cs35l41.get('clocks', [0, 0, 0])
+            out.append(f'		.cs35l41 = {{ .sda = {cs35l41["sda"]}, .scl = {cs35l41["scl"]}, .reset = {cs35l41["reset"]}, '
+                       f'.address = {{ {cs35l41["addresses"][0]:#04x}, {cs35l41["addresses"][1]:#04x} }}, '
+                       f'.interrupt = {{ {cs35l41["interrupts"][0]}, {cs35l41["interrupts"][1]} }}, '
+                       f'.enable_count = {len(cs35l41.get("enables", []))}, '
+                       f'.enables = {{ {", ".join(str(v) for v in cs35l41.get("enables", [0, 0]))} }}, '
+                       f'.serial_engine = {cs35l41.get("serial_engine", 0):#010x}, '
+                       f'.m_ahb_clock = {clocks[0]:#x}, .s_ahb_clock = {clocks[1]:#x}, .se_clock = {clocks[2]:#x}, '
+                       f'.vote_register = {cs35l41.get("vote_register", 0):#x}, '
+                       f'.vote = {{ {", ".join(str(v) for v in cs35l41.get("votes", [0, 0, 0, 0, 0]))} }} }},')
         torch = board.get('torch')
         if torch:
             out.append(f'\t\t.torch = {{ .flash = {torch["flash"]:#05x}, .temp_alarm = {torch["alarm"]:#05x} }},')

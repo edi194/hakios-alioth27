@@ -472,6 +472,13 @@ afe_on(void)
 		struct afe_i2s i2s = { 1, 16, 2, 1, 1, RATE, 0, 0 };
 
 		say("sound: the sound's MI2S port %#x (speaker { } sound-port), its bit clock %#x\n", PORT, CLOCK_MI2S_IBIT);
+		/* The routing as it is asked for: 0x1004 is the tertiary MI2S RX (a playback port), so the
+		 * AFE's port is an input of samples from the DSP; the interface is stereo, 16 bits a slot,
+		 * internal word select: two slots a frame, FL then FR. No TDM slot mask is used here. */
+		say("sound: MI2S routing: port %#x is the tertiary MI2S RX (playback to the amplifiers; ADM opens it in direction %u); "
+		    "bit clock id %#x at %u Hz; I2S %u bits, channel mode %u, stereo %u, WS source %u, %u Hz, format %u; "
+		    "two 16-bit slots a frame (FL, FR), no TDM slot mask\n", PORT, 1u /* ADM_PATH_PLAYBACK */, CLOCK_MI2S_IBIT,
+		    RATE * 16 * 2, i2s.bits, i2s.channel_mode, i2s.stereo, i2s.ws_source, i2s.rate, i2s.data_format);
 		announce("the DSP is asked for the MI2S interface, its bit clock and the port's start (AFE)");
 		if (!afe_port_param("the MI2S configuration: stereo 16-bit, internal WS, 48 kHz", AFE_MODULE_AUDIO_DEV_INTERFACE,
 		    AFE_PARAM_ID_I2S_CONFIG, &i2s, sizeof(i2s))) {
@@ -528,6 +535,66 @@ afe_off(void)
 		afe_clock(false);
 		clock_on = false;
 	}
+}
+
+/* ---- the amplifiers, whichever pair this board has ---------------------------------------------------- */
+
+/* The Awinic pair has its own driver (board/speaker.c) and the CS35L41s theirs (board/cs35l41.c):
+ * these choose by the board, so the rest of the file does not care. */
+static bool
+amps_are_cs35l41(void)
+{
+	return hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41);
+}
+
+static bool
+amps_prepare(const uint8_t *acf, uint64_t size)
+{
+	return amps_are_cs35l41() ? hakios_cs35l41_prepare() : hakios_speaker_prepare(acf, size);
+}
+
+static bool
+amps_start(void)
+{
+	return amps_are_cs35l41() ? hakios_cs35l41_start() : hakios_speaker_start();
+}
+
+static bool
+amps_volume(uint32_t below, uint32_t step_ms)
+{
+	return amps_are_cs35l41() ? hakios_cs35l41_volume(below) : hakios_speaker_volume(below, step_ms);
+}
+
+static bool
+amps_healthy(void)
+{
+	return amps_are_cs35l41() ? hakios_cs35l41_healthy() : hakios_speaker_healthy();
+}
+
+static void
+amps_stop(void)
+{
+	if (amps_are_cs35l41()) {
+		hakios_cs35l41_stop();
+	} else {
+		hakios_speaker_stop();
+	}
+}
+
+static void
+amps_quiesce(void)
+{
+	if (amps_are_cs35l41()) {
+		hakios_cs35l41_quiesce();
+	} else {
+		hakios_speaker_quiesce();
+	}
+}
+
+static uint32_t
+amps_monitor(bool tell)
+{
+	return amps_are_cs35l41() ? hakios_cs35l41_monitor(tell) : hakios_speaker_monitor(tell);
 }
 
 /* ---- the DSP's view of our memory: stream 0x1801 of the SMMU ------------------------------------------- */
@@ -967,7 +1034,8 @@ stream_on(void)
 	copp_open = true;
 	copp = answer.words[1] & 0xffff;        /* (the upper half is reserved) */
 	route.copp[0] = (uint16_t)copp;
-	say("sound: the device path is open: COPP %u\n", copp);
+	say("sound: the device path is open: COPP %u; port %#x, direction %u (playback), %u channels of %u bits at %u Hz, "
+	    "channel map FL FR\n", copp, PORT, ADM_PATH_PLAYBACK, open.channels, open.bits, open.rate);
 	if (!command("the stream, opened for writing: 16-bit linear PCM, no processing", APR_SVC_ASM, STREAM_PORT,
 	    ASM_STREAM_CMD_OPEN_WRITE_V3, &write, sizeof(write), 0, NULL)) {
 		return false;
@@ -1009,6 +1077,10 @@ static const int16_t tone[48] = {
 	-3277, -3249, -3165, -3028, -2838, -2600, -2317, -1995, -1638, -1254, -848, -428,
 };
 static uint32_t tone_at;
+static bool sweep_on;                   /* boot-arg sound_sweep=MS: 2 s of 1 kHz, then a sweep 200 Hz to 8 kHz */
+static uint32_t sweep_ms = 2000;
+static uint64_t tone_frames;
+static uint32_t tone_phase;
 
 static void
 period_fill(unsigned period, bool silent)
@@ -1016,8 +1088,29 @@ period_fill(unsigned period, bool silent)
 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
 
 	for (unsigned frame = 0; frame < PERIOD_FRAMES; frame++) {
-		int16_t sample = silent ? 0 : tone[tone_at++ % 48];
+		int16_t sample;
 
+		if (silent) {
+			sample = 0;
+		} else if (!sweep_on) {
+			sample = tone[tone_at++ % 48];
+		} else {
+			uint64_t n = tone_frames++;
+			uint32_t frequency;
+
+			if (n < 2 * 48000) {
+				frequency = 1000;
+			} else {
+				uint64_t t = n - 2 * 48000, total = (uint64_t)sweep_ms * 48;
+
+				if (t > total) {
+					t = total;
+				}
+				frequency = 200 + (uint32_t)(7800ull * t / (total ? total : 1));
+			}
+			tone_phase += (uint32_t)(((uint64_t)frequency << 32) / 48000);
+			sample = tone[(uint32_t)(((uint64_t)tone_phase * 48) >> 32)];
+		}
 		samples[2 * frame] = sample;
 		samples[2 * frame + 1] = sample;
 	}
@@ -1047,6 +1140,8 @@ play(uint32_t ms, bool amplifiers)
 
 	returned = 0;
 	tone_at = 0;
+	tone_frames = 0;
+	tone_phase = 0;
 	for (unsigned p = 0; p < PERIODS; p++) {
 		period_fill(p, false);
 	}
@@ -1098,7 +1193,7 @@ play(uint32_t ms, bool amplifiers)
 		if (amplifiers && now - last_look >= 200000) {
 			last_look = now;
 			healthy_looks++;
-			if (!hakios_speaker_healthy()) {
+			if (!amps_healthy()) {
 				ok = false;
 				tone_over = true;
 			}
@@ -1383,14 +1478,14 @@ watch(void)
 			if (muted) {
 				guard_off(true);
 				if (on) {
-					hakios_speaker_stop();
+					amps_stop();
 					on = false;
-					if (!hakios_speaker_healthy()) {
+					if (!amps_healthy()) {
 						give_up();      /* (the stop failed: both were powered down at once) */
 						given_up = true;
 					}
 				}
-			} else if (on && !hakios_speaker_volume(below + extra, 1)) {
+			} else if (on && !amps_volume(below + extra, 1)) {
 				give_up();
 				on = false;
 				given_up = true;
@@ -1402,7 +1497,7 @@ watch(void)
 			say_when("Darwin plays: the amplifiers are started");
 			starts++;
 			darwin_peak = 0;
-			if (!hakios_speaker_start() || !hakios_speaker_volume(below + extra, 1)) {
+			if (!amps_start() || !amps_volume(below + extra, 1)) {
 				say("sound: THE AMPLIFIERS DID NOT START\n");
 				give_up();
 				given_up = true;
@@ -1423,9 +1518,9 @@ watch(void)
 			say("sound: what Darwin wrote while they were on peaked at %u%% of full scale (%u)\n", darwin_peak * 100 / 32768,
 			    darwin_peak);
 			guard_off(false);
-			hakios_speaker_stop();
+			amps_stop();
 			on = false;
-			if (!hakios_speaker_healthy()) {
+			if (!amps_healthy()) {
 				give_up();              /* (the stop failed: both were powered down at once) */
 				given_up = true;
 				last_look = now_us();
@@ -1433,10 +1528,10 @@ watch(void)
 		} else if (given_up && now - last_look >= 200000) {
 			/* a power-down that did not read back, tried again (nothing, once it has) */
 			last_look = now;
-			hakios_speaker_stop();
+			amps_stop();
 		} else if (on && now - last_look >= 200000) {
 			last_look = now;
-			if (!hakios_speaker_healthy()) {
+			if (!amps_healthy()) {
 				give_up();
 				on = false;
 				given_up = true;
@@ -1445,7 +1540,7 @@ watch(void)
 				uint32_t wanted;
 
 				last_monitor = now;
-				wanted = hakios_speaker_monitor(monitor_looks++ % 10 == 0);
+				wanted = amps_monitor(monitor_looks++ % 10 == 0);
 				if (wanted != monitor) {
 					say("sound: the amplifiers' watch asks for %u.%03u dB less (it was %u.%03u)\n", wanted / 8, wanted % 8 * 125,
 					    monitor / 8, monitor % 8 * 125);
@@ -1492,7 +1587,7 @@ take_down(void)
 	}
 	if (running && !taken_down) {
 		taken_down = true;
-		hakios_speaker_stop();
+		amps_stop();
 		stream_off();
 		afe_off();
 		pins_off();
@@ -1524,7 +1619,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		    "the port and a stream with a test tone, the amplifiers off" :
 		    "the port, a stream with a test tone, and the amplifiers", seconds);
 	}
-	if (level >= 3) {
+	if (level >= 3 && !amps_are_cs35l41()) {
 		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
 		if (acf == NULL) {
 			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
@@ -1550,6 +1645,10 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	sleep_ms(20);
 	say("sound: %s\n", tdm_clock_runs() ? "THE TDM CLOCK AND FRAME SYNC RUN at the pins" :
 	    "THE PINS DO NOT SHOW A RUNNING TDM CLOCK");
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		/* the amplifiers' master clock is this bit clock: without it they do not answer on I2C */
+		hakios_cs35l41_probe();
+	}
 	if (level == 1) {
 		/* (the run's end waits for this under sound_lock: it is not held past it) */
 		for (uint64_t ms = 0; ms < seconds * 1000ull && !stopping; ms += 10) {
@@ -1565,11 +1664,13 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_t feeder;
 
 		announce("the amplifiers, set up from Android's Music profile, powered down until Darwin plays");
-		if (!hakios_speaker_prepare(acf, acf_size)) {
+		if (!amps_prepare(acf, acf_size)) {
 			goto out;
 		}
-		hakios_adsp_fw_free(acf, acf_size);
-		acf = NULL;
+		if (acf != NULL) {
+			hakios_adsp_fw_free(acf, acf_size);
+			acf = NULL;
+		}
 		if (stopping) {
 			/* (the run ended while this was being set up: take_down() waits for the lock, and puts it all back) */
 			say("sound: the run has ended: Darwin's sound is not started\n");
@@ -1599,21 +1700,29 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	if (level >= 3) {
 		/* the clock runs (the port is started, the stream as well): the amplifiers can lock to it */
 		announce("the amplifiers, set up from Android's Music profile, then started at the lowest volume");
-		if (!hakios_speaker_prepare(acf, acf_size) || !hakios_speaker_start()) {
+		if (!amps_prepare(acf, acf_size) || !amps_start()) {
 			goto out;
 		}
 	}
 	/* (the amplifiers are faded in before the tone begins: they fade in on silence, and the tone starts at that level) */
-	if (level >= 3 && !hakios_speaker_volume(below, 50)) {
+	if (level >= 3 && !amps_volume(below, 50)) {
 		goto out;
 	}
 	if (level >= 3) {
-		say("sound: THE TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS, both speakers, %u.%03u dB under Android's level\n",
-		    seconds, below / 8, below % 8 * 125);
+		if (sweep_on) {
+			say("sound: THE TONE PLAYS NOW for %u s: 2 s of 1 kHz, then a sweep 200 Hz to 8 kHz, at -20 dBFS, both speakers, "
+			    "%u.%03u dB under Android's level\n", seconds, below / 8, below % 8 * 125);
+		} else {
+			say("sound: THE TONE PLAYS NOW for %u s: 1 kHz at -20 dBFS, both speakers, %u.%03u dB under Android's level\n",
+			    seconds, below / 8, below % 8 * 125);
+		}
 	}
 	say_when("the tone begins");
 	ok = play(seconds * 1000, level >= 3);
 	say_when("the tone has ended");
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		hakios_cs35l41_after_tone();   /* what the amplifiers latched of it */
+	}
 	space_faults();
 out:
 	if (acf != NULL) {
@@ -1639,7 +1748,7 @@ hakios_sound_dsp_up(void)
 		level = 0;
 		return;
 	}
-	if (MI2S && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && level > 2) {
+	if (MI2S && !hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261) && !hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41) && level > 2) {
 		/* the port and the stream can run without them; the levels that play need an amplifier driver */
 		say("sound: level %u needs the amplifiers' driver: the MI2S port and stream only (level 2)\n", level);
 		level = 2;
@@ -1656,6 +1765,16 @@ hakios_sound_dsp_up(void)
 	}
 	PE_parse_boot_argn("sound_secs", &seconds, sizeof(seconds));
 	PE_parse_boot_argn("sound_below", &below, sizeof(below));
+	{
+		uint32_t sweep = 0;
+
+		if (PE_parse_boot_argn("sound_sweep", &sweep, sizeof(sweep))) {
+			sweep_on = sweep != 0;
+			if (sweep != 0) {
+				sweep_ms = sweep;
+			}
+		}
+	}
 	if (below > HAKIOS_AUDIO_BELOW_MOST) {
 		/*
 		 * Further under than the amplifiers go is as far as they go. Not left as it was: sound=4 adds Darwin's own
@@ -1673,8 +1792,11 @@ hakios_sound_dsp_up(void)
 		gain = HAKIOS_GUARD_MAX_GAIN;
 	}
 	hakios_guard_configure(true, gain);
-	if (level >= 2 && level <= 3 && seconds > 3) {
+	if (level >= 2 && level <= 3 && seconds > 3 && !hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
 		seconds = 3;            /* the test tone: three seconds at most */
+	}
+	if (sweep_on && seconds < 4) {
+		seconds = 4;            /* 2 s of 1 kHz and the 2 s sweep */
 	}
 	running = true;
 	if (kernel_thread_start(sound_thread, NULL, &thread) != KERN_SUCCESS) {
@@ -1696,5 +1818,5 @@ hakios_sound_dsp_down(void)
 void
 hakios_sound_quiesce(void)
 {
-	hakios_speaker_quiesce();
+	amps_quiesce();
 }

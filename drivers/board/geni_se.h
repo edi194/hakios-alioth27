@@ -49,6 +49,7 @@
 #define GENI_SE_RX_FIFO         0x780
 #define GENI_SE_TX_FIFO_STATUS  0x800           /* [27:0] words in it */
 #define GENI_SE_RX_FIFO_STATUS  0x804           /* [31] the last, [30:28] its valid bytes, [24:0] words */
+#define GENI_SE_IOS             0x908           /* what the engine sees of its lines: [1] IO2, [0] RX data in */
 #define GENI_SE_TX_WATERMARK    0x80c
 #define GENI_SE_RX_WATERMARK    0x810
 #define GENI_SE_RX_RFR_WATERMARK 0x814
