@@ -1657,14 +1657,8 @@ resolve_connection(id self, SEL selector)
 		((void (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("release"));
 	}
 	if (!resolved) {
-		static unsigned dumped;
-
+		/* (the name is in the line; the dump of the connection is left out: it crashed in v59 and v60) */
 		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
-		if (dumped++ < 1000) {
-			say("hakios: cameracaptured:   the dump begins\n");
-			dump_connection(self);
-			say("hakios: cameracaptured:   the dump ends\n");
-		}
 	}
 	return resolved;
 }
@@ -1931,6 +1925,24 @@ static id
 connect_output(id self, SEL selector, id output, id input, int stage, BOOL deferred)
 {
     bool made = false;
+    /*
+     * The still image time machine's connection to the still image coordinator
+     * cannot resolve a format (v59: all its requirements [any], and no format
+     * even with dimensions given), and a session without it started in v58.
+     * It is left unmade: the error code 0 is returned, as a connect that did
+     * nothing, and the input has no connection.
+     */
+    if (output != NULL && input != NULL) {
+        id output_node = attribute_of(output, "node");
+        id input_node = attribute_of(input, "node");
+
+        if (output_node != NULL && input_node != NULL &&
+            strcmp(object_getClassName(output_node), "BWStillImageTimeMachineFrameCoordinatorNode") == 0 &&
+            strcmp(object_getClassName(input_node), "BWStillImageCoordinatorNode") == 0) {
+            say("hakios: cameracaptured: the connect of %s to %s is left out\n", object_text(output), object_text(input));
+            return NULL;
+        }
+    }
     /*
      * The thumbnail pipeline's video source output is nil (the preview pipeline's
      * videoThumbnailSinkOutput was nil when it was taken), and the connect throws
