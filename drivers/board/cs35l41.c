@@ -554,6 +554,39 @@ geni_setup(void)
 	return true;
 }
 
+/*
+ * Trying to unstick the sequencer with writes that are safe in themselves, saying the status after each: the
+ * command's own control (disable, cancel, abort, nothing), the command word zeroed, every interrupt cleared,
+ * and the two configuration registers forced to their other values and back. If one of them clears the
+ * active command, its line in the log says which.
+ */
+static void
+geni_unstick(void)
+{
+	static const struct { const char *what; uint16_t reg; uint32_t value; } steps[] = {
+		{ "M_CMD_CTRL disable", GENI_SE_M_CMD_CTRL, 1u << 0 },
+		{ "M_CMD_CTRL cancel", GENI_SE_M_CMD_CTRL, 1u << 2 },
+		{ "M_CMD_CTRL abort", GENI_SE_M_CMD_CTRL, 1u << 1 },
+		{ "M_CMD_CTRL nothing", GENI_SE_M_CMD_CTRL, 0 },
+		{ "M_CMD0 zeroed", GENI_SE_M_CMD0, 0 },
+		{ "M_IRQ_CLEAR all", GENI_SE_M_IRQ_CLEAR, 0xffffffffu },
+		{ "FORCE_DEFAULT 0", GENI_SE_FORCE_DEFAULT, 0 },
+		{ "FORCE_DEFAULT 1", GENI_SE_FORCE_DEFAULT, 1 },
+		{ "OUTPUT_CTRL 0", GENI_SE_OUTPUT_CTRL, 0 },
+		{ "OUTPUT_CTRL 0x7f", GENI_SE_OUTPUT_CTRL, 0x7f },
+		{ "CGC_CTRL 0", GENI_SE_CGC_CTRL, 0 },
+		{ "CGC_CTRL 0x7f", GENI_SE_CGC_CTRL, 0x7f },
+	};
+
+	for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+		hakios_geni_se_wr(&geni.se, steps[i].reg, steps[i].value);
+		spin_us(20);
+		say("cs35l41: after %-20s: status %#x, M_CMD0 %#x, M_IRQ %#x\n", steps[i].what,
+		    hakios_geni_se_rd(&geni.se, GENI_SE_STATUS), hakios_geni_se_rd(&geni.se, GENI_SE_M_CMD0),
+		    hakios_geni_se_rd(&geni.se, GENI_SE_M_IRQ_STATUS));
+	}
+}
+
 /* Every register of an engine worth seeing, by name: the same list for SE3 (ours) and SE4 (the touch
  * controller's, a working engine) makes the difference plain. The FIFOs' data registers are not read. */
 static void
@@ -800,11 +833,15 @@ hakios_cs35l41_probe(void)
 		if (ok) {
 			unsigned f = pin_function_scan();
 
+			say("cs35l41: the SE3 branch CBCR %#x, SE4's %#x; the wrapper's version %#x\n",
+			    rd(gcc + board->cs35l41.se_clock), rd(gcc + board->touch.se_clock),
+			    board->touch.wrapper != 0 ? rd(ml_io_map(board->touch.wrapper, 0x1000) + 0x4) : 0);
 			if (f != 0) {
 				gpio_configure(bus.sda, f, PULL_NONE, 2, false);
 				gpio_configure(bus.scl, f, PULL_NONE, 2, false);
 				say("cs35l41: gpio%u/%u given to the serial engine (function %u)\n", bus.sda, bus.scl, f);
 				if (geni_setup()) {
+					geni_unstick();
 					geni_dump("before the first command");
 					geni_watch("a stop on the bus", 7, 0);
 					geni_watch("an address only at 0x40", 4, 0x40u << 9);
