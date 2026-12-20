@@ -1668,6 +1668,38 @@ resolve_connection(id self, SEL selector)
 				}
 			}
 		}
+		if (output_format == NULL) {
+			/*
+			 * Nothing to take: a format is made here from one requirement of the
+			 * preview's kind of picture (1654x1240, 420f/420v), and given to both.
+			 */
+			Class requirements_class = objc_getClass("BWVideoFormatRequirements");
+			Class format_class = objc_getClass("BWVideoFormat");
+			id requirement = requirements_class != NULL ?
+			    ((id (*)(Class, SEL))objc_msgSend)(requirements_class, sel_registerName("formatRequirements")) : nil;
+
+			if (requirement != NULL) {
+				id formats = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSArray"),
+				    sel_registerName("arrayWithObject:"),
+				    ((id (*)(Class, SEL, unsigned))objc_msgSend)(objc_getClass("NSNumber"),
+				    sel_registerName("numberWithUnsignedInt:"), 0x34323066u));     /* '420f' */
+
+				((void (*)(id, SEL, long))objc_msgSend)(requirement, sel_registerName("setWidth:"), 1654);
+				((void (*)(id, SEL, long))objc_msgSend)(requirement, sel_registerName("setHeight:"), 1240);
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirement, sel_registerName("respondsToSelector:"),
+				    sel_registerName("setSupportedPixelFormats:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(requirement, sel_registerName("setSupportedPixelFormats:"), formats);
+				}
+				if (format_class != NULL) {
+					id array = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("NSArray"),
+					    sel_registerName("arrayWithObject:"), requirement);
+
+					output_format = ((id (*)(Class, SEL, id, BOOL))objc_msgSend)(format_class,
+					    sel_registerName("formatByResolvingRequirements:printErrors:"), array, NO);
+				}
+				say("hakios: cameracaptured: no format to take: one made (1654x1240 420f): %s\n", object_text(output_format));
+			}
+		}
 		if (output_format != NULL && input != NULL) {
 			int input_passthrough = -1;
 
@@ -1686,6 +1718,11 @@ resolve_connection(id self, SEL selector)
 				((void (*)(id, SEL, id))objc_msgSend)(input, sel_registerName("setFormat:"), output_format);
 				say("hakios: cameracaptured: the resolution forced: input's %s -> %s (the output's format), passthrough %d -> 0; YES\n",
 				    object_text(was), object_text(attribute_of(input, "format")), input_passthrough);
+				if (attribute_of(output, "format") == NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(output,
+				    sel_registerName("respondsToSelector:"), sel_registerName("setFormat:"))) {
+					((void (*)(id, SEL, id))objc_msgSend)(output, sel_registerName("setFormat:"), output_format);
+					say("hakios: cameracaptured: the output's format set too: %s\n", object_text(attribute_of(output, "format")));
+				}
 				resolved = YES;
 			}
 		} else {
@@ -1972,24 +2009,6 @@ static id
 connect_output(id self, SEL selector, id output, id input, int stage, BOOL deferred)
 {
     bool made = false;
-    /*
-     * The still image time machine's connection to the still image coordinator
-     * cannot resolve a format (v59: all its requirements [any], and no format
-     * even with dimensions given), and a session without it started in v58.
-     * It is left unmade: the error code 0 is returned, as a connect that did
-     * nothing, and the input has no connection.
-     */
-    if (output != NULL && input != NULL) {
-        id output_node = attribute_of(output, "node");
-        id input_node = attribute_of(input, "node");
-
-        if (output_node != NULL && input_node != NULL &&
-            strcmp(object_getClassName(output_node), "BWStillImageTimeMachineFrameCoordinatorNode") == 0 &&
-            strcmp(object_getClassName(input_node), "BWStillImageCoordinatorNode") == 0) {
-            say("hakios: cameracaptured: the connect of %s to %s is left out\n", object_text(output), object_text(input));
-            return NULL;
-        }
-    }
     /*
      * The thumbnail pipeline's video source output is nil (the preview pipeline's
      * videoThumbnailSinkOutput was nil when it was taken), and the connect throws
