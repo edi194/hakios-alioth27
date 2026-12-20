@@ -55,11 +55,12 @@ reset_release(void)
 	reset_io = rd(GPIO_IO(reset));
 	say("cs35l41: reset gpio%u as found: config %#x, level %#x; low, then high\n", reset, reset_cfg, reset_io);
 	wr(GPIO_IO(reset), 0);
-	wr(GPIO_CFG(reset), CFG_DRIVE_MA(8));           /* plain output, no pull, 8 mA */
+	wr(GPIO_CFG(reset), CFG_DRIVE_MA(8) | CFG_OUTPUT);      /* an output (bit 9), no pull, 8 mA */
 	wait_ms(10);
 	wr(GPIO_IO(reset), 2);
 	wait_ms(100);                                  /* the chip's OTP boot is shorter than this, but it NACKs for a while */
-	say("cs35l41: reset gpio%u now: config %#x, level %#x\n", reset, rd(GPIO_CFG(reset)), rd(GPIO_IO(reset)));
+	say("cs35l41: reset gpio%u now: config %#x, level %#x (out %u, in %u)\n", reset, rd(GPIO_CFG(reset)),
+	    rd(GPIO_IO(reset)), rd(GPIO_IO(reset)) >> 1 & 1u, rd(GPIO_IO(reset)) & 1u);
 }
 
 static void
