@@ -217,8 +217,8 @@ static uint32_t bb_last_host_sub = 1;
 #define BB_WDS_HELD 8u
 #define BB_WDS_HELD_BYTES 192u
 #define BB_WDS_START_MS 30000u
-#define BB_WDS_STOP_MS 3000u     /* a Stop without an answer this long is a wedge */
-#define BB_WDS_START_WEDGE_MS 5000u  /* and a Start without an answer this long (a healthy one: milliseconds) */
+#define BB_WDS_STOP_MS 10000u    /* a Stop without an answer this long is a wedge (measured: 4.6 s with error 3) */
+#define BB_WDS_START_WEDGE_MS 10000u /* and a Start without an answer this long (measured: 6.0 and 6.2 s with error 3) */
 #define BB_WDS_WEDGE_MS 1000u
 struct bb_wds_held_entry { uint8_t used, channel; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
 static struct bb_wds_held_entry bb_wds_held[BB_WDS_HELD];
@@ -3412,8 +3412,9 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   // before bb_lock because the ifnet walk takes ifnet locks and may sleep (Z_WAITOK).
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   IOLockLock(bb_lock);
-  // A Stop the X55 does not answer in 3 s is a wedge: its call is gone (a 0x22 says so) but its WDS does not
-  // answer, and the Start iOS sends next only piles on it. The driver is asked to restart the modem.
+  // A Stop the X55 does not answer in 10 s is a wedge: its call is gone (a 0x22 says so) but its WDS does not
+  // answer, and the Start iOS sends next only piles on it. The driver is asked to restart the modem. The old
+  // 3 s restarted the modem 1.5 s before an answer the X55 did send (error 3 after 4.6 s).
   if (bb_wds_wedged_at == 0) {
     for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
       if (bb_pdp_clients[i].stop_pending && bb_now_ms() - bb_wds_stop_at[i] >= BB_WDS_STOP_MS) {
@@ -3424,8 +3425,8 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
       }
     }
   }
-  // A Start the X55 leaves unanswered for 5 s (a healthy one takes milliseconds) is a wedge too: the modem
-  // was seen dying about 8 s after such a Start.
+  // A Start the X55 leaves unanswered for 10 s (a healthy one takes milliseconds) is a wedge too: the modem
+  // was seen dying about 8 s after such a Start. 5 s was too short: the X55 answered at 6.0 and 6.2 s (error 3).
   if (bb_wds_wedged_at == 0 && bb_wds_start_busy && bb_now_ms() - bb_wds_start_at >= BB_WDS_START_WEDGE_MS) {
     bb_wds_wedged_at = bb_now_ms() ? bb_now_ms() : 1u;
     BB_LOG("WDS wedged: the Start txn %u of port 0x%x has no answer in %u ms; the modem is restarted in %u ms\n",
