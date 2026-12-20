@@ -218,8 +218,8 @@ static uint32_t bb_last_host_sub = 1;
 #define BB_WDS_HELD 8u
 #define BB_WDS_HELD_BYTES 192u
 #define BB_WDS_START_MS 15000u
-#define BB_WDS_STOP_MS 10000u    /* a Stop without an answer this long is a wedge, and the modem is restarted
-                                 * (measured: the X55 answered in 4.6 s with error 3, once even in 1 s) */
+#define BB_WDS_STOP_MS 16000u    /* a Stop without an answer this long is a wedge, and the modem is restarted;
+                                 * the UBP deadline for a Stop is 15 s (the X55 answered at ~8 s with error 3) */
 #define BB_WDS_WEDGE_MS 1000u
 struct bb_wds_held_entry { uint8_t used, channel; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
 static struct bb_wds_held_entry bb_wds_held[BB_WDS_HELD];
@@ -3293,6 +3293,16 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
       bb_wds_start_release(dst_port, 0, "after the stop");
     }
     if (!ubp_answer(&bb_pending, dst_port, txn, &e)) {
+      // A Stop answered after its deadline: the restart the expiry requested is cancelled, the answer
+      // shows the X55's WDS alive after all (it answers Stops at ~8 s with error 3).
+      if (r.service == CBD_SVC_WDS && message == CBP_STOP && bb_wds_wedged_at) {
+        const uint32_t s = dst_port - CBQ_PORT_BASE;
+        if (s < CBQ_MAX_CLIENTS && bb_pdp_clients[s].stop_pending && txn == bb_pdp_clients[s].stop_txn) {
+          bb_pdp_clients[s].stop_pending = 0;
+          bb_wds_wedged_at = 0;
+          BB_LOG("WDS: the late Stop answer txn %u cid %u arrived; the modem restart is cancelled\n", txn, r.cid);
+        }
+      }
       // Already answered here (timeout) or never asked: ABM must not get a second answer.
       if (bb_req_lines++ < BB_REQ_LINES)
         BB_LOG("rsp svc 0x%x msg 0x%x txn %u cid %u from the X55 owed to nobody: dropped\n", r.service, message, txn, r.cid);
