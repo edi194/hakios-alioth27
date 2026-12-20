@@ -1331,6 +1331,26 @@ graph_commit_configuration(id self, SEL selector, long long configuration, id *e
 }
 
 /* a connection's format resolution: which one has none */
+/* the one call every media key's resolution ends in: the requirements of both sides, and what comes of them */
+typedef id (*resolve_format_fn)(Class, SEL, id, BOOL);
+static resolve_format_fn original_format_by_resolving;
+static unsigned resolve_format_told;
+
+static id
+format_by_resolving(Class self, SEL selector, id requirements, BOOL print_errors)
+{
+	id format = original_format_by_resolving(self, selector, requirements, print_errors);
+
+	if (format == NULL) {
+		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: NIL for %s\n", object_text(requirements));
+	} else if (resolve_format_told < 30) {
+		resolve_format_told++;
+		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: %s -> %s\n", object_text(requirements),
+		    object_text(format));
+	}
+	return format;
+}
+
 typedef BOOL (*connection_format_fn)(id, SEL);
 static connection_format_fn original_resolve_connection;
 
@@ -1345,15 +1365,37 @@ dump_media_configuration(const char *side, id object, id key)
 	if (object == NULL) {
 		return;
 	}
+	int passthrough = -1, driving = -1;
+	id driving_key = NULL, format = NULL, video_format = NULL, live_format = NULL;
+
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), configuration_sel)) {
 		configuration = ((id (*)(id, SEL, id))objc_msgSend)(object, configuration_sel, key);
 		requirements = configuration != NULL ? attribute_of(configuration, "formatRequirements") : NULL;
+		if (configuration != NULL) {
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration, sel_registerName("respondsToSelector:"),
+			    sel_registerName("passthroughMode"))) {
+				passthrough = (int)(long)((long (*)(id, SEL))objc_msgSend)(configuration, sel_registerName("passthroughMode"));
+			}
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration, sel_registerName("respondsToSelector:"),
+			    sel_registerName("indexOfInputWhichDrivesThisOutput"))) {
+				driving = (int)(long)((long (*)(id, SEL))objc_msgSend)(configuration,
+				    sel_registerName("indexOfInputWhichDrivesThisOutput"));
+			}
+			driving_key = attribute_of(configuration, "attachedMediaKeyOfInputWhichDrivesThisOutput");
+		}
 	}
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), properties_sel)) {
 		properties = ((id (*)(id, SEL, id))objc_msgSend)(object, properties_sel, key);
+		if (properties != NULL) {
+			format = attribute_of(properties, "resolvedFormat");
+			video_format = attribute_of(properties, "resolvedVideoFormat");
+			live_format = attribute_of(properties, "liveFormat");
+		}
 	}
-	say("hakios: cameracaptured:     %s, key %s: configuration %s, requirements %s, properties %s\n", side,
-	    object_text(key), object_text(configuration), object_text(requirements), object_text(properties));
+	say("hakios: cameracaptured:     %s, key %s: configuration %s, requirements %s, properties %s; passthrough %d, "
+	    "driving input %d (%s), resolved format %s, resolved video format %s, live format %s\n", side, object_text(key),
+	    object_text(configuration), object_text(requirements), object_text(properties), passthrough, driving,
+	    object_text(driving_key), object_text(format), object_text(video_format), object_text(live_format));
 }
 
 static void
@@ -1398,39 +1440,9 @@ resolve_connection(id self, SEL selector)
 
 	if (!resolved) {
 		static unsigned told;
-		id output = attribute_of(self, "output");
-		id input = attribute_of(self, "input");
-		id input_requirements = attribute_of(input, "formatRequirements");
-
 		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
 		if (told++ < 3) {
 			dump_connection(self);
-		}
-		/*
-		 * One more attempt with what the input asks for, in the output's configurations that
-		 * answer (their requirements are replaced, not their attached media key: no new
-		 * association). An experiment: the log says what each side had.
-		 */
-		if (input_requirements != NULL) {
-			static const char *const names[] = { "primaryMediaConfiguration", "unspecifiedAttachedMediaConfiguration" };
-
-			for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-				id configuration = attribute_of(output, names[i]);
-				id requirements = configuration != NULL ? attribute_of(configuration, "formatRequirements") : NULL;
-
-				if (configuration == NULL) {
-					continue;
-				}
-				((void (*)(id, SEL, id))objc_msgSend)(configuration, sel_registerName("setFormatRequirements:"),
-				    input_requirements);
-				BOOL again = original_resolve_connection(self, selector);
-
-				say("hakios: cameracaptured:   retried with the input's requirements in %s (%s was %s): %d\n", names[i],
-				    object_text(requirements), object_text(input_requirements), (int)again);
-				if (again) {
-					return YES;
-				}
-			}
 		}
 	}
 	return resolved;
@@ -2305,6 +2317,18 @@ camera_init(void)
 			say("hakios: cameracaptured: BWNodeConnection -_resolveCommonVideoBufferFormatForAttachedMediaKey: hooked\n");
 		} else {
 			say("hakios: cameracaptured: no BWNodeConnection -_resolveCommonVideoBufferFormatForAttachedMediaKey: of type @@:@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWVideoFormat");
+		Method m = cls != NULL ? class_getClassMethod(cls, sel_registerName("formatByResolvingRequirements:printErrors:")) : NULL;
+
+		if (m != NULL && (types_are(m, "@@:@B") || types_are(m, "@@:@c"))) {
+			original_format_by_resolving = (resolve_format_fn)method_setImplementation(m, (IMP)format_by_resolving);
+			say("hakios: cameracaptured: BWVideoFormat +formatByResolvingRequirements:printErrors: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWVideoFormat +formatByResolvingRequirements:printErrors: of a known type (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 	}
