@@ -1140,6 +1140,92 @@ preview_init(id self, SEL selector, id configuration, id preview, id raw_preview
  * when either is nil -- BWGraph throws NSInvalidArgumentException "Output can't be nil" (or
  * the input's) from here, and the caller is what names the output that is missing.
  */
+/*
+ * The AVFoundation session's start, stop and configuration, said: whether Camera
+ * asks for a running session at all, and where it stops. Forwarded untouched.
+ */
+typedef void (*session_fn)(id, SEL);
+static session_fn original_start_running, original_stop_running, original_begin_configuration, original_commit_configuration;
+
+static void
+start_running(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -startRunning\n");
+	original_start_running(self, selector);
+}
+
+static void
+stop_running(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -stopRunning\n");
+	original_stop_running(self, selector);
+}
+
+static void
+begin_configuration(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -beginConfiguration\n");
+	original_begin_configuration(self, selector);
+}
+
+static void
+commit_configuration(id self, SEL selector)
+{
+	say("hakios: cameracaptured: the session -commitConfiguration\n");
+	original_commit_configuration(self, selector);
+}
+
+/* the daemon's own session object, if AVCaptureSession is only the application's */
+static session_fn original_fcs_start;
+
+static void
+fcs_start(id self, SEL selector)
+{
+	say("hakios: cameracaptured: FigCaptureSession -startRunning\n");
+	original_fcs_start(self, selector);
+}
+
+/*
+ * The session state manager's runtime error, said as it is given: the interruption error and the runtime error
+ * are the codes the configuration's commit ended with, and the one the application is told (-16401 there).
+ */
+typedef void (*session_updated_fn)(id, SEL, int, int);
+static session_updated_fn original_session_updated;
+
+static void
+session_updated(id self, SEL selector, int interruption, int runtime)
+{
+	say("hakios: cameracaptured: the session state manager: interruption error %d, runtime error %d\n", interruption, runtime);
+	original_session_updated(self, selector, interruption, runtime);
+}
+
+typedef void (*session_updated_obj_fn)(id, SEL, id, id);
+static session_updated_obj_fn original_session_updated_obj;
+
+static void
+session_updated_obj(id self, SEL selector, id interruption, id runtime)
+{
+	say("hakios: cameracaptured: the session state manager: interruption %s, runtime %s\n",
+	    object_text(interruption), object_text(runtime));
+	original_session_updated_obj(self, selector, interruption, runtime);
+}
+
+/* the graph's error status: what BWGraph ended a start or a commit with, before the session makes it a code */
+typedef void (*status_fn)(id, SEL, int);
+static status_fn original_set_error_status;
+
+static void
+set_error_status(id self, SEL selector, int status)
+{
+	static unsigned told;
+
+	if (status != 0 && told < 80) {
+		told++;
+		say("hakios: cameracaptured: BWGraph error status %d\n", status);
+	}
+	original_set_error_status(self, selector, status);
+}
+
 typedef id (*connect_fn)(id, SEL, id, id, int, BOOL);
 static connect_fn original_connect;
 
@@ -1818,6 +1904,65 @@ camera_init(void)
 			    method_getTypeEncoding(m));
 		} else {
 			say("hakios: cameracaptured: no +[NSException exceptionWithName:reason:userInfo:]\n");
+		}
+	}
+	{
+		Class cls = objc_getClass("AVCaptureSession");
+		struct { const char *name; IMP hook; IMP *original; } methods[] = {
+			{ "startRunning", (IMP)start_running, (IMP *)&original_start_running },
+			{ "stopRunning", (IMP)stop_running, (IMP *)&original_stop_running },
+			{ "beginConfiguration", (IMP)begin_configuration, (IMP *)&original_begin_configuration },
+			{ "commitConfiguration", (IMP)commit_configuration, (IMP *)&original_commit_configuration },
+		};
+
+		for (unsigned i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(methods[i].name)) : NULL;
+
+			if (m != NULL) {
+				*methods[i].original = (IMP)method_getImplementation(m);
+				method_setImplementation(m, methods[i].hook);
+				say("hakios: cameracaptured: AVCaptureSession -%s hooked, type %s\n", methods[i].name,
+				    method_getTypeEncoding(m));
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSession");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("startRunning")) : NULL;
+
+		if (m != NULL) {
+			original_fcs_start = (session_fn)method_getImplementation(m);
+			method_setImplementation(m, (IMP)fcs_start);
+			say("hakios: cameracaptured: FigCaptureSession -startRunning hooked, type %s\n", method_getTypeEncoding(m));
+		} else {
+			say("hakios: cameracaptured: no FigCaptureSession -startRunning\n");
+		}
+	}
+	{
+		Class cls = objc_getClass("FigCaptureSessionStateManager");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("_sessionUpdatedInterruptionError:runtimeError:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:ii")) {
+			original_session_updated = (session_updated_fn)method_setImplementation(m, (IMP)session_updated);
+			say("hakios: cameracaptured: FigCaptureSessionStateManager -_sessionUpdatedInterruptionError:runtimeError: hooked\n");
+		} else if (m != NULL && types_are(m, "v@:@@")) {
+			original_session_updated_obj = (session_updated_obj_fn)method_setImplementation(m, (IMP)session_updated_obj);
+			say("hakios: cameracaptured: FigCaptureSessionStateManager -_sessionUpdatedInterruptionError:runtimeError: hooked (objects)\n");
+		} else {
+			say("hakios: cameracaptured: no FigCaptureSessionStateManager -_sessionUpdatedInterruptionError:runtimeError: of a known type (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		Class cls = objc_getClass("BWGraph");
+		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("setErrorStatus:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:i")) {
+			original_set_error_status = (status_fn)method_setImplementation(m, (IMP)set_error_status);
+			say("hakios: cameracaptured: BWGraph -setErrorStatus: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -setErrorStatus: of type v@:i (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 	}
 	register_hevc_encoder();
