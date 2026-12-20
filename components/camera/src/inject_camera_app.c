@@ -161,6 +161,8 @@ error_text(id error)
 }
 
 static Class preview_class;
+static id preview_layer_seen;
+static void dump_preview_tree(void *context);
 
 static bool
 usable(rect r)
@@ -235,6 +237,13 @@ static void
 fix_sublayers(id self)
 {
 	static int told;
+
+	if (preview_layer_seen == nil && is_preview(self)) {
+		preview_layer_seen = self;
+		((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), self, dump_preview_tree);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), self, dump_preview_tree);
+	}
 	rect bounds = ((rect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
 	id sublayers = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("sublayers"));
 	long count = sublayers != nil ? ((long (*)(id, SEL))objc_msgSend)(sublayers, sel_registerName("count")) : 0;
@@ -272,6 +281,76 @@ layout_1(id self, SEL sel)
 {
 	original_layouts[1](self, sel);
 	fix_sublayers(self);
+}
+
+/* the preview layer's picture: what its contents is set to, and the layer tree it makes */
+static void (*original_set_contents)(id, SEL, id);
+
+static void
+set_contents(id self, SEL sel, id contents)
+{
+	static unsigned told;
+
+	if (contents != nil && told < 40 && preview_class != Nil) {
+		id layer = self;
+		bool near_preview = false;
+
+		for (int depth = 0; layer != nil && depth < 12; depth++) {
+			if (is_preview(layer)) {
+				near_preview = true;
+				break;
+			}
+			layer = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("superlayer"));
+		}
+		if (near_preview) {
+			rect bounds = ((rect (*)(id, SEL))objc_msgSend)(self, sel_registerName("bounds"));
+
+			told++;
+			say("hakios: Camera: contents of %s at %g,%g %gx%g set to %s (%p)\n", object_getClassName(self),
+			    bounds.x, bounds.y, bounds.w, bounds.h, object_getClassName(contents), contents);
+		}
+	}
+	original_set_contents(self, sel, contents);
+}
+
+static void (*original_set_session)(id, SEL, id);
+
+static void
+set_session(id self, SEL sel, id session)
+{
+	say("hakios: Camera: preview layer %s -setSession: %s\n", object_getClassName(self), object_getClassName(session));
+	original_set_session(self, sel, session);
+}
+
+static void
+dump_layer(id layer, int depth, unsigned *count)
+{
+	rect bounds;
+	id contents, sublayers;
+	long n;
+
+	if (layer == nil || depth > 5 || *count >= 24) {
+		return;
+	}
+	bounds = ((rect (*)(id, SEL))objc_msgSend)(layer, sel_registerName("bounds"));
+	contents = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("contents"));
+	sublayers = ((id (*)(id, SEL))objc_msgSend)(layer, sel_registerName("sublayers"));
+	n = sublayers != nil ? ((long (*)(id, SEL))objc_msgSend)(sublayers, sel_registerName("count")) : 0;
+	(*count)++;
+	say("hakios: Camera: layer %d %s at %g,%g %gx%g: contents %s (%p), %ld sublayer(s)\n", depth,
+	    object_getClassName(layer), bounds.x, bounds.y, bounds.w, bounds.h, object_getClassName(contents), contents, n);
+	for (long i = 0; i < n && i < 4; i++) {
+		dump_layer(((id (*)(id, SEL, long))objc_msgSend)(sublayers, sel_registerName("objectAtIndex:"), i), depth + 1, count);
+	}
+}
+
+static void
+dump_preview_tree(void *context)
+{
+	unsigned count = 0;
+
+	say("hakios: Camera: the preview layer tree:\n");
+	dump_layer((id)context, 0, &count);
 }
 
 typedef void (*add_fn)(id, SEL, id);
@@ -314,6 +393,23 @@ hook_layout(void)
 			original_layouts[i] = (layout_fn)method_setImplementation(m, with[i]);
 		}
 		layout_classes[i] = c;
+	}
+	{
+		Class c = objc_getClass("CALayer");
+		Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("setContents:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_contents = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_contents);
+			say("hakios: Camera: CALayer -setContents: hooked\n");
+		} else {
+			say("hakios: Camera: no CALayer -setContents: of type v@:@ (%s)\n", m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		c = objc_getClass("AVCaptureVideoPreviewLayer");
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("setSession:")) : NULL;
+		if (m != NULL && types_are(m, "v@:@")) {
+			original_set_session = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_session);
+			say("hakios: Camera: AVCaptureVideoPreviewLayer -setSession: hooked\n");
+		}
 	}
 	{
 		Class c = objc_getClass("AVCaptureVideoPreviewLayer");
