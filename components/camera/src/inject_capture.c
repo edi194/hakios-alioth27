@@ -521,7 +521,7 @@ static emit_fn original_emit;
 static void
 emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 {
-	static unsigned told;
+	static unsigned told, luma_told;
 
 	if (sample_buffer != NULL) {
 		if (told < 60) {
@@ -540,6 +540,34 @@ emit_sample_buffer(id self, SEL selector, void *sample_buffer)
 				say("hakios: cameracaptured: emitted from %s %s (%s): %zux%zu %s (image %s)\n", node != NULL ?
 				    object_getClassName(node) : "?", text != NULL ? text : "?", object_getClassName(self), width, height,
 				    fourcc(format), image != NULL ? "yes" : "no");
+				/* the preview's picture, read: is it black (the stream) or is it not shown (the layer)? */
+				if (image != NULL && text != NULL && strstr(text, "Preview") != NULL && luma_told < 6 &&
+				    CVPixelBufferLockBaseAddress((CVPixelBufferRef)image, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+					size_t plane_width = CVPixelBufferGetWidthOfPlane((CVPixelBufferRef)image, 0);
+					size_t plane_height = CVPixelBufferGetHeightOfPlane((CVPixelBufferRef)image, 0);
+					size_t stride = CVPixelBufferGetBytesPerRowOfPlane((CVPixelBufferRef)image, 0);
+					const uint8_t *base = CVPixelBufferGetBaseAddressOfPlane((CVPixelBufferRef)image, 0);
+
+					if (base != NULL && stride != 0) {
+						unsigned long long sum = 0;
+						unsigned minimum = 255, maximum = 0, samples = 0;
+
+						for (size_t y = 0; y < plane_height; y += 8) {
+							for (size_t x = 0; x < plane_width; x += 8) {
+								unsigned value = base[y * stride + x];
+
+								sum += value;
+								samples++;
+								minimum = value < minimum ? value : minimum;
+								maximum = value > maximum ? value : maximum;
+							}
+						}
+						luma_told++;
+						say("hakios: cameracaptured:   its luma: average %.1f, minimum %u, maximum %u, %u samples\n",
+						    samples != 0 ? (double)sum / samples : 0.0, minimum, maximum, samples);
+					}
+					CVPixelBufferUnlockBaseAddress((CVPixelBufferRef)image, kCVPixelBufferLock_ReadOnly);
+				}
 			}
 		}
 		original_emit(self, selector, sample_buffer);
@@ -1277,6 +1305,18 @@ base_pipeline_init(id self, SEL selector, id graph, id name)
 	return made;
 }
 
+/* the operation a graph waited too long for: it traps with this, and the names are in its arguments */
+typedef void (*timeout_fn)(id, SEL, id, id, id);
+static timeout_fn original_timeout;
+
+static void
+graph_timeout(id self, SEL selector, id description, id brief_reason, id offending_nodes)
+{
+	say("hakios: cameracaptured: the graph timed out: %s, %s, offending %s\n", object_text(description),
+	    object_text(brief_reason), object_text(offending_nodes));
+	original_timeout(self, selector, description, brief_reason, offending_nodes);
+}
+
 typedef BOOL (*graph_failed_fn)(id, SEL, int);
 static graph_failed_fn original_graph_failed;
 
@@ -1371,6 +1411,20 @@ static resolve_format_fn original_format_by_resolving;
 
 /* the output's format, while its connection resolves: for requirements with no dimensions at all */
 static id resolving_output_format;
+
+/* a class in the object's chain */
+static bool
+is_class_named(id object, const char *wanted)
+{
+	for (Class c = object_getClass(object); c != Nil; c = class_getSuperclass(c)) {
+		const char *name = class_getName(c);
+
+		if (name != NULL && strcmp(name, wanted) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
 static unsigned resolve_format_told;
 
 static id
@@ -1733,6 +1787,10 @@ resolve_connection(id self, SEL selector)
 				}
 				say("hakios: cameracaptured: no format to take: one made (1654x1240 420f): %s\n", object_text(output_format));
 			}
+		}
+		if (output_format != NULL && !is_class_named(output_format, "BWVideoFormat")) {
+			say("hakios: cameracaptured: nothing to force: %s is no video format\n", object_text(output_format));
+			output_format = NULL;
 		}
 		if (output_format != NULL && input != NULL) {
 			int input_passthrough = -1;
@@ -2621,6 +2679,19 @@ camera_init(void)
 		}
 	}
 	state_manager_probe();
+	{
+		Class cls = objc_getClass("BWGraph");
+		Method m = cls != NULL ? class_getInstanceMethod(cls,
+		    sel_registerName("_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@@@")) {
+			original_timeout = (timeout_fn)method_setImplementation(m, (IMP)graph_timeout);
+			say("hakios: cameracaptured: BWGraph -_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes: hooked\n");
+		} else {
+			say("hakios: cameracaptured: no BWGraph -_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes: of type v@:@@@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
 	{
 		Class cls = objc_getClass("BWGraph");
 		Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName("_resolveFormats:")) : NULL;
