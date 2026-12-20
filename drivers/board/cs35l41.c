@@ -573,11 +573,16 @@ geni_dump(const char *when)
 {
 	const struct hakios_geni_se *se = &geni.se;
 
-	say("cs35l41: the I2C engine %s: status %#x, IOS %#x, M_IRQ status %#x en %#x, M_CMD0 %#x, TX %#x RX %#x\n", when,
+	say("cs35l41: the I2C engine %s: status %#x, IOS %#x, M_IRQ status %#x en %#x, M_CMD0 %#x, M_CMD_CTRL %#x, TX %#x RX %#x\n", when,
 	    hakios_geni_se_rd(se, GENI_SE_STATUS), hakios_geni_se_rd(se, GENI_SE_IOS),
 	    hakios_geni_se_rd(se, GENI_SE_M_IRQ_STATUS), hakios_geni_se_rd(se, GENI_SE_M_IRQ_EN),
-	    hakios_geni_se_rd(se, GENI_SE_M_CMD0), hakios_geni_se_rd(se, GENI_SE_TX_FIFO_STATUS),
-	    hakios_geni_se_rd(se, GENI_SE_RX_FIFO_STATUS));
+	    hakios_geni_se_rd(se, GENI_SE_M_CMD0), hakios_geni_se_rd(se, GENI_SE_M_CMD_CTRL),
+	    hakios_geni_se_rd(se, GENI_SE_TX_FIFO_STATUS), hakios_geni_se_rd(se, GENI_SE_RX_FIFO_STATUS));
+	say("cs35l41: ... its set-up registers: force default %#x, output ctrl %#x, cgc ctrl %#x, IF disable %#x, fw revision %#x, clk sel %#x, M clk cfg %#x, SCL counters %#x\n",
+	    hakios_geni_se_rd(se, GENI_SE_FORCE_DEFAULT), hakios_geni_se_rd(se, GENI_SE_OUTPUT_CTRL),
+	    hakios_geni_se_rd(se, GENI_SE_CGC_CTRL), hakios_geni_se_rd(se, GENI_SE_IF_DISABLE_RO),
+	    hakios_geni_se_rd(se, GENI_SE_FW_REVISION_RO), hakios_geni_se_rd(se, GENI_SE_CLK_SEL),
+	    hakios_geni_se_rd(se, GENI_SE_M_CLK_CFG), hakios_geni_se_rd(se, GENI_I2C_SCL_COUNTERS));
 }
 
 /*
@@ -730,10 +735,10 @@ hakios_cs35l41_probe(void)
 	if (se_clocks_on() && geni_map()) {
 		bool ok = fw_ok();
 
-		if (!ok) {
-			/* the reset that the boot chain's state may need puts the engine's firmware away too (probe12):
-			 * only then, and the clock root is enabled again after it */
-			say("cs35l41: the engine's firmware is not there: the QUP wrapper reset, then its clock root again\n");
+		if (ok) {
+			/* the boot chain's sequencer state: the wrapper reset, and then the clock root again, which the
+			 * reset takes with it (probe12: without it the firmware read 0xffff) */
+			say("cs35l41: the wrapper reset, with the firmware there; then the clock root again\n");
 			qup_reset();
 			rcg_root_on();
 			wait_ms(10);
