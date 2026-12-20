@@ -30,6 +30,7 @@ HAKIOS_DEFINE_SAY(true)
 #include "cmd_db.h"                    /* the RPMh resources of the amplifiers' supplies, by name */
 #include "rpmh.h"                      /* ... and the request that switches them */
 #include "qcom_cc.h"                   /* the GCC votes for the serial engine's clocks */
+#include "qcom_vreg.h"                 /* a PMIC regulator's registers, for the survey of them */
 #include "geni_i2c.h"                  /* ... and the I2C engine itself, when the bit-bang is not believed */
 
 #define wait_ms(ms)             hakios_wait_ms((ms), false)
@@ -203,6 +204,46 @@ speaker_enables_on(void)
 		gpio_output(pin, true, PULL_NONE, 16);
 		wait_ms(1);
 		say("cs35l41: speaker enable gpio%u now: config %#x, level %#x\n", pin, rd(GPIO_CFG(pin)), rd(GPIO_IO(pin)));
+	}
+}
+
+/* Every SPMI channel that looks like a PMIC regulator, read only: its type and subtype, its set point, its
+ * mode, whether it is enabled and whether it says ready. The amplifiers' VA (PM8150 SMPS4, 1.8 V) is among
+ * them (mainline alioth: VA-supply = vreg_s4a_1p8, VP-supply = vph_pwr), so whether it is on is no guess. */
+static void
+regulators_look(void)
+{
+	struct hakios_spmi arb;
+
+	if (!hakios_spmi_map(&arb)) {
+		say("cs35l41: no SPMI arbiter to look at (spmi { })\n");
+		return;
+	}
+	for (uint32_t n = 0; n < arb.channels; n++) {
+		uint32_t map = hakios_spmi_channel_map(&arb, n);
+		vm_offset_t obs;
+		uint8_t head[2] = { 0, 0 }, status = 0, set[7] = { 0 };
+		const char *problem;
+
+		if (map == 0) {
+			continue;
+		}
+		obs = hakios_spmi_observer(&arb, n);
+		hakios_spmi_lock();
+		problem = hakios_spmi_read(obs, PMIC_VREG_TYPE, head, 2);
+		if (problem == NULL && (head[0] == PMIC_TYPE_BUCK || head[0] == PMIC_TYPE_LDO || head[0] == PMIC_TYPE_FTS ||
+		    head[0] == PMIC_TYPE_ULT_LDO || head[0] == PMIC_TYPE_ULT_BUCK)) {
+			(void)hakios_spmi_read(obs, PMIC_VREG_STATUS1, &status, 1);
+			(void)hakios_spmi_read(obs, PMIC_VREG_VSET_LB, set, sizeof(set));
+		} else {
+			head[0] = 0;
+		}
+		hakios_spmi_unlock();
+		if (head[0] != 0) {
+			say("cs35l41: SPMI %#x: regulator %#x/%#x: %u mV, mode %#x, %s, %s\n", SPMI_ID_OF(map), head[0], head[1],
+			    (uint32_t)set[0] | (uint32_t)set[1] << 8, set[5], (set[6] & PMIC_VREG_ON) ? "ENABLED" : "off",
+			    (status & PMIC_VREG_READY) ? "ready" : "not ready");
+		}
 	}
 }
 
@@ -810,6 +851,7 @@ hakios_cs35l41_probe(void)
 	speaker_enables_on();
 	s4a_on();
 	wait_ms(10);
+	regulators_look();             /* the PMICs' regulators as they are, read only */
 	boost_on();
 	reset_release();
 	interrupts_look();             /* the interrupt pins as the tree wires them, before the bus is tried */
