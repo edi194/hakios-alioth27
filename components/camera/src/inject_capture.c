@@ -1334,13 +1334,104 @@ graph_commit_configuration(id self, SEL selector, long long configuration, id *e
 typedef BOOL (*connection_format_fn)(id, SEL);
 static connection_format_fn original_resolve_connection;
 
+/* what one side of a connection has for a media key: its configuration and requirements */
+static void
+dump_media_configuration(const char *side, id object, id key)
+{
+	SEL configuration_sel = sel_registerName("mediaConfigurationForAttachedMediaKey:");
+	SEL properties_sel = sel_registerName("mediaPropertiesForAttachedMediaKey:");
+	id configuration = NULL, requirements = NULL, properties = NULL;
+
+	if (object == NULL) {
+		return;
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), configuration_sel)) {
+		configuration = ((id (*)(id, SEL, id))objc_msgSend)(object, configuration_sel, key);
+		requirements = configuration != NULL ? attribute_of(configuration, "formatRequirements") : NULL;
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), properties_sel)) {
+		properties = ((id (*)(id, SEL, id))objc_msgSend)(object, properties_sel, key);
+	}
+	say("hakios: cameracaptured:     %s, key %s: configuration %s, requirements %s, properties %s\n", side,
+	    object_text(key), object_text(configuration), object_text(requirements), object_text(properties));
+}
+
+static void
+dump_connection(id connection)
+{
+	id output = attribute_of(connection, "output");
+	id input = attribute_of(connection, "input");
+
+	say("hakios: cameracaptured:   the connection that failed: %s\n", object_text(connection));
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(connection, sel_registerName("respondsToSelector:"),
+	    sel_registerName("_connectionDescription"))) {
+		id described = ((id (*)(id, SEL))objc_msgSend)(connection, sel_registerName("_connectionDescription"));
+
+		say("hakios: cameracaptured:   its description: %s\n", object_text(described));
+	}
+	say("hakios: cameracaptured:   output %s\n", object_text(output));
+	say("hakios: cameracaptured:   input %s\n", object_text(input));
+	for (int side = 0; side < 2; side++) {
+		id object = side == 0 ? output : input;
+		id keys;
+
+		if (object == NULL) {
+			continue;
+		}
+		keys = attribute_of(object, "specifiedAttachedMediaKeys");
+		if (keys != NULL) {
+			long count = ((long (*)(id, SEL))objc_msgSend)(keys, sel_registerName("count"));
+
+			for (long i = 0; i < count && i < 6; i++) {
+				dump_media_configuration(side == 0 ? "output" : "input", object,
+				    ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i));
+			}
+		}
+		dump_media_configuration(side == 0 ? "output" : "input", object, (id)CFSTR("PrimaryFormat"));
+	}
+}
+
 static BOOL
 resolve_connection(id self, SEL selector)
 {
 	BOOL resolved = original_resolve_connection(self, selector);
 
 	if (!resolved) {
+		static unsigned told;
+		id output = attribute_of(self, "output");
+		id input = attribute_of(self, "input");
+		id input_requirements = attribute_of(input, "formatRequirements");
+
 		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
+		if (told++ < 3) {
+			dump_connection(self);
+		}
+		/*
+		 * One more attempt with what the input asks for, in the output's configurations that
+		 * answer (their requirements are replaced, not their attached media key: no new
+		 * association). An experiment: the log says what each side had.
+		 */
+		if (input_requirements != NULL) {
+			static const char *const names[] = { "primaryMediaConfiguration", "unspecifiedAttachedMediaConfiguration" };
+
+			for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+				id configuration = attribute_of(output, names[i]);
+				id requirements = configuration != NULL ? attribute_of(configuration, "formatRequirements") : NULL;
+
+				if (configuration == NULL) {
+					continue;
+				}
+				((void (*)(id, SEL, id))objc_msgSend)(configuration, sel_registerName("setFormatRequirements:"),
+				    input_requirements);
+				BOOL again = original_resolve_connection(self, selector);
+
+				say("hakios: cameracaptured:   retried with the input's requirements in %s (%s was %s): %d\n", names[i],
+				    object_text(requirements), object_text(input_requirements), (int)again);
+				if (again) {
+					return YES;
+				}
+			}
+		}
 	}
 	return resolved;
 }
