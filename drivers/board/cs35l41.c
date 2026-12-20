@@ -538,21 +538,29 @@ geni_setup(void)
 	return true;
 }
 
-/* The QUP wrapper's block reset (GCC reset 0x17000, bit 0: gcc-sm8250.c's GCC_QUPV3_WRAPPER_0_BCR): a
- * sequencer left in a bad state by the boot chain or a failed command starts over. Every SE of the wrapper
- * is reset with it, so nothing else of the QUP may run (this payload starts no touch and no Bluetooth). */
+/* Every register of an engine worth seeing, by name: the same list for SE3 (ours) and SE4 (the touch
+ * controller's, a working engine) makes the difference plain. The FIFOs' data registers are not read. */
 static void
-qup_reset(void)
+engine_registers(const char *who, vm_offset_t base)
 {
-	uint32_t bcr = rd(gcc + 0x17000);
+	static const struct { uint16_t offset; const char *name; } regs[] = {
+		{ 0x020, "force default" }, { 0x024, "output ctrl" }, { 0x028, "cgc ctrl" },
+		{ 0x040, "status" }, { 0x048, "M clk cfg" }, { 0x04c, "S clk cfg" },
+		{ 0x064, "IF disable" }, { 0x068, "fw revision" }, { 0x07c, "clk sel" }, { 0x084, "cfg seq start" },
+		{ 0x254, "byte gran" }, { 0x258, "DMA mode en" }, { 0x260, "TX pack0" }, { 0x264, "TX pack1" },
+		{ 0x26c, "I2C TX len" }, { 0x270, "I2C RX len" }, { 0x278, "I2C SCL counters" },
+		{ 0x284, "RX pack0" }, { 0x288, "RX pack1" },
+		{ 0x600, "M cmd0" }, { 0x604, "M cmd ctrl" }, { 0x610, "M IRQ status" }, { 0x614, "M IRQ en" },
+		{ 0x630, "S cmd0" }, { 0x634, "S cmd ctrl" }, { 0x640, "S IRQ status" }, { 0x644, "S IRQ en" },
+		{ 0x800, "TX FIFO status" }, { 0x804, "RX FIFO status" }, { 0x80c, "TX watermark" },
+		{ 0x810, "RX watermark" }, { 0x814, "RX RFR watermark" },
+		{ 0x908, "IOS" }, { 0x910, "M GP length" }, { 0x914, "S GP length" },
+		{ 0xe1c, "IRQ en" }, { 0xe24, "HW param 0" }, { 0xe28, "HW param 1" },
+	};
 
-	say("cs35l41: QUP wrapper 0 reset: BCR %#x; asserted\n", bcr);
-	wr(gcc + 0x17000, bcr | 1u);
-	say("cs35l41: BCR with the reset asked for: %#x\n", rd(gcc + 0x17000));
-	spin_us(1000);                 /* a millisecond: the reset crosses on the always-on clock */
-	wr(gcc + 0x17000, rd(gcc + 0x17000) & ~1u);
-	wait_ms(5);
-	say("cs35l41: QUP wrapper 0 reset: BCR now %#x\n", rd(gcc + 0x17000));
+	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+		say("cs35l41: %s +%#04x %-18s %#x\n", who, regs[i].offset, regs[i].name, rd(base + regs[i].offset));
+	}
 }
 
 /* the engine's firmware: its revision said, and whether it speaks I2C (protocol 3) */
@@ -736,13 +744,20 @@ hakios_cs35l41_probe(void)
 		bool ok = fw_ok();
 
 		if (ok) {
-			/* the boot chain's sequencer state: the wrapper reset, and then the clock root again, which the
-			 * reset takes with it (probe12: without it the firmware read 0xffff) */
-			say("cs35l41: the wrapper reset, with the firmware there; then the clock root again\n");
-			qup_reset();
-			rcg_root_on();
-			wait_ms(10);
-			ok = fw_ok();
+			/* the working engine beside ours, read only: SE4 is the touch controller's */
+			const struct hakios_board *b = hakios_board();
+
+			engine_registers("SE3", geni.se.base);
+			if (b->touch.serial_engine != 0 && b->touch.se_clock != 0 &&
+			    !(rd(gcc + b->touch.se_clock) & CLOCK_OFF)) {
+				vm_offset_t se4 = ml_io_map(b->touch.serial_engine, GENI_SE_SIZE);
+
+				if (se4 != 0) {
+					engine_registers("SE4 (touch)", se4);
+				}
+			} else {
+				say("cs35l41: SE4's clock is off (touch not started): its registers are not read\n");
+			}
 		}
 		if (ok) {
 			unsigned f = pin_function_scan();
