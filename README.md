@@ -88,7 +88,7 @@ fingerprint and USB (see `Documentation/alioth-*.md`).
   each bring-up cycle (`power-on`, `PCIe link up`, `MHI ready`, `activation phase 1/2`, link-down facts, who asked
   for the reset), and an unanswered WDS Stop no longer restarts the modem: after one failed cycle SIM1 stays
   registered on Orange LTE (`kRegisteredHome`, signal bars). Cellular data/PDP and the intermittent MHI link
-  drops remain open — see `Documentation/alioth-modem*.md`.
+  drops remain open — see `Documentation/alioth-external-modem.md`.
 - **UI / Settings**: About opens through `AboutSettings.bundle` (`PSGAboutController`; with the modem up it
   shows Modem Firmware, IMEI and IMEI2), Cellular reads `SettingsCellularUI` and shows the carrier (Orange) —
   with `ui_force_dualsim=1` the Cellular screen lists both SIMs (Primary +48 453 109 744 and Secondary, tapped
