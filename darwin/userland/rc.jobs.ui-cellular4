@@ -1,0 +1,12 @@
+# Settings UI test: unlock and open Preferences; ui-plan-cellular4 does the navigation and dumps.
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/rwtouch wait 70
+/hakios/bin/rwtouch swipe 0.5 0.985 0.5 0.3 200
+/hakios/bin/rwtouch wait 8
+/hakios/bin/rwtouch swipe 0.5 0.985 0.5 0.3 200
+/hakios/bin/rwtouch wait 5
+/hakios/bin/rwtouch open com.apple.Preferences wait 3
+/bin/ps -A

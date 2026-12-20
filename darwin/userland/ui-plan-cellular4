@@ -1,0 +1,20 @@
+# Settings: back to the root, open Cellular by its label, then stay there and dump it.
+wait 30
+dump
+scroll -20
+tap Back
+wait 2
+tap Settings
+wait 2
+scroll -20
+tap Cellular
+wait 12
+dump
+scroll 1
+dump
+scroll -1
+dump
+wait 60
+dump
+wait 60
+dump
