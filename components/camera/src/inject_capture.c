@@ -1342,7 +1342,52 @@ format_by_resolving(Class self, SEL selector, id requirements, BOOL print_errors
 	id format = original_format_by_resolving(self, selector, requirements, print_errors);
 
 	if (format == NULL) {
-		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: NIL for %s\n", object_text(requirements));
+		/*
+		 * Which of the requirements the others cannot meet: the array is resolved again with
+		 * one element's width and height changed to the other's (the element is put back
+		 * after). 1654x1240 (the preview) and 1440x1080 (the movie pipeline's plist format)
+		 * are the pair v55 found; either way round is tried.
+		 */
+		static const struct { long from_w, from_h, to_w, to_h; } swaps[] = {
+			{ 1440, 1080, 1654, 1240 },
+			{ 1654, 1240, 1440, 1080 },
+		};
+		id resolved = NULL;
+
+		say("hakios: cameracaptured: BWVideoFormat formatByResolvingRequirements: NIL for %s (print errors %d)\n",
+		    object_text(requirements), (int)print_errors);
+		if (requirements != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements,
+		    sel_registerName("respondsToSelector:"), sel_registerName("objectAtIndex:"))) {
+			long count = ((long (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("count"));
+
+			for (unsigned k = 0; k < sizeof(swaps) / sizeof(swaps[0]) && resolved == NULL; k++) {
+				for (long i = 0; i < count && i < 8; i++) {
+					id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+					long width, height;
+
+					if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(one, sel_registerName("respondsToSelector:"),
+					    sel_registerName("setWidth:"))) {
+						continue;
+					}
+					width = (long)((long (*)(id, SEL))objc_msgSend)(one, sel_registerName("width"));
+					height = (long)((long (*)(id, SEL))objc_msgSend)(one, sel_registerName("height"));
+					if (width != swaps[k].from_w || height != swaps[k].from_h) {
+						continue;
+					}
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), swaps[k].to_w);
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), swaps[k].to_h);
+					resolved = original_format_by_resolving(self, selector, requirements, NO);
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), width);
+					((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), height);
+					say("hakios: cameracaptured:   requirement %ld at %p resized %ldx%ld -> %ldx%ld: %s\n", i, one,
+					    swaps[k].from_w, swaps[k].from_h, swaps[k].to_w, swaps[k].to_h, object_text(resolved));
+					break;
+				}
+			}
+		}
+		if (resolved != NULL) {
+			return resolved;        /* (the requirements are as they were; the format is the resolved one) */
+		}
 		if (requirements != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements,
 		    sel_registerName("respondsToSelector:"), sel_registerName("objectAtIndex:"))) {
 			long count = ((long (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("count"));
@@ -1465,7 +1510,7 @@ resolve_connection(id self, SEL selector)
 		static unsigned dumped;
 
 		say("hakios: cameracaptured: connection %s: resolveCommonBufferFormat = 0\n", object_text(self));
-		if (dumped++ < 20) {
+		if (dumped++ < 1000) {
 			say("hakios: cameracaptured:   the dump begins\n");
 			dump_connection(self);
 			say("hakios: cameracaptured:   the dump ends\n");
