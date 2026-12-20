@@ -964,7 +964,7 @@ cc_scan_stk_class(Class cls, int hook)
 		say_raw(line);
 		if (hook && cc_orig_stk == NULL && args == 4 && types != NULL && types[0] == 'v' &&
 		    strstr(types, "@?") != NULL) {
-			cc_orig_stk = (void *)method_getImplementation(methods[i]);
+			cc_orig_stk = (void (*)(id, SEL, id, void (^)(id, id)))method_getImplementation(methods[i]);
 			method_setImplementation(methods[i], (IMP)cc_stk_stub);
 			say_raw("hakios.commcenter: getSIMToolkitMenuForContext stubbed\n");
 		}
