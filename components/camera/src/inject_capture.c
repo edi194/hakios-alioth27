@@ -1415,6 +1415,31 @@ format_by_resolving(Class self, SEL selector, id requirements, BOOL print_errors
 					all_any = false;
 				}
 			}
+			/*
+			 * A requirement replaced by the output's own format requirements (the whole
+			 * object, dimensions and pixel formats), the array resolved, and the old
+			 * requirement put back: the array is the caller's, and is left as it was.
+			 */
+			if (all_any && resolving_output_format != NULL &&
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(resolving_output_format, sel_registerName("respondsToSelector:"),
+			    sel_registerName("formatRequirements")) &&
+			    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements, sel_registerName("respondsToSelector:"),
+			    sel_registerName("replaceObjectAtIndex:withObject:"))) {
+				id replacement = attribute_of(resolving_output_format, "formatRequirements");
+				id old_requirement = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), 0);
+
+				if (replacement != NULL && old_requirement != NULL) {
+					((id (*)(id, SEL))objc_msgSend)(old_requirement, sel_registerName("retain"));
+					((void (*)(id, SEL, long, id))objc_msgSend)(requirements,
+					    sel_registerName("replaceObjectAtIndex:withObject:"), 0, replacement);
+					resolved = original_format_by_resolving(self, selector, requirements, NO);
+					((void (*)(id, SEL, long, id))objc_msgSend)(requirements,
+					    sel_registerName("replaceObjectAtIndex:withObject:"), 0, old_requirement);
+					((void (*)(id, SEL))objc_msgSend)(old_requirement, sel_registerName("release"));
+					say("hakios: cameracaptured:   requirement 0 at %p replaced by the output's format requirements %s: %s\n",
+					    old_requirement, object_text(replacement), object_text(resolved));
+				}
+			}
 			for (long i = 0; i < count && i < 8 && all_any; i++) {
 				id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
 
@@ -1467,7 +1492,7 @@ static connection_format_fn original_resolve_connection;
 
 /* what one side of a connection has for a media key: its configuration and requirements */
 static void
-dump_media_configuration(const char *side, id object, id key)
+dump_media_configuration(const char *side, id object, id key, bool full)
 {
 	SEL configuration_sel = sel_registerName("mediaConfigurationForAttachedMediaKey:");
 	SEL properties_sel = sel_registerName("mediaPropertiesForAttachedMediaKey:");
@@ -1497,7 +1522,14 @@ dump_media_configuration(const char *side, id object, id key)
 	}
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), properties_sel)) {
 		properties = ((id (*)(id, SEL, id))objc_msgSend)(object, properties_sel, key);
-		if (properties != NULL) {
+		if (!full) {
+		/* (the input side's objects are described by class only: their -description crashed, v59) */
+		say("hakios: cameracaptured:     %s, key %s: configuration %s (%p), requirements %s (%p), properties %s (%p)\n", side,
+		    object_text(key), object_getClassName(configuration), configuration, object_getClassName(requirements),
+		    requirements, object_getClassName(properties), properties);
+		return;
+	}
+	if (properties != NULL) {
 			format = attribute_of(properties, "resolvedFormat");
 			video_format = attribute_of(properties, "resolvedVideoFormat");
 			live_format = attribute_of(properties, "liveFormat");
@@ -1542,10 +1574,10 @@ dump_connection(id connection)
 
 			for (long i = 0; i < count && i < 6; i++) {
 				dump_media_configuration(side == 0 ? "output" : "input", object,
-				    ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i));
+				    ((id (*)(id, SEL, long))objc_msgSend)(keys, sel_registerName("objectAtIndex:"), i), side == 0);
 			}
 		}
-		dump_media_configuration(side == 0 ? "output" : "input", object, (id)CFSTR("PrimaryFormat"));
+		dump_media_configuration(side == 0 ? "output" : "input", object, (id)CFSTR("PrimaryFormat"), side == 0);
 	}
 }
 
