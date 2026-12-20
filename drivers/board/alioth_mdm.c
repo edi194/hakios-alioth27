@@ -5495,9 +5495,11 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 	for (;;) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 		__atomic_store_n(&mdm_bringing_up, 1u, __ATOMIC_RELEASE);
+		bool powered = false;
 		if (ok && mdm_step >= 2) {
 			uint32_t twice = 0;
 
+			powered = true;
 			ok = step_power();
 			/* mdm_double_reset=1 (diagnosis): the first bring-up's IP_HW0 RX START failed and
 			 * worked after another reset; a second power-on sequence here tries that without
@@ -5552,7 +5554,14 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 			break;
 		}
 		__atomic_store_n(&mdm_restart_req, 0, __ATOMIC_RELEASE);
-		mdm_restart_count++;
+		/* Only a bring-up that actually powered the modem spends the budget. A missing image
+		 * (step_pon_find/images_ready false) used to burn one restart per second without any
+		 * reset, which is how a run reached 6/6 with a single power-on in its log. */
+		if (powered) {
+			mdm_restart_count++;
+		} else {
+			say("mdm: cc: no power-on ran; the restart budget stays at %u/%u\n", mdm_restart_count, MDM_MAX_RESTARTS);
+		}
 		ok = step_pon_find() && images_ready();
 	}
 	__atomic_store_n(&mdm_link_state, 0, __ATOMIC_RELEASE);
