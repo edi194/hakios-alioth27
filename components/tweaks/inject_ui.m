@@ -525,7 +525,7 @@ ui_log_ivars(id object, const char *tag)
 			snprintf(line, sizeof line, "ui-cell: %s %s.%s = %.190s\n", tag, class_getName(cls), name, text);
 			say("%s", line);
 		} else if (strchr("cBiIqQ", type[0]) != NULL) {
-			const char *at = (const char *)(void *)object + offset;
+			const char *at = (const char *)(__bridge void *)object + offset;
 			long long value = 0;
 
 			switch (type[0]) {
