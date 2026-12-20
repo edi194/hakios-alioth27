@@ -288,6 +288,13 @@ config SPEAKER_AMPS
 	help
 	  The amplifiers found on their bus and their state said (board/speaker.c, speaker_probe=).
 
+config SPEAKER_CS35L41
+	bool "A look at the Cirrus CS35L41 speaker amplifiers on I2C"
+	default y
+	select QCOM_TLMM
+	help
+	  The two CS35L41 amplifiers found on their bus and their chip IDs said (board/cs35l41.c, cs35l41=1).
+
 config HAPTIC
 	bool "The vibration motor's driver chip"
 	default y

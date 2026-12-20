@@ -107,7 +107,9 @@ hakios_geni_i2c_setup(struct hakios_geni_i2c *i2c, uint32_t bus_hz)
 	if (!i2c->se.saved) {
 		i2c->found_scl = hakios_geni_se_rd(&i2c->se, GENI_I2C_SCL_COUNTERS);
 	}
-	hakios_geni_se_init(&i2c->se, i2c->se.tx_depth - 1, i2c->se.tx_depth, GENI_SE_M_POLLED, 0);
+	/* Linux's M_COMMON_GENI_M_IRQ_EN and the FIFO mode's bits: what a working engine has (probe15: SE4's
+	 * M_IRQ_EN is 0x7fc0007f); no GP IRQs, no secondary sequencer bit */
+	hakios_geni_se_init(&i2c->se, i2c->se.tx_depth - 1, i2c->se.tx_depth, 0x7fc0007fu, 0);
 	(void)hakios_geni_se_packing(&i2c->se, 8, 4, true, true, true);
 	(void)hakios_geni_se_clock(&i2c->se, i2c->clock_select, t->divider, false);
 	hakios_geni_se_wr(&i2c->se, GENI_I2C_SCL_COUNTERS, (uint32_t)t->high << 20 | (uint32_t)t->low << 10 | t->cycle);

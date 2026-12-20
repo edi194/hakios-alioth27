@@ -54,6 +54,18 @@ bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 void hakios_audio_init(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
+void hakios_cs35l41_init(void);        /* boot-arg cs35l41=1: a look at the two CS35L41 amplifiers */
+void hakios_cs35l41_probe(void);       /* again, once the MI2S port runs (their bit clock): sound.c calls it */
+bool hakios_cs35l41_prepare(void);     /* the protection firmware loaded once (a guard inside); the output not started */
+bool hakios_cs35l41_start(void);       /* the output: GLOBAL_EN, mailbox 2, unmute, from -40 dB */
+bool hakios_cs35l41_volume(uint32_t below); /* digital volume of both, in eighths of a dB of attenuation, ramped */
+bool hakios_cs35l41_healthy(void);     /* the hardware fault mask and the protection DSP's error word of both */
+void hakios_cs35l41_stop(void);        /* mute, mailbox 1, GLOBAL_EN off; the firmware remains loaded */
+void hakios_cs35l41_suspend(void);     /* stop, without a reset */
+void hakios_cs35l41_resume(void);      /* chip ID/OTP checked; the firmware forgotten if they do not answer */
+void hakios_cs35l41_quiesce(void);     /* mute and GLOBAL_EN off at once, no mailbox wait: on a panic's way out */
+uint32_t hakios_cs35l41_monitor(bool tell); /* the protection DSP does the monitoring itself: 0 */
+void hakios_cs35l41_after_tone(void);  /* what they latched of the tone: sound.c calls it after it ends */
 void hakios_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/board/haptic.c) */
 void hakios_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
 void hakios_haptic_pretend(uint32_t peak); /* a test's stand-in for Darwin's waveform: as if a write of this loudness came */
