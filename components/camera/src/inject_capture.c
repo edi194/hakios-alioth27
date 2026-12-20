@@ -578,7 +578,7 @@ static attribute_getter original_device_type, original_position, original_source
 static const char *
 object_text(id object)
 {
-	static char buffers[8][512];
+	static char buffers[24][512];
 	static unsigned n;
 	char *buffer = buffers[n++ % 8];
 	const char *text = NULL;
@@ -1334,6 +1334,9 @@ graph_commit_configuration(id self, SEL selector, long long configuration, id *e
 /* the one call every media key's resolution ends in: the requirements of both sides, and what comes of them */
 typedef id (*resolve_format_fn)(Class, SEL, id, BOOL);
 static resolve_format_fn original_format_by_resolving;
+
+/* the output's format, while its connection resolves: for requirements with no dimensions at all */
+static id resolving_output_format;
 static unsigned resolve_format_told;
 
 static id
@@ -1383,6 +1386,49 @@ format_by_resolving(Class self, SEL selector, id requirements, BOOL print_errors
 					    swaps[k].from_w, swaps[k].from_h, swaps[k].to_w, swaps[k].to_h, object_text(resolved));
 					break;
 				}
+			}
+		}
+		if (resolved == NULL && requirements != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(requirements,
+		    sel_registerName("respondsToSelector:"), sel_registerName("objectAtIndex:"))) {
+			/*
+			 * Every requirement [any] in width and height: there is no dimension for a video format.
+			 * The output's own format's dimensions are given to one requirement (the preview's,
+			 * 1654x1240, when there are none), and the array resolved again.
+			 */
+			long count = ((long (*)(id, SEL))objc_msgSend)(requirements, sel_registerName("count"));
+			long width = 1654, height = 1240;
+			bool all_any = true;
+
+			if (resolving_output_format != NULL) {
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(resolving_output_format, sel_registerName("respondsToSelector:"),
+				    sel_registerName("width")) && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(resolving_output_format,
+				    sel_registerName("respondsToSelector:"), sel_registerName("height"))) {
+					width = (long)((long (*)(id, SEL))objc_msgSend)(resolving_output_format, sel_registerName("width"));
+					height = (long)((long (*)(id, SEL))objc_msgSend)(resolving_output_format, sel_registerName("height"));
+				}
+			}
+			for (long i = 0; i < count && i < 8; i++) {
+				id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(one, sel_registerName("respondsToSelector:"), sel_registerName("width")) &&
+				    (long)((long (*)(id, SEL))objc_msgSend)(one, sel_registerName("width")) != 0) {
+					all_any = false;
+				}
+			}
+			for (long i = 0; i < count && i < 8 && all_any; i++) {
+				id one = ((id (*)(id, SEL, long))objc_msgSend)(requirements, sel_registerName("objectAtIndex:"), i);
+
+				if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(one, sel_registerName("respondsToSelector:"), sel_registerName("setWidth:"))) {
+					continue;
+				}
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), width);
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), height);
+				resolved = original_format_by_resolving(self, selector, requirements, NO);
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setWidth:"), 0);
+				((void (*)(id, SEL, long))objc_msgSend)(one, sel_registerName("setHeight:"), 0);
+				say("hakios: cameracaptured:   requirement %ld at %p given %ldx%ld (all [any]): %s\n", i, one, width, height,
+				    object_text(resolved));
+				break;
 			}
 		}
 		if (resolved != NULL) {
@@ -1460,7 +1506,7 @@ dump_media_configuration(const char *side, id object, id key)
 	say("hakios: cameracaptured:     %s, key %s: configuration %s (%p), requirements %s (%p), properties %s (%p); "
 	    "passthrough %d, driving input %d (%s), resolved format %s (%p), resolved video format %s (%p), live format %s (%p), "
 	    "format %s (%p), video format %s (%p)\n", side, object_text(key), object_text(configuration), configuration,
-	    object_text(requirements), requirements, object_text(properties), properties, passthrough, driving,
+	    object_text(requirements), requirements, object_getClassName(properties), properties, passthrough, driving,
 	    object_text(driving_key), object_text(format), format, object_text(video_format), video_format,
 	    object_text(live_format), live_format, object_text(attribute_of(object, "format")), attribute_of(object, "format"),
 	    object_text(attribute_of(object, "videoFormat")), attribute_of(object, "videoFormat"));
@@ -1561,7 +1607,13 @@ resolve_connection(id self, SEL selector)
 			}
 		}
 	}
-	resolved = original_resolve_connection(self, selector);
+	{
+		id previous = resolving_output_format;
+
+		resolving_output_format = attribute_of(output, "format");
+		resolved = original_resolve_connection(self, selector);
+		resolving_output_format = previous;
+	}
 	if (passthrough > 0) {
 		/* (only on the same configuration: resolution may have replaced it, and then it has been freed) */
 		if (attribute_of(output, "primaryMediaConfiguration") == configuration && !resolved) {
