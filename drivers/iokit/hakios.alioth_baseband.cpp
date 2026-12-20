@@ -2748,6 +2748,7 @@ bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
   IOLockUnlock(bb_lock);
   (void)bb_nub_service->messageClients(0xE3FF8000u, nullptr, 0);
   BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent\n");
+  mdm_milestone("reset event 0xE3FF8000 to ABM");
 }
 
 static void

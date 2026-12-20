@@ -182,8 +182,9 @@ mdm_say(const char *format, ...)
  * (an IP_HW0 open, the activation phases) is otherwise lost. Callers: this file and the CommCenter
  * bridge (umi_baseband.h).
  */
-#define MDM_MILESTONES          32
-#define MDM_MILESTONE_LEN       160
+static uint64_t since_reset_ms(void);
+#define MDM_MILESTONES          64
+#define MDM_MILESTONE_LEN       176
 static char mdm_milestones[MDM_MILESTONES][MDM_MILESTONE_LEN];
 static uint32_t mdm_milestone_head, mdm_milestone_count;
 
@@ -194,8 +195,16 @@ mdm_milestone(const char *format, ...)
 	va_list list;
 	size_t n;
 
+	/* Each kept line carries the modem time it happened at, so the ring alone gives the order
+	 * and the durations even when the log around it is gone. */
+	const uint64_t at_ms = since_reset_ms();
+	int used = snprintf(line, sizeof(line), "[%llu ms] ", (unsigned long long)at_ms);
+
+	if (used < 0 || (size_t)used >= sizeof(line)) {
+		return;
+	}
 	va_start(list, format);
-	vsnprintf(line, sizeof(line), format, list);
+	vsnprintf(line + used, sizeof(line) - (size_t)used, format, list);
 	va_end(list);
 	n = strlen(line);
 	while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
