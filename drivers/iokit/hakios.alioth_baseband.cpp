@@ -1306,6 +1306,8 @@ static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
 // baseband every ~12 s ("settings push failed!", "Failure to Push"). With the switch on it is answered "success" here
 // and not sent: the loop ends; the modem's own attach profile stays as it was (a hand-edited APN does not reach it).
 static bool bb_wds_apn_local;
+static uint32_t bb_wds_start_profile;   // wds_start_profile=N: Start Network's profile index rewritten to N
+static uint8_t bb_wds_start_req[192];
 
 static bool bb_wds_attach_push(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
@@ -1545,6 +1547,24 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (said++ < 16)
         BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
+      // wds_start_profile=N: Start Network's TLV 0x31 (the profile index) is rewritten to N. With 0xc7
+      // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
+      if (bb_wds_start_profile && profile && len == 1u && n <= sizeof bb_wds_start_req) {
+        memcpy(bb_wds_start_req, sdu, n);
+        const uint32_t end = 7u + cbd_rd16(bb_wds_start_req + 5);
+        for (uint32_t at = 7u; at + 3u <= end;) {
+          const uint32_t l = cbd_rd16(bb_wds_start_req + at + 1);
+          if (at + 3u + l > end) break;
+          if (bb_wds_start_req[at] == 0x31u && l == 1u) {
+            const uint32_t was = bb_wds_start_req[at + 3];
+            bb_wds_start_req[at + 3] = (uint8_t)bb_wds_start_profile;
+            sdu = bb_wds_start_req;
+            mdm_milestone("WDS 0x20 profile %u -> %u", was, bb_wds_start_profile);
+            break;
+          }
+          at += 3u + l;
+        }
+      }
     }
     // A Stop Network is being processed by the X55: its Apple-private status notifications (0x55xx) are
     // answered here with 0xf (info unavailable, what the X55 itself returned after an answered Stop) for
@@ -3015,6 +3035,7 @@ extern "C" void umi_bb_publish(void)
   if (bb_state_on) BB_LOG("bb_state=1: bootstage and BasebandState published for libTelephonyBasebandDynamic\n");
   int apnlocal = 0;
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
+  (void)PE_parse_boot_argn("wds_start_profile", &bb_wds_start_profile, sizeof bb_wds_start_profile);
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
