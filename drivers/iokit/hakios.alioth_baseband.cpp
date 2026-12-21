@@ -1253,11 +1253,10 @@ static bool bb_cbn_apn_fix(uint32_t service, uint8_t *sdu, uint32_t n)
 static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
   static uint32_t logged;
-  if (service != CBD_SVC_WDS || logged >= 64 || !cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
+  if (service != CBD_SVC_WDS || logged >= 256 || !cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
   const uint32_t msg = cbd_rd16(sdu + 3);
-  // Requests and answers: 0x30/0x85/0x3e/0x5566 are the ones that failed in 2026-12-20's run.
-  if (msg != 0x0020u && msg != 0x0027u && msg != 0x0028u && msg != 0x00c7u && msg != 0x0030u && msg != 0x0085u &&
-      msg != 0x003eu && msg != 0x5566u) return;
+  // Every WDS request and answer, by TLV type (values only for the APN, as before): the 2026-12-20
+  // run left 0x30/0x85/0x3e/0x5566 unidentified and the ring alone cannot say which field failed.
   char desc[160];
   uint32_t used = 0, end = 7u + cbd_rd16(sdu + 5);
   desc[0] = 0;
@@ -1456,6 +1455,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     // whole context activation on it. Answered here with success, the context goes on to Start Network
     // on the profile the X55 already has. wds_apn_local=1 (the X55 does not get iOS's profile).
     if (bb_wds_apn_local && r.service == CBD_SVC_WDS && cbd_sdu_ok(sdu, n) && sdu[0] == 0u && cbd_rd16(sdu + 3) == 0x00c7u) {
+      bb_wds_tlv_log(r.service, sdu, n);   // the request is answered here, so the forward path never logs it
       const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
       if (m) bb_push(channel, bb_out, m);
       mdm_milestone("WDS 0xc7 answered here (wds_apn_local)");
