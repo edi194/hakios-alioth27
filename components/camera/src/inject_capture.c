@@ -73,6 +73,9 @@ static void say_ivars(id object, const char *label);
 static bool is_class_named(id object, const char *wanted);
 static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink);
 static void *raw_pointer(id object, const char *name);
+static id wired_preview_pipeline;
+static void (*original_set_preview_running)(id, SEL, BOOL);
+static BOOL state_getter(id self, const char *name);
 static id preview_sink_id;     /* the preview sink pipeline's sink ID, from its init */
 static void preview_path(void);
 static uintptr_t cache_slide(void);
@@ -644,6 +647,24 @@ image_queue_render(id self, SEL selector, void *sample_buffer, id input)
 			    raw_pointer(self, "_renderDelegate"), raw_pointer(self, "_previewTapDelegate"),
 			    raw_integer(self, "_imageQueueSlot", 4), raw_integer(self, "_liveConfigurationID", 8),
 			    raw_integer(self, "_numFramesReceivedForCurrentConfiguration", 4));
+			if (original_sink_slot != NULL) {
+				say("hakios: cameracaptured:   its imageQueueSlot getter: %u\n", original_sink_slot(self, sel_registerName("imageQueueSlot")));
+			}
+			if (wired_preview_pipeline != NULL && original_set_preview_running != NULL) {
+				static bool forced;
+
+				if (!forced) {
+					forced = true;
+					say("hakios: cameracaptured:   asking the preview to run, by hand (enabled %d, running %d)\n",
+					    (int)state_getter(wired_preview_pipeline, "previewSinkEnabled"),
+					    (int)state_getter(wired_preview_pipeline, "previewRunning"));
+					original_set_preview_running(wired_preview_pipeline, sel_registerName("setPreviewRunning:"), YES);
+					say("hakios: cameracaptured:   after it: enabled %d, running %d, notified %d\n",
+					    (int)state_getter(wired_preview_pipeline, "previewSinkEnabled"),
+					    (int)state_getter(wired_preview_pipeline, "previewRunning"),
+					    (int)state_getter(wired_preview_pipeline, "imageQueueUpdatedNotificationSent"));
+				}
+			}
 		}
 	}
 	original_image_queue_render(self, selector, sample_buffer, input);
@@ -3568,7 +3589,7 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink)
 	bool running = graph != NULL && class_respondsToSelector(object_getClass(graph), sel_registerName("isRunning")) &&
 	    ((BOOL (*)(id, SEL))objc_msgSend)(graph, sel_registerName("isRunning"));
 
-	(void)pipeline;
+	wired_preview_pipeline = pipeline;
 	say("hakios: cameracaptured: to wire now: sink %s, source preview %s, input %s, graph running %d\n", object_text(sink),
 	    object_text(source_preview), object_text(input), (int)running);
 	if (graph == NULL || sink == NULL || running) {
