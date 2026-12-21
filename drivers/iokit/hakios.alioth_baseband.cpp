@@ -1604,10 +1604,13 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_forward(r, sdu, n);
       break;
     }
-    if (bb_wds_prepare_on && !bb_wds_prepared[slot] && bb_wds_prepare(r.local_port, r.node, r.port))
-      bb_wds_prepared[slot] = 1;
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
+    if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
+      mdm_milestone("WDS prepare try, msg 0x%x", msg);   // says whether this path runs at all
+      if (bb_wds_prepare(r.local_port, r.node, r.port))
+        bb_wds_prepared[slot] = 1;
+    }
     if (msg == WDS_BIND_SUBSCRIPTION) {
       uint32_t len = 0;
       const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
