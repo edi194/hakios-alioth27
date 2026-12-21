@@ -1319,6 +1319,8 @@ static uint32_t bb_wds_start_profile;   // wds_start_profile=N: Start Network's 
 static uint32_t bb_wds_start_family;    // wds_start_family=N: Start Network's IP family (TLV 0x19) rewritten
 static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network without TLV 0x31 (default profile)
 static char bb_wds_start_apn[33];       // wds_start_apn=NAME: TLV 0x14 APN added to Start Network if it has none
+static uint32_t bb_wds_start_insert_family; // wds_start_insert_family=N: TLV 0x19 added when Start has none
+static bool bb_wds_start_minimal;       // wds_start_minimal=1: Start keeps only TLV 0x19
 static uint8_t bb_wds_start_req[192];
 static bool bb_wds_profile_min;         // wds_profile_min=1: 0xc7 is forwarded with only 0x01/0x11/0x14
 
@@ -1585,9 +1587,11 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
       // wds_start_profile=N: Start Network's TLV 0x31 (the profile index) is rewritten to N. With 0xc7
       // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
-      if ((bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip) && n <= sizeof bb_wds_start_req) {
+      if ((bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
+           bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
         const uint32_t end = 7u + cbd_rd16(sdu + 5);
         uint32_t w = 7;
+        bool family_seen = false;
 
         for (uint32_t k = 0; k < 7u; k++) bb_wds_start_req[k] = sdu[k];
         for (uint32_t at = 7u; at + 3u <= end;) {
@@ -1595,13 +1599,24 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
           const uint8_t ty = sdu[at];
 
           if (at + 3u + l > end) break;
-          if (!(bb_wds_start_strip && ty == 0x31u) && w + 3u + l <= sizeof bb_wds_start_req) {
+          if (ty == 0x19u && l == 1u) family_seen = true;
+          if (!(bb_wds_start_strip && ty == 0x31u) && !(bb_wds_start_minimal && ty != 0x19u) &&
+              w + 3u + l <= sizeof bb_wds_start_req) {
             memcpy(bb_wds_start_req + w, sdu + at, 3u + l);
             if (ty == 0x31u && l == 1u && bb_wds_start_profile) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_profile;
             if (ty == 0x19u && l == 1u && bb_wds_start_family) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_family;
             w += 3u + l;
           }
           at += 3u + l;
+        }
+        /* The OnePlus 8 Pro sequence is a Start with only TLV 0x19 (IP family): iOS never sends
+         * one, so it has to be added, not rewritten. */
+        if (!family_seen && bb_wds_start_insert_family && w + 4u <= sizeof bb_wds_start_req) {
+          bb_wds_start_req[w] = 0x19u;
+          bb_wds_start_req[w + 1] = 1u;
+          bb_wds_start_req[w + 2] = 0u;
+          bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_insert_family;
+          w += 4u;
         }
         if (bb_wds_start_apn[0]) {
           uint32_t alen = 0;
@@ -3098,6 +3113,9 @@ extern "C" void umi_bb_publish(void)
   (void)PE_parse_boot_argn("wds_start_profile", &bb_wds_start_profile, sizeof bb_wds_start_profile);
   (void)PE_parse_boot_argn("wds_start_family", &bb_wds_start_family, sizeof bb_wds_start_family);
   (void)PE_parse_boot_argn("wds_start_apn", bb_wds_start_apn, sizeof bb_wds_start_apn);
+  (void)PE_parse_boot_argn("wds_start_insert_family", &bb_wds_start_insert_family, sizeof bb_wds_start_insert_family);
+  uint32_t start_min = 0;
+  bb_wds_start_minimal = PE_parse_boot_argn("wds_start_minimal", &start_min, sizeof start_min) && start_min != 0;
   uint32_t start_strip = 0;
   bb_wds_start_strip = PE_parse_boot_argn("wds_start_strip", &start_strip, sizeof start_strip) && start_strip != 0;
   uint32_t profile_min = 0;
