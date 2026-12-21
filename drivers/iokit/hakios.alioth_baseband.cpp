@@ -1276,6 +1276,11 @@ static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
       used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s01=%u/%u", used ? " " : "", v[0], v[1]);
     } else if (t == 0x31u && l == 1u) {
       used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s31=%u", used ? " " : "", v[0]);
+    } else if ((t == 0x01u || t == 0x02u || t == 0x10u || t == 0x11u) && l <= 8u) {
+      // The error and call-end reason TLVs: their values are the whole point.
+      used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x=", used ? " " : "", t);
+      for (uint32_t k = 0; k < l && used + 3u < sizeof desc; k++)
+        used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%02x", v[k]);
     } else {
       used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x:%u", used ? " " : "", t, l);
     }
