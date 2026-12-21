@@ -73,7 +73,72 @@ static void say_ivars(id object, const char *label);
 static bool is_class_named(id object, const char *wanted);
 static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink);
 static void *raw_pointer(id object, const char *name);
+static long long raw_integer(id object, const char *name, int size);
+static unsigned (*original_sink_slot)(id, SEL);
 static id wired_preview_pipeline;
+
+/* a CMCapture string by name (its data symbol holds the CFString) */
+static CFStringRef
+cache_string(const char *name)
+{
+	char underscored[160];
+	void *symbol = dlsym(RTLD_DEFAULT, name);
+
+	if (symbol == NULL) {
+		snprintf(underscored, sizeof(underscored), "_%s", name);
+		symbol = dlsym(RTLD_DEFAULT, underscored);
+	}
+	return symbol != NULL ? *(CFStringRef *)symbol : NULL;
+}
+
+/*
+ * The image queue's payload, stashed where -_captureSession_commitInflightConfiguration
+ * sends it from: the one the normal append method would have built. The keys are
+ * CMCapture's own, found by name; the queue and slot are the sink's.
+ */
+static void
+stash_image_queue_payload(id pipeline, id sink)
+{
+	CFStringRef queue_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueue");
+	CFStringRef slot_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueSlot");
+	CFStringRef width_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueWidth");
+	CFStringRef height_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueHeight");
+	CFStringRef rotation_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_RotationDegrees");
+	void *queue = raw_pointer(sink, "_imageQueue");
+	long long slot = original_sink_slot != NULL ? (long long)original_sink_slot(sink, sel_registerName("imageQueueSlot")) : -1;
+	long long width = 1654, height = 1240, rotation = raw_integer(pipeline, "_previewRotationDegrees", 4);
+	Ivar ivar = class_getInstanceVariable(object_getClass(pipeline),
+	    "_imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration");
+	CFNumberRef slot_number = NULL, width_number = NULL, height_number = NULL, rotation_number = NULL;
+	CFDictionaryRef payload = NULL;
+
+	if (queue_key == NULL || slot_key == NULL || width_key == NULL || height_key == NULL || rotation_key == NULL) {
+		say("hakios: cameracaptured: the image queue payload's keys are not all found (%d %d %d %d %d)\n",
+		    queue_key != NULL, slot_key != NULL, width_key != NULL, height_key != NULL, rotation_key != NULL);
+		return;
+	}
+	if (ivar == NULL || queue == NULL) {
+		say("hakios: cameracaptured: no payload stashed: ivar %s, image queue %p\n", ivar != NULL ? "found" : "absent", queue);
+		return;
+	}
+	slot_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &slot);
+	width_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &width);
+	height_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
+	rotation_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &rotation);
+	if (slot_number != NULL && width_number != NULL && height_number != NULL && rotation_number != NULL) {
+		const void *keys[] = { queue_key, slot_key, width_key, height_key, rotation_key };
+		const void *values[] = { queue, slot_number, width_number, height_number, rotation_number };
+
+		payload = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+	CFRelease(slot_number); CFRelease(width_number); CFRelease(height_number); CFRelease(rotation_number);
+	if (payload != NULL) {
+		object_setIvar(pipeline, ivar, (id)payload);
+		say("hakios: cameracaptured: the image queue payload stashed: %s\n", object_text(payload));
+	} else {
+		say("hakios: cameracaptured: the image queue payload could not be made\n");
+	}
+}
 static void (*original_set_preview_running)(id, SEL, BOOL);
 static BOOL state_getter(id self, const char *name);
 static id preview_sink_id;     /* the preview sink pipeline's sink ID, from its init */
@@ -3657,6 +3722,9 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink)
 		    sel_registerName("connectOutput:toInput:pipelineStage:deferredAttach:"), source_preview, input, 0, NO);
 		say("hakios: cameracaptured:   connect %s -> %s at stage 0: %d\n", object_text(source_preview),
 		    object_text(input), connected);
+		if (connected == 0) {
+			stash_image_queue_payload(pipeline, sink);
+		}
 	}
 }
 
