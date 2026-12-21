@@ -526,6 +526,57 @@ fourcc(unsigned code)
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 /* the preview's way out: the image queue sink takes the buffers the window server shows */
+static void (*original_sink_prepare)(id, SEL);
+static void (*original_sink_make_live)(id, SEL);
+static void (*original_sink_frame_sender)(id, SEL);
+static id (*original_sink_image_queue)(id, SEL);
+static unsigned (*original_sink_slot)(id, SEL);
+
+static void
+sink_prepare(id self, SEL sel)
+{
+	say("hakios: cameracaptured: the image queue sink prepares its configuration\n");
+	original_sink_prepare(self, sel);
+}
+
+static void
+sink_make_live(id self, SEL sel)
+{
+	say("hakios: cameracaptured: the image queue sink makes its configuration live\n");
+	original_sink_make_live(self, sel);
+}
+
+static void
+sink_frame_sender(id self, SEL sel)
+{
+	say("hakios: cameracaptured: the image queue sink makes its frame sender\n");
+	original_sink_frame_sender(self, sel);
+}
+
+static id
+sink_image_queue(id self, SEL sel)
+{
+	id queue = original_sink_image_queue(self, sel);
+	static unsigned told;
+
+	if (told++ < 8) {
+		say("hakios: cameracaptured: the image queue sink's image queue: %s\n", object_text(queue));
+	}
+	return queue;
+}
+
+static unsigned
+sink_slot(id self, SEL sel)
+{
+	unsigned slot = original_sink_slot(self, sel);
+	static unsigned told;
+
+	if (told++ < 8) {
+		say("hakios: cameracaptured: the image queue sink's slot: %u\n", slot);
+	}
+	return slot;
+}
+
 typedef void (*image_queue_render_fn)(id, SEL, void *, id);
 static image_queue_render_fn original_image_queue_render;
 
@@ -1407,6 +1458,7 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 			    sel_registerName("initWithHFRSupport:ispJitterCompensationEnabled:clientAuditToken:sinkID:"
 			    "frameRateEnforcementEnabled:sharesBuffersWithPrimaryImageQueue:"), NO, NO, token, sink_id, NO, NO) : NULL;
 			say("hakios: cameracaptured: made image queue sink node %s\n", object_text(node));
+			say_ivars(node, "the image queue sink node");
 			if (node != NULL) {
 				image_queue_sink = node;
 			}
@@ -3188,6 +3240,32 @@ camera_init(void)
 		Class cls = objc_getClass("BWImageQueueSinkNode");
 		IMP was;
 
+		if (cls != NULL) {
+			unsigned count = 0;
+			Method *methods = class_copyMethodList(cls, &count);
+
+			say("hakios: cameracaptured: BWImageQueueSinkNode, %u method(s):\n", count);
+			for (unsigned i = 0; i < count; i++) {
+				say("hakios: cameracaptured:   -%s type %s\n", sel_getName(method_getName(methods[i])),
+				    method_getTypeEncoding(methods[i]));
+			}
+			free(methods);
+		}
+		if (replace("BWImageQueueSinkNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)sink_prepare, &was)) {
+			original_sink_prepare = (void (*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "_makeCurrentConfigurationLive", "v@:", (IMP)sink_make_live, &was)) {
+			original_sink_make_live = (void (*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "_createFrameSender", "v@:", (IMP)sink_frame_sender, &was)) {
+			original_sink_frame_sender = (void (*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "imageQueue", "@@:", (IMP)sink_image_queue, &was)) {
+			original_sink_image_queue = (id (*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "imageQueueSlot", "I@:", (IMP)sink_slot, &was)) {
+			original_sink_slot = (unsigned (*)(id, SEL))was;
+		}
 		if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)image_queue_render, &was)) {
 			original_image_queue_render = (image_queue_render_fn)was;
 			say("hakios: cameracaptured: BWImageQueueSinkNode -renderSampleBuffer:forInput: hooked\n");
