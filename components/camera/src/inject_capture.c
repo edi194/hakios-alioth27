@@ -1335,13 +1335,19 @@ alloc_instead(id self, SEL selector)
 /* the preview sink pipeline's init: the image queue sink node it is given (nil is the question) */
 typedef id (*preview_full_fn)(id, SEL, id, id, id, id, id, id, id, id, id, id, id, id, id);
 static preview_full_fn original_preview_full;
+static const char *preview_full_encoding;
 
 static id
 preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_raw, id hue_map, id image_queue_sink,
     id graph, id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
 {
-	say("hakios: cameracaptured: preview pipeline init: image queue sink node %s, source preview %s, stills %s\n",
-	    object_text(image_queue_sink), object_text(source_preview), object_text(stills));
+	say("hakios: cameracaptured: preview pipeline init, %s: %s [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s]\n",
+	    preview_full_encoding != NULL ? preview_full_encoding : "(no encoding)",
+	    object_getClassName(configuration), object_getClassName(source_preview), object_getClassName(sensor_raw),
+	    object_getClassName(hue_map), object_getClassName(image_queue_sink), object_getClassName(graph),
+	    object_getClassName(name), object_getClassName(scheduler), object_getClassName(device),
+	    object_getClassName(tap), object_getClassName(zoom), object_getClassName(personal),
+	    object_getClassName(stills));
 	id made = original_preview_full(self, sel, configuration, source_preview, sensor_raw, hue_map, image_queue_sink,
 	    graph, name, scheduler, device, tap, zoom, personal, stills);
 
@@ -3020,7 +3026,9 @@ camera_init(void)
 
 		if (m != NULL && types_are(m, "@@:@@@@@@@@@@@@@")) {
 			original_preview_full = (preview_full_fn)method_setImplementation(m, (IMP)preview_full);
-			say("hakios: cameracaptured: FigCapturePreviewSinkPipeline init (with image queue sink node) hooked\n");
+			preview_full_encoding = method_getTypeEncoding(m);
+			say("hakios: cameracaptured: FigCapturePreviewSinkPipeline init (with image queue sink node) hooked, type %s\n",
+			    preview_full_encoding);
 		} else {
 			say("hakios: cameracaptured: no FigCapturePreviewSinkPipeline init of 13 objects (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
