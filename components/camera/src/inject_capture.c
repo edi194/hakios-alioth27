@@ -657,6 +657,34 @@ sink_configuration(id self, SEL sel, long long configuration, id format, id inpu
 		say("hakios: cameracaptured:   the payload ivar after the live configuration: %s (sent %d)\n",
 		    object_text(attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")),
 		    (int)state_getter(wired_preview_pipeline, "imageQueueUpdatedNotificationSent"));
+		/*
+		 * The commit sent it before the application had attached its layer (v90: sent set 1,
+		 * and no ImageQueueUpdated in the application), so it is sent again now, with the
+		 * session's own post function (0x1b0ad30dc in the cache).
+		 */
+		if (wired_capture_session != NULL) {
+			CFStringRef notification = cache_string("kFigCaptureSessionVideoPreviewSinkNotification_ImageQueueUpdated");
+			id payload = attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration");
+
+			say("hakios: cameracaptured:   the notification %s, the payload %s\n", object_text((id)notification),
+			    object_text(payload));
+			if (notification != NULL && payload != NULL) {
+				uintptr_t slide = cache_slide();
+				void (*post)(id, id, id) = (void (*)(id, id, id))(0x1b0ad30dc + slide);
+
+				if (original_set_image_queue_sent != NULL) {
+					original_set_image_queue_sent(wired_preview_pipeline,
+					    sel_registerName("setImageQueueUpdatedNotificationSent:"), NO);
+				}
+				say("hakios: cameracaptured:   posting %p with session %s\n", post, object_text(wired_capture_session));
+				post(wired_capture_session, (id)notification, payload);
+				say("hakios: cameracaptured:   posted\n");
+				if (original_set_image_queue_sent != NULL) {
+					original_set_image_queue_sent(wired_preview_pipeline,
+					    sel_registerName("setImageQueueUpdatedNotificationSent:"), YES);
+				}
+			}
+		}
 	}
 }
 

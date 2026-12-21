@@ -448,6 +448,9 @@ set_session(id self, SEL sel, id session)
 	static bool told;
 
 	say("hakios: Camera: preview layer %s -setSession: %s\n", object_getClassName(self), object_getClassName(session));
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("sinkID"))) {
+		say("hakios: Camera:   its sink ID: %s\n", desc_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("sinkID"))));
+	}
 	original_set_session(self, sel, session);
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("connection"))) {
 		say("hakios: Camera:   its connection: %s\n", desc_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("connection"))));
