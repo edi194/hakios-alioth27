@@ -1452,6 +1452,15 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
       break;
     }
+    // WDS Modify Profile Settings (0xc7): the X55 answers QMI_ERR_INTERNAL and CommCenter gives up the
+    // whole context activation on it. Answered here with success, the context goes on to Start Network
+    // on the profile the X55 already has. wds_apn_local=1 (the X55 does not get iOS's profile).
+    if (bb_wds_apn_local && r.service == CBD_SVC_WDS && cbd_sdu_ok(sdu, n) && sdu[0] == 0u && cbd_rd16(sdu + 3) == 0x00c7u) {
+      const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (m) bb_push(channel, bb_out, m);
+      mdm_milestone("WDS 0xc7 answered here (wds_apn_local)");
+      break;
+    }
     if (r.service == CBD_SVC_NAS && cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST && cbd_rd16(sdu + 3) == 0x0045u) {
       uint32_t blen = 0;
       const uint8_t *bv = cbd_find(sdu, n, 0x01, &blen);
