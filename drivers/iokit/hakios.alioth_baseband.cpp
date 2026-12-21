@@ -1685,8 +1685,9 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         bb_wds_start_req[6] = (uint8_t)((w - 7u) >> 8);
         sdu = bb_wds_start_req;
         n = w;
-        mdm_milestone("WDS 0x20 rewritten: %u bytes, profile %u, family %u, strip %u", w - 7u, bb_wds_start_profile,
-          bb_wds_start_family, bb_wds_start_strip ? 1u : 0u);
+        mdm_milestone("WDS 0x20 rewritten: %u bytes, profile %u, family %u, strip %u, prepared %u", w - 7u,
+          bb_wds_start_profile, bb_wds_start_family, bb_wds_start_strip ? 1u : 0u,
+          slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u);
       }
     }
     // A Stop Network is being processed by the X55: its Apple-private status notifications (0x55xx) are
