@@ -1485,6 +1485,56 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 			}
 		}
 	}
+	/*
+	 * The preview connection's output geometry: the movie pipeline's 1440x1080 came into
+	 * the resolution because the preview connection said nothing (Scion's note). The
+	 * source preview output's own format is written into it where it is 0.
+	 */
+	{
+		id connection = attribute_of(configuration, "videoPreviewSinkConnectionConfiguration");
+
+		if (connection == NULL) {
+			for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+				Ivar ivar = class_getInstanceVariable(c, "_videoPreviewSinkConnectionConfiguration");
+
+				if (ivar != NULL) {
+					connection = object_getIvar(configuration, ivar);
+					break;
+				}
+			}
+		}
+		if (connection != NULL) {
+			id source_format = attribute_of(source_preview, "format");
+			long width = 0, height = 0;
+			unsigned pixel = 0;
+			long was_width = 0, was_height = 0;
+			unsigned was_pixel = 0;
+			SEL width_sel = sel_registerName("outputWidth"), height_sel = sel_registerName("outputHeight");
+			SEL pixel_sel = sel_registerName("outputFormat");
+
+			if (source_format != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(source_format,
+			    sel_registerName("respondsToSelector:"), sel_registerName("width"))) {
+				width = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("width"));
+				height = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("height"));
+				pixel = (unsigned)((unsigned (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("pixelFormat"));
+			}
+			was_width = (long)((long (*)(id, SEL))objc_msgSend)(connection, width_sel);
+			was_height = (long)((long (*)(id, SEL))objc_msgSend)(connection, height_sel);
+			was_pixel = (unsigned)((unsigned (*)(id, SEL))objc_msgSend)(connection, pixel_sel);
+			say("hakios: cameracaptured: the preview connection: output %ldx%ld %s; the source preview's format %s\n",
+			    was_width, was_height, fourcc(was_pixel), object_text(source_format));
+			if (source_format != NULL && (was_width == 0 || was_height == 0 || was_pixel == 0)) {
+				((void (*)(id, SEL, long))objc_msgSend)(connection, sel_registerName("setOutputWidth:"), width);
+				((void (*)(id, SEL, long))objc_msgSend)(connection, sel_registerName("setOutputHeight:"), height);
+				((void (*)(id, SEL, unsigned))objc_msgSend)(connection, sel_registerName("setOutputFormat:"), pixel);
+				say("hakios: cameracaptured:   set to %ldx%ld %s\n", (long)((long (*)(id, SEL))objc_msgSend)(connection, width_sel),
+				    (long)((long (*)(id, SEL))objc_msgSend)(connection, height_sel),
+				    fourcc((unsigned)((unsigned (*)(id, SEL))objc_msgSend)(connection, pixel_sel)));
+			}
+		} else {
+			say("hakios: cameracaptured: no video preview connection configuration in %s\n", object_text(configuration));
+		}
+	}
 	if (image_queue_sink == nil) {
 		/*
 		 * None is given (v76: the fifth object is nil, from one field of the session object).
