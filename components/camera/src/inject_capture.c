@@ -74,9 +74,12 @@ static bool is_class_named(id object, const char *wanted);
 static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink);
 static void *raw_pointer(id object, const char *name);
 static id attribute_of(id object, const char *name);
+static uintptr_t cache_slide(void);
+static void (*original_set_image_queue_sent)(id, SEL, BOOL);
 static long long raw_integer(id object, const char *name, int size);
 static unsigned (*original_sink_slot)(id, SEL);
 static id wired_preview_pipeline;
+static id wired_capture_session;       /* the FigCaptureSession under the BWFigCaptureSession */
 
 /* a CMCapture string by name (its data symbol holds the CFString) */
 static CFStringRef
@@ -648,6 +651,27 @@ sink_configuration(id self, SEL sel, long long configuration, id format, id inpu
 		stash_image_queue_payload(wired_preview_pipeline, self);
 		say("hakios: cameracaptured:   the payload ivar after the live configuration: %s\n",
 		    object_text(attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")));
+		/*
+		 * The commit that would have sent it is over: the sender is called here by its address
+		 * (_captureSession_updateSavedPreviewImageQueueUpdatedNotificationSent, 0x1b0bd41c8 in
+		 * the cache), with the session and the pipeline, as the commit calls it.
+		 */
+		if (wired_capture_session != NULL) {
+			uintptr_t slide = cache_slide();
+			void (*update_saved)(id, id) = (void (*)(id, id))(0x1b0bd41c8 + slide);
+			id before = attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration");
+
+			say("hakios: cameracaptured:   calling the sender %p with session %s and payload %s\n", update_saved,
+			    object_text(wired_capture_session), object_text(before));
+			update_saved(wired_capture_session, wired_preview_pipeline);
+			say("hakios: cameracaptured:   the sender returned\n");
+			if (original_set_image_queue_sent != NULL) {
+				original_set_image_queue_sent(wired_preview_pipeline, sel_registerName("setImageQueueUpdatedNotificationSent:"), YES);
+				say("hakios: cameracaptured:   notified set %d\n", (int)state_getter(wired_preview_pipeline, "imageQueueUpdatedNotificationSent"));
+			}
+		} else {
+			say("hakios: cameracaptured:   no capture session to send the payload with\n");
+		}
 	}
 }
 
@@ -1676,6 +1700,24 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 	id made = original_preview_full(self, sel, configuration, source_preview, sensor_raw, hue_map, image_queue_sink,
 	    graph, name, scheduler, device, tap, zoom, personal, stills);
 
+	if (wired_capture_session == NULL) {
+		id candidates[] = { tap, zoom, personal };
+
+		for (unsigned i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && wired_capture_session == NULL; i++) {
+			if (candidates[i] == nil) {
+				continue;
+			}
+			for (Class c = object_getClass(candidates[i]); c != Nil; c = class_getSuperclass(c)) {
+				Ivar ivar = class_getInstanceVariable(c, "_captureSession");
+
+				if (ivar != NULL) {
+					wired_capture_session = object_getIvar(candidates[i], ivar);
+					break;
+				}
+			}
+		}
+		say("hakios: cameracaptured: the capture session under the arguments: %s\n", object_text(wired_capture_session));
+	}
 	say("hakios: cameracaptured:   made %s, its image queue sink node %s\n", object_text(made),
 	    object_text(attribute_of(made, "imageQueueSinkNode")));
 	wire_preview_sink_now(self, graph, source_preview, image_queue_sink);
