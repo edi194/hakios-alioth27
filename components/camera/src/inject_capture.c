@@ -72,6 +72,7 @@ static void say_class_methods(Class cls, const char *label);
 static void say_ivars(id object, const char *label);
 static bool is_class_named(id object, const char *wanted);
 static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink);
+static void *raw_pointer(id object, const char *name);
 static id preview_sink_id;     /* the preview sink pipeline's sink ID, from its init */
 static void preview_path(void);
 static uintptr_t cache_slide(void);
@@ -529,8 +530,48 @@ fourcc(unsigned code)
 static void (*original_sink_prepare)(id, SEL);
 static void (*original_sink_make_live)(id, SEL);
 static void (*original_sink_frame_sender)(id, SEL);
-static id (*original_sink_image_queue)(id, SEL);
+static void *(*original_sink_image_queue)(id, SEL);
 static unsigned (*original_sink_slot)(id, SEL);
+
+/* an ivar's value read where it is (not through the runtime's object path) */
+static void *
+raw_pointer(id object, const char *name)
+{
+	for (Class c = object_getClass(object); c != Nil; c = class_getSuperclass(c)) {
+		Ivar ivar = class_getInstanceVariable(c, name);
+
+		if (ivar != NULL) {
+			return *(void **)((char *)object + ivar_getOffset(ivar));
+		}
+	}
+	return NULL;
+}
+
+static long long
+raw_integer(id object, const char *name, int size)
+{
+	for (Class c = object_getClass(object); c != Nil; c = class_getSuperclass(c)) {
+		Ivar ivar = class_getInstanceVariable(c, name);
+
+		if (ivar != NULL) {
+			char *at = (char *)object + ivar_getOffset(ivar);
+
+			return size == 1 ? *(signed char *)at : size == 4 ? *(int *)at : *(long long *)at;
+		}
+	}
+	return -1;
+}
+
+typedef void (*sink_config_fn)(id, SEL, long long, id, id);
+static sink_config_fn original_sink_config;
+
+static void
+sink_configuration(id self, SEL sel, long long configuration, id format, id input)
+{
+	say("hakios: cameracaptured: the image queue sink's configuration %lld became live for %s, format %s\n",
+	    configuration, object_text(input), object_text(format));
+	original_sink_config(self, sel, configuration, format, input);
+}
 
 static void
 sink_prepare(id self, SEL sel)
@@ -553,14 +594,14 @@ sink_frame_sender(id self, SEL sel)
 	original_sink_frame_sender(self, sel);
 }
 
-static id
+static void *
 sink_image_queue(id self, SEL sel)
 {
-	id queue = original_sink_image_queue(self, sel);
+	void *queue = original_sink_image_queue(self, sel);
 	static unsigned told;
 
 	if (told++ < 8) {
-		say("hakios: cameracaptured: the image queue sink's image queue: %s\n", object_text(queue));
+		say("hakios: cameracaptured: the image queue sink's image queue: %p\n", queue);
 	}
 	return queue;
 }
@@ -594,6 +635,16 @@ image_queue_render(id self, SEL selector, void *sample_buffer, id input)
 		told++;
 		say("hakios: cameracaptured: the image queue sink is given %zux%zu (image %s), input %s\n", width, height,
 		    image != NULL ? "yes" : "no", object_text(input));
+		if (told == 5) {
+			/* (the pointers where they are: the object path did not read them) */
+			say("hakios: cameracaptured:   its ivars now: imageQueue %p, frameSender %p, imageQueueContext %p, "
+			    "captureDevice %p, renderDelegate %p, previewTapDelegate %p, slot %lld, live configuration %lld, "
+			    "frames received %lld\n", raw_pointer(self, "_imageQueue"), raw_pointer(self, "_frameSender"),
+			    raw_pointer(self, "_imageQueueContext"), raw_pointer(self, "_captureDevice"),
+			    raw_pointer(self, "_renderDelegate"), raw_pointer(self, "_previewTapDelegate"),
+			    raw_integer(self, "_imageQueueSlot", 4), raw_integer(self, "_liveConfigurationID", 8),
+			    raw_integer(self, "_numFramesReceivedForCurrentConfiguration", 4));
+		}
 	}
 	original_image_queue_render(self, selector, sample_buffer, input);
 }
@@ -1458,6 +1509,11 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 			    sel_registerName("initWithHFRSupport:ispJitterCompensationEnabled:clientAuditToken:sinkID:"
 			    "frameRateEnforcementEnabled:sharesBuffersWithPrimaryImageQueue:"), NO, NO, token, sink_id, NO, NO) : NULL;
 			say("hakios: cameracaptured: made image queue sink node %s\n", object_text(node));
+			if (device != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(node, sel_registerName("respondsToSelector:"),
+			    sel_registerName("setCaptureDevice:")) && raw_pointer(node, "_captureDevice") == NULL) {
+				((void (*)(id, SEL, id))objc_msgSend)(node, sel_registerName("setCaptureDevice:"), device);
+				say("hakios: cameracaptured:   its capture device set: %s\n", object_text(device));
+			}
 			say_ivars(node, "the image queue sink node");
 			if (node != NULL) {
 				image_queue_sink = node;
@@ -3260,8 +3316,12 @@ camera_init(void)
 		if (replace("BWImageQueueSinkNode", "_createFrameSender", "v@:", (IMP)sink_frame_sender, &was)) {
 			original_sink_frame_sender = (void (*)(id, SEL))was;
 		}
-		if (replace("BWImageQueueSinkNode", "imageQueue", "@@:", (IMP)sink_image_queue, &was)) {
-			original_sink_image_queue = (id (*)(id, SEL))was;
+		if (replace("BWImageQueueSinkNode", "imageQueue", "^v@:", (IMP)sink_image_queue, &was)) {
+			original_sink_image_queue = (void *(*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:", "v@:q@@",
+		    (IMP)sink_configuration, &was)) {
+			original_sink_config = (sink_config_fn)was;
 		}
 		if (replace("BWImageQueueSinkNode", "imageQueueSlot", "I@:", (IMP)sink_slot, &was)) {
 			original_sink_slot = (unsigned (*)(id, SEL))was;
