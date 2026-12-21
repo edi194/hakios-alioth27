@@ -1253,9 +1253,11 @@ static bool bb_cbn_apn_fix(uint32_t service, uint8_t *sdu, uint32_t n)
 static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
   static uint32_t logged;
-  if (service != CBD_SVC_WDS || logged >= 16 || !cbd_sdu_ok(sdu, n) || sdu[0] != 0u) return;
+  if (service != CBD_SVC_WDS || logged >= 64 || !cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
   const uint32_t msg = cbd_rd16(sdu + 3);
-  if (msg != 0x0020u && msg != 0x0027u && msg != 0x0028u && msg != 0x00c7u) return;
+  // Requests and answers: 0x30/0x85/0x3e/0x5566 are the ones that failed in 2026-12-20's run.
+  if (msg != 0x0020u && msg != 0x0027u && msg != 0x0028u && msg != 0x00c7u && msg != 0x0030u && msg != 0x0085u &&
+      msg != 0x003eu && msg != 0x5566u) return;
   char desc[160];
   uint32_t used = 0, end = 7u + cbd_rd16(sdu + 5);
   desc[0] = 0;
@@ -1278,7 +1280,7 @@ static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
     at += 3u + l;
   }
   logged++;
-  BB_LOG("WDS req msg 0x%x len %u tlvs=[%s]\n", msg, n, desc);
+  BB_LOG("WDS msg %u 0x%x len %u tlvs=[%s]\n", sdu[0], msg, n, desc);
 }
 
 // The X55's WDS indications, header and TLV types only (0x8c Extended IP Config arrives right after a Stop).
