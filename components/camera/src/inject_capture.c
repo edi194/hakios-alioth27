@@ -1367,23 +1367,37 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 		 * the preview pipeline's own init, the audit token from it (or zeroes), the rest off.
 		 */
 		Class cls = objc_getClass("BWImageQueueSinkNode");
-		id sink_id = attribute_of(configuration, "sinkID");
-		id token_object = attribute_of(configuration, "clientAuditToken");
+		id sink_id = NULL;
+		void *token = NULL;
 		static unsigned char zero_token[32];
-		void *token = zero_token;
 
 		say_ivars(configuration, "the configuration");
-		if (sink_id == nil) {
+		/* (the ivars themselves: no getter answers for either) */
+		for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+			Ivar ivar = class_getInstanceVariable(c, "_sinkID");
+
+			if (ivar != NULL && sink_id == NULL) {
+				sink_id = object_getIvar(configuration, ivar);
+			}
+			ivar = class_getInstanceVariable(c, "_clientAuditToken");
+			if (ivar != NULL && token == NULL) {
+				token = (void *)((uint8_t *)configuration + ivar_getOffset(ivar));
+			}
+		}
+		if (sink_id == NULL) {
 			sink_id = preview_sink_id;
 		}
-		if (token_object != NULL && is_class_named(token_object, "NSData")) {
-			token = (void *)((const char *(*)(id, SEL))objc_msgSend)(token_object, sel_registerName("bytes"));
-		} else if (token_object != NULL) {
-			say("hakios: cameracaptured: the audit token is %s, not NSData: zeroes used\n",
-			    object_getClassName(token_object));
+		if (token == NULL) {
+			token = zero_token;
 		}
-		say("hakios: cameracaptured: sink ID %s, audit token %p, node class %s\n", object_text(sink_id), token,
-		    cls != NULL ? class_getName(cls) : "none");
+		say("hakios: cameracaptured: sink ID %s, audit token %p\n", object_text(sink_id), token);
+		if (token != NULL) {
+			const unsigned *words = (const unsigned *)token;
+
+			say("hakios: cameracaptured:   audit token %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			    words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+		}
+		say("hakios: cameracaptured: node class %s\n", cls != NULL ? class_getName(cls) : "none");
 		if (cls != NULL && sink_id != NULL) {
 			id node = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
 
