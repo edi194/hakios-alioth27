@@ -1341,6 +1341,23 @@ static id
 preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_raw, id hue_map, id image_queue_sink,
     id graph, id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
 {
+	/* who calls it, once or twice: the addresses without the cache's slide (to be matched on the host) */
+	{
+		static unsigned told;
+
+		if (told++ < 2) {
+			void *frames[24];
+			int count = backtrace(frames, 24);
+			uintptr_t slide = cache_slide();
+
+			say("hakios: cameracaptured: the preview pipeline init's backtrace (%d frame(s), slide %#lx):\n", count,
+			    (unsigned long)slide);
+			for (int i = 0; i < count; i++) {
+				say("hakios: cameracaptured:   #%d %#lx\n", i,
+				    (unsigned long)((((uintptr_t)frames[i]) & 0x0000ffffffffffffULL) - slide));
+			}
+		}
+	}
 	say("hakios: cameracaptured: preview pipeline init, %s: %s [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s]\n",
 	    preview_full_encoding != NULL ? preview_full_encoding : "(no encoding)",
 	    object_getClassName(configuration), object_getClassName(source_preview), object_getClassName(sensor_raw),
