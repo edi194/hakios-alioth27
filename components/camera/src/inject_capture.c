@@ -3722,8 +3722,11 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink)
 		    sel_registerName("connectOutput:toInput:pipelineStage:deferredAttach:"), source_preview, input, 0, NO);
 		say("hakios: cameracaptured:   connect %s -> %s at stage 0: %d\n", object_text(source_preview),
 		    object_text(input), connected);
-		if (connected == 0) {
+		/* (the connect answers 1 when it took it, not 0: v85 stashed nothing for that) */
+		if (connected != 0) {
 			stash_image_queue_payload(pipeline, sink);
+			say("hakios: cameracaptured:   the payload ivar now: %s\n",
+			    object_text(attribute_of(pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")));
 		}
 	}
 }
