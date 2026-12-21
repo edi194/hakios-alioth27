@@ -69,6 +69,8 @@ static const char *
 error_text(id error);
 static void say_class_methods(Class cls, const char *label);
 static void say_ivars(id object, const char *label);
+static bool is_class_named(id object, const char *wanted);
+static id preview_sink_id;     /* the preview sink pipeline's sink ID, from its init */
 static void preview_path(void);
 static uintptr_t cache_slide(void);
 
@@ -1358,6 +1360,42 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 			}
 		}
 	}
+	if (image_queue_sink == nil) {
+		/*
+		 * None is given (v76: the fifth object is nil, from one field of the session object).
+		 * The configuration is said whole, and one is made here: the sink ID from it or from
+		 * the preview pipeline's own init, the audit token from it (or zeroes), the rest off.
+		 */
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+		id sink_id = attribute_of(configuration, "sinkID");
+		id token_object = attribute_of(configuration, "clientAuditToken");
+		static unsigned char zero_token[32];
+		void *token = zero_token;
+
+		say_ivars(configuration, "the configuration");
+		if (sink_id == nil) {
+			sink_id = preview_sink_id;
+		}
+		if (token_object != NULL && is_class_named(token_object, "NSData")) {
+			token = (void *)((const char *(*)(id, SEL))objc_msgSend)(token_object, sel_registerName("bytes"));
+		} else if (token_object != NULL) {
+			say("hakios: cameracaptured: the audit token is %s, not NSData: zeroes used\n",
+			    object_getClassName(token_object));
+		}
+		say("hakios: cameracaptured: sink ID %s, audit token %p, node class %s\n", object_text(sink_id), token,
+		    cls != NULL ? class_getName(cls) : "none");
+		if (cls != NULL && sink_id != NULL) {
+			id node = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+
+			node = node != NULL ? ((id (*)(id, SEL, BOOL, BOOL, void *, id, BOOL, BOOL))objc_msgSend)(node,
+			    sel_registerName("initWithHFRSupport:ispJitterCompensationEnabled:clientAuditToken:sinkID:"
+			    "frameRateEnforcementEnabled:sharesBuffersWithPrimaryImageQueue:"), NO, NO, token, sink_id, NO, NO) : NULL;
+			say("hakios: cameracaptured: made image queue sink node %s\n", object_text(node));
+			if (node != NULL) {
+				image_queue_sink = node;
+			}
+		}
+	}
 	say("hakios: cameracaptured: preview pipeline init, %s: %s [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s]\n",
 	    preview_full_encoding != NULL ? preview_full_encoding : "(no encoding)",
 	    object_getClassName(configuration), object_getClassName(source_preview), object_getClassName(sensor_raw),
@@ -1383,6 +1421,10 @@ static id
 sink_pipeline_init(id self, SEL selector, id graph, id name, id sink)
 {
 	id made = original_sink_pipeline_init(self, selector, graph, name, sink);
+
+	if (is_class_named(self, "FigCaptureSessionPreviewSinkPipeline")) {
+		preview_sink_id = sink;
+	}
 
 	say("hakios: cameracaptured: -[FigCaptureSinkPipeline initWithGraph:%s name:%s sinkID:%s] = %s\n", object_text(graph),
 	    object_text(name), object_text(sink), object_text(made));
