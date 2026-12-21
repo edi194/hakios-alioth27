@@ -1307,6 +1307,8 @@ static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
 // and not sent: the loop ends; the modem's own attach profile stays as it was (a hand-edited APN does not reach it).
 static bool bb_wds_apn_local;
 static uint32_t bb_wds_start_profile;   // wds_start_profile=N: Start Network's profile index rewritten to N
+static uint32_t bb_wds_start_family;    // wds_start_family=N: Start Network's IP family (TLV 0x19) rewritten
+static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network without TLV 0x31 (default profile)
 static uint8_t bb_wds_start_req[192];
 static bool bb_wds_profile_min;         // wds_profile_min=1: 0xc7 is forwarded with only 0x01/0x11/0x14
 
@@ -1573,21 +1575,30 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
       // wds_start_profile=N: Start Network's TLV 0x31 (the profile index) is rewritten to N. With 0xc7
       // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
-      if (bb_wds_start_profile && profile && len == 1u && n <= sizeof bb_wds_start_req) {
-        memcpy(bb_wds_start_req, sdu, n);
-        const uint32_t end = 7u + cbd_rd16(bb_wds_start_req + 5);
+      if ((bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip) && n <= sizeof bb_wds_start_req) {
+        const uint32_t end = 7u + cbd_rd16(sdu + 5);
+        uint32_t w = 7;
+
+        for (uint32_t k = 0; k < 7u; k++) bb_wds_start_req[k] = sdu[k];
         for (uint32_t at = 7u; at + 3u <= end;) {
-          const uint32_t l = cbd_rd16(bb_wds_start_req + at + 1);
+          const uint32_t l = cbd_rd16(sdu + at + 1);
+          const uint8_t ty = sdu[at];
+
           if (at + 3u + l > end) break;
-          if (bb_wds_start_req[at] == 0x31u && l == 1u) {
-            const uint32_t was = bb_wds_start_req[at + 3];
-            bb_wds_start_req[at + 3] = (uint8_t)bb_wds_start_profile;
-            sdu = bb_wds_start_req;
-            mdm_milestone("WDS 0x20 profile %u -> %u", was, bb_wds_start_profile);
-            break;
+          if (!(bb_wds_start_strip && ty == 0x31u) && w + 3u + l <= sizeof bb_wds_start_req) {
+            memcpy(bb_wds_start_req + w, sdu + at, 3u + l);
+            if (ty == 0x31u && l == 1u && bb_wds_start_profile) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_profile;
+            if (ty == 0x19u && l == 1u && bb_wds_start_family) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_family;
+            w += 3u + l;
           }
           at += 3u + l;
         }
+        bb_wds_start_req[5] = (uint8_t)(w - 7u);
+        bb_wds_start_req[6] = (uint8_t)((w - 7u) >> 8);
+        sdu = bb_wds_start_req;
+        n = w;
+        mdm_milestone("WDS 0x20 rewritten: %u bytes, profile %u, family %u, strip %u", w - 7u, bb_wds_start_profile,
+          bb_wds_start_family, bb_wds_start_strip ? 1u : 0u);
       }
     }
     // A Stop Network is being processed by the X55: its Apple-private status notifications (0x55xx) are
@@ -3060,6 +3071,9 @@ extern "C" void umi_bb_publish(void)
   int apnlocal = 0;
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
   (void)PE_parse_boot_argn("wds_start_profile", &bb_wds_start_profile, sizeof bb_wds_start_profile);
+  (void)PE_parse_boot_argn("wds_start_family", &bb_wds_start_family, sizeof bb_wds_start_family);
+  uint32_t start_strip = 0;
+  bb_wds_start_strip = PE_parse_boot_argn("wds_start_strip", &start_strip, sizeof start_strip) && start_strip != 0;
   uint32_t profile_min = 0;
   bb_wds_profile_min = PE_parse_boot_argn("wds_profile_min", &profile_min, sizeof profile_min) && profile_min != 0;
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
