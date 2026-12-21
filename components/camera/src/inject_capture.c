@@ -71,7 +71,7 @@ error_text(id error);
 static void say_class_methods(Class cls, const char *label);
 static void say_ivars(id object, const char *label);
 static bool is_class_named(id object, const char *wanted);
-static void wire_preview_sink(void *context);
+static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink);
 static id preview_sink_id;     /* the preview sink pipeline's sink ID, from its init */
 static void preview_path(void);
 static uintptr_t cache_slide(void);
@@ -1424,6 +1424,7 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 
 	say("hakios: cameracaptured:   made %s, its image queue sink node %s\n", object_text(made),
 	    object_text(attribute_of(made, "imageQueueSinkNode")));
+	wire_preview_sink_now(self, graph, source_preview, image_queue_sink);
 	return made;
 }
 
@@ -1506,17 +1507,6 @@ set_preview_sink_enabled(id self, SEL sel, BOOL value)
 		say_ivars(self, "its");
 	}
 	original_set_preview_sink_enabled(self, sel, value);
-	if (value) {
-		static bool wired;
-
-		if (!wired) {
-			wired = true;
-			((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("retain"));
-			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), self,
-			    wire_preview_sink);
-			say("hakios: cameracaptured: the preview sink's wiring is asked for in 5 s\n");
-		}
-	}
 	say("hakios: cameracaptured:   now enabled %d, running %d, notified %d\n", (int)state_getter(self, "previewSinkEnabled"),
 	    (int)state_getter(self, "previewRunning"), (int)state_getter(self, "imageQueueUpdatedNotificationSent"));
 }
@@ -3424,74 +3414,41 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 
 /*
  * The preview sink node is in the pipeline but never in the graph (v78: no addNode of it,
- * the 'Preview' output without a consumer): it is added and connected here, by hand.
+ * the 'Preview' output without a consumer): it is added and connected here, by hand, in the
+ * init that builds the graph and before its commit. A graph that is already running cannot
+ * take nodes ("Can't currently add nodes while running", v79), so it is left alone then.
  */
 static void
-wire_preview_sink(void *context)
+wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink)
 {
-	id pipeline = (id)context;
-	id sink = NULL, graph = attribute_of(pipeline, "graph"), nodes = NULL, preview_output = NULL, input = NULL;
+	id inputs = sink != NULL ? attribute_of(sink, "inputs") : NULL;
+	id input = inputs != NULL && ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) > 0 ?
+	    ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), 0) : NULL;
 	BOOL added = NO;
-	int stage = 0, connected = -1;
+	int connected = -1;
+	/* (the graph has no -isRunning in this build: asked for, and taken as not running when it is not there) */
+	bool running = graph != NULL && class_respondsToSelector(object_getClass(graph), sel_registerName("isRunning")) &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(graph, sel_registerName("isRunning"));
 
-	for (Class c = object_getClass(pipeline); c != Nil && sink == NULL; c = class_getSuperclass(c)) {
-		Ivar ivar = class_getInstanceVariable(c, "_imageQueueSinkNode");
-
-		if (ivar != NULL) {
-			sink = object_getIvar(pipeline, ivar);
-		}
-	}
-	if (graph != NULL) {
-		nodes = attribute_of(graph, "nodes");
-		if (nodes == NULL) {
-			Ivar ivar = class_getInstanceVariable(object_getClass(graph), "_nodes");
-
-			nodes = ivar != NULL ? object_getIvar(graph, ivar) : NULL;
-		}
-	}
-	say("hakios: cameracaptured: to wire: sink %s, graph %s, nodes %s\n", object_text(sink), object_text(graph),
-	    object_text(nodes));
-	if (sink != NULL && nodes != NULL) {
-		id inputs = attribute_of(sink, "inputs");
-
-		input = inputs != NULL && ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) > 0 ?
-		    ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), 0) : NULL;
+	(void)pipeline;
+	say("hakios: cameracaptured: to wire now: sink %s, source preview %s, input %s, graph running %d\n", object_text(sink),
+	    object_text(source_preview), object_text(input), (int)running);
+	if (graph == NULL || sink == NULL || running) {
+		return;
 	}
 	{
-		long count = nodes != NULL ? ((long (*)(id, SEL))objc_msgSend)(nodes, sel_registerName("count")) : 0;
-
-		for (long i = 0; i < count && preview_output == NULL; i++) {
-			id node = ((id (*)(id, SEL, long))objc_msgSend)(nodes, sel_registerName("objectAtIndex:"), i);
-			id outputs = attribute_of(node, "outputs");
-			long n = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : 0;
-
-			for (long j = 0; j < n; j++) {
-				id output = ((id (*)(id, SEL, long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), j);
-				id name = attribute_of(output, "name");
-
-				if (name != NULL && ((BOOL (*)(id, SEL, id))objc_msgSend)(name, sel_registerName("isEqualToString:"),
-				    (id)CFSTR("Preview")) && attribute_of(output, "consumer") == NULL) {
-					preview_output = output;
-					break;
-				}
-			}
-		}
-	}
-	say("hakios: cameracaptured:   preview output %s, sink input %s\n", object_text(preview_output), object_text(input));
-	if (graph != NULL && sink != NULL) {
 		id error = NULL;
 
 		added = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(graph, sel_registerName("addNode:error:"), sink, &error);
 		say("hakios: cameracaptured:   addNode %s: %d, error %s\n", object_text(sink), (int)added,
 		    error != NULL ? error_text(error) : "none");
 	}
-	if (graph != NULL && preview_output != NULL && input != NULL && original_connect != NULL) {
+	if (added && source_preview != NULL && input != NULL && original_connect != NULL) {
 		connected = ((int (*)(id, SEL, id, id, int, BOOL))original_connect)(graph,
-		    sel_registerName("connectOutput:toInput:pipelineStage:deferredAttach:"), preview_output, input, stage, NO);
-		say("hakios: cameracaptured:   connect %s -> %s at stage %d: %d\n", object_text(preview_output),
-		    object_text(input), stage, connected);
+		    sel_registerName("connectOutput:toInput:pipelineStage:deferredAttach:"), source_preview, input, 0, NO);
+		say("hakios: cameracaptured:   connect %s -> %s at stage 0: %d\n", object_text(source_preview),
+		    object_text(input), connected);
 	}
-	((void (*)(id, SEL))objc_msgSend)(pipeline, sel_registerName("release"));
 }
 
 __attribute__((constructor)) static void
