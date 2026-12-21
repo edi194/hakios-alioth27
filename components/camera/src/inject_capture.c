@@ -73,6 +73,7 @@ static void say_ivars(id object, const char *label);
 static bool is_class_named(id object, const char *wanted);
 static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink);
 static void *raw_pointer(id object, const char *name);
+static id attribute_of(id object, const char *name);
 static long long raw_integer(id object, const char *name, int size);
 static unsigned (*original_sink_slot)(id, SEL);
 static id wired_preview_pipeline;
@@ -639,6 +640,15 @@ sink_configuration(id self, SEL sel, long long configuration, id format, id inpu
 	say("hakios: cameracaptured: the image queue sink's configuration %lld became live for %s, format %s\n",
 	    configuration, object_text(input), object_text(format));
 	original_sink_config(self, sel, configuration, format, input);
+	/*
+	 * The image queue exists by now (it is what makes the configuration live), and the
+	 * commit that made it sends the stashed payload just after this: stashed here, it goes.
+	 */
+	if (wired_preview_pipeline != NULL) {
+		stash_image_queue_payload(wired_preview_pipeline, self);
+		say("hakios: cameracaptured:   the payload ivar after the live configuration: %s\n",
+		    object_text(attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")));
+	}
 }
 
 static void
