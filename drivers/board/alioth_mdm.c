@@ -1740,6 +1740,8 @@ mdm_mhi_link_down(const char *what)
 	/* The values go into the milestone itself: the say line is in the part of the log that is
 	 * dropped, the replayed milestone is not. */
 	mdm_milestone("MHI %s: id %#x cmd %#x link %#x ltssm %#x ap %d errorfatal %d", what, id, command, link, ltssm, ap, errfatal);
+	pcie_errors("MHI link down");
+	smmu_faults();
 	say("mdm: MHI %s: endpoint id %#x command %#x; root link control/status %#x LTSSM %#x; MHISTATUS %#x; MDM2AP_STATUS %d ERRFATAL %d\n",
 	    what, id, command, link, ltssm, rd(bar + 0x48), ap, errfatal);
 }
@@ -3995,7 +3997,7 @@ efs_packet(const uint8_t *p, uint32_t length)
 
 #define IPHW_TO_DEVICE          100u
 #define IPHW_FROM_DEVICE        101u
-#define IPHW_ELEMENTS           128u
+#define IPHW_ELEMENTS           256u
 #define IPHW_PACKET             32768u
 
 static bool iphw_open, iphw_tx_open, iphw_rx_open;

@@ -982,7 +982,7 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 	c->slot = slot;
 	c->receive = receive;
 	c->receive_context = receive_context;
-	c->burst = number >= 100;
+	c->burst = number == 100;    /* stock kona: db-mode-switch on TX 100 only; RX 101 keeps doorbells */
 	c->db_mode = true;
 	context = context_of(&host->channel_contexts, number);
 	for (unsigned i = 0; i < CONTEXT_WORDS; i++) {
