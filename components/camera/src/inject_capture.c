@@ -71,7 +71,7 @@ error_text(id error);
 static void say_class_methods(Class cls, const char *label);
 static void say_ivars(id object, const char *label);
 static bool is_class_named(id object, const char *wanted);
-static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink);
+static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id configuration);
 static void *raw_pointer(id object, const char *name);
 static id attribute_of(id object, const char *name);
 static uintptr_t cache_slide(void);
@@ -648,30 +648,9 @@ sink_configuration(id self, SEL sel, long long configuration, id format, id inpu
 	 * commit that made it sends the stashed payload just after this: stashed here, it goes.
 	 */
 	if (wired_preview_pipeline != NULL) {
-		stash_image_queue_payload(wired_preview_pipeline, self);
-		say("hakios: cameracaptured:   the payload ivar after the live configuration: %s\n",
-		    object_text(attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")));
-		/*
-		 * The commit that would have sent it is over: the sender is called here by its address
-		 * (_captureSession_updateSavedPreviewImageQueueUpdatedNotificationSent, 0x1b0bd41c8 in
-		 * the cache), with the session and the pipeline, as the commit calls it.
-		 */
-		if (wired_capture_session != NULL) {
-			uintptr_t slide = cache_slide();
-			void (*update_saved)(id, id) = (void (*)(id, id))(0x1b0bd41c8 + slide);
-			id before = attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration");
-
-			say("hakios: cameracaptured:   calling the sender %p with session %s and payload %s\n", update_saved,
-			    object_text(wired_capture_session), object_text(before));
-			update_saved(wired_capture_session, wired_preview_pipeline);
-			say("hakios: cameracaptured:   the sender returned\n");
-			if (original_set_image_queue_sent != NULL) {
-				original_set_image_queue_sent(wired_preview_pipeline, sel_registerName("setImageQueueUpdatedNotificationSent:"), YES);
-				say("hakios: cameracaptured:   notified set %d\n", (int)state_getter(wired_preview_pipeline, "imageQueueUpdatedNotificationSent"));
-			}
-		} else {
-			say("hakios: cameracaptured:   no capture session to send the payload with\n");
-		}
+		say("hakios: cameracaptured:   the payload ivar after the live configuration: %s (sent %d)\n",
+		    object_text(attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")),
+		    (int)state_getter(wired_preview_pipeline, "imageQueueUpdatedNotificationSent"));
 	}
 }
 
@@ -748,21 +727,6 @@ image_queue_render(id self, SEL selector, void *sample_buffer, id input)
 			    raw_integer(self, "_numFramesReceivedForCurrentConfiguration", 4));
 			if (original_sink_slot != NULL) {
 				say("hakios: cameracaptured:   its imageQueueSlot getter: %u\n", original_sink_slot(self, sel_registerName("imageQueueSlot")));
-			}
-			if (wired_preview_pipeline != NULL && original_set_preview_running != NULL) {
-				static bool forced;
-
-				if (!forced) {
-					forced = true;
-					say("hakios: cameracaptured:   asking the preview to run, by hand (enabled %d, running %d)\n",
-					    (int)state_getter(wired_preview_pipeline, "previewSinkEnabled"),
-					    (int)state_getter(wired_preview_pipeline, "previewRunning"));
-					original_set_preview_running(wired_preview_pipeline, sel_registerName("setPreviewRunning:"), YES);
-					say("hakios: cameracaptured:   after it: enabled %d, running %d, notified %d\n",
-					    (int)state_getter(wired_preview_pipeline, "previewSinkEnabled"),
-					    (int)state_getter(wired_preview_pipeline, "previewRunning"),
-					    (int)state_getter(wired_preview_pipeline, "imageQueueUpdatedNotificationSent"));
-				}
 			}
 		}
 	}
@@ -1720,7 +1684,7 @@ preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_ra
 	}
 	say("hakios: cameracaptured:   made %s, its image queue sink node %s\n", object_text(made),
 	    object_text(attribute_of(made, "imageQueueSinkNode")));
-	wire_preview_sink_now(self, graph, source_preview, image_queue_sink);
+	wire_preview_sink_now(self, graph, source_preview, image_queue_sink, configuration);
 	return made;
 }
 
@@ -3745,7 +3709,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
  * take nodes ("Can't currently add nodes while running", v79), so it is left alone then.
  */
 static void
-wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink)
+wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id configuration)
 {
 	id inputs = sink != NULL ? attribute_of(sink, "inputs") : NULL;
 	id input = inputs != NULL && ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) > 0 ?
@@ -3776,8 +3740,76 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink)
 		    object_text(input), connected);
 		/* (the connect answers 1 when it took it, not 0: v85 stashed nothing for that) */
 		if (connected != 0) {
-			stash_image_queue_payload(pipeline, sink);
-			say("hakios: cameracaptured:   the payload ivar now: %s\n",
+			/*
+			 * Apple's own stash, with the arguments _appendImageQueueSinkNodeToPreviewPipelineStage:
+			 * gives it (rotation, dimensions packed width | height << 32, remote), so the payload
+			 * has every key (SectionID from the sink's sinkID too). The sink's dimensions are set
+			 * first: its CAImageQueue is made of them by the slot getter (_ensureImageQueue), and
+			 * they were the defaults (640x480). The commit that follows sends the payload.
+			 */
+			id connection = attribute_of(configuration, "videoPreviewSinkConnectionConfiguration");
+			long width = 1654, height = 1240;
+			int rotation = 0;
+			unsigned long long dimensions;
+
+			if (connection == NULL) {
+				for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+					Ivar ivar = class_getInstanceVariable(c, "_videoPreviewSinkConnectionConfiguration");
+
+					if (ivar != NULL) {
+						connection = object_getIvar(configuration, ivar);
+						break;
+					}
+				}
+			}
+			if (connection != NULL) {
+				typedef struct { long first, second; } pair;
+				pair transform = { 0, 0 };
+
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(connection, sel_registerName("respondsToSelector:"),
+				    sel_registerName("transform"))) {
+					transform = ((pair (*)(id, SEL))objc_msgSend)(connection, sel_registerName("transform"));
+				}
+				if ((transform.second & 0xffffffff) != 0 && (unsigned long long)transform.second >> 32 != 0) {
+					width = (long)(transform.second & 0xffffffff);
+					height = (long)((unsigned long long)transform.second >> 32);
+				}
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(connection, sel_registerName("respondsToSelector:"),
+				    sel_registerName("rotationDegrees"))) {
+					rotation = (int)(long)((long (*)(id, SEL))objc_msgSend)(connection, sel_registerName("rotationDegrees"));
+				}
+			}
+			rotation = ((rotation + 180) % 360 + 360) % 360;
+			dimensions = ((unsigned long long)width & 0xffffffff) | ((unsigned long long)height << 32);
+			{
+				Ivar w_ivar = class_getInstanceVariable(object_getClass(sink), "_imageQueueWidth");
+				Ivar h_ivar = class_getInstanceVariable(object_getClass(sink), "_imageQueueHeight");
+
+				if (w_ivar != NULL && h_ivar != NULL) {
+					*(int *)((char *)sink + ivar_getOffset(w_ivar)) = (int)width;
+					*(int *)((char *)sink + ivar_getOffset(h_ivar)) = (int)height;
+				}
+			}
+			{
+				Method stash = class_getInstanceMethod(object_getClass(pipeline),
+				    sel_registerName("_stashPreviewImageQueueUpdatedNotificationPayload:previewDimensions:remoteVideoPreview:"));
+
+				if (stash != NULL) {
+					void (*stash_fn)(id, SEL, int, unsigned long long, BOOL) =
+					    (void (*)(id, SEL, int, unsigned long long, BOOL))method_getImplementation(stash);
+
+					say("hakios: cameracaptured:   stashing with Apple's method: rotation %d, dimensions %llu (%ldx%ld), remote NO\n",
+					    rotation, dimensions, width, height);
+					stash_fn(pipeline, sel_registerName("_stashPreviewImageQueueUpdatedNotificationPayload:"
+					    "previewDimensions:remoteVideoPreview:"), rotation, dimensions, NO);
+				} else {
+					say("hakios: cameracaptured:   the stash method is not there: the payload is made by hand\n");
+					stash_image_queue_payload(pipeline, sink);
+				}
+			}
+			say("hakios: cameracaptured:   slot %u, image queue %p, the payload ivar %s\n",
+			    original_sink_slot != NULL ? original_sink_slot(sink, sel_registerName("imageQueueSlot")) : 0,
+			    raw_pointer(sink, "_imageQueue"),
 			    object_text(attribute_of(pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")));
 		}
 	}
