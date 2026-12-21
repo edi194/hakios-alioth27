@@ -1308,6 +1308,7 @@ static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
 static bool bb_wds_apn_local;
 static uint32_t bb_wds_start_profile;   // wds_start_profile=N: Start Network's profile index rewritten to N
 static uint8_t bb_wds_start_req[192];
+static bool bb_wds_profile_min;         // wds_profile_min=1: 0xc7 is forwarded with only 0x01/0x11/0x14
 
 static bool bb_wds_attach_push(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
@@ -1458,6 +1459,29 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     // on the profile the X55 already has. wds_apn_local=1 (the X55 does not get iOS's profile).
     if (bb_wds_apn_local && r.service == CBD_SVC_WDS && cbd_sdu_ok(sdu, n) && sdu[0] == 0u && cbd_rd16(sdu + 3) == 0x00c7u) {
       bb_wds_tlv_log(r.service, sdu, n);   // the request is answered here, so the forward path never logs it
+      if (bb_wds_profile_min) {
+        // Only the profile id/type, the PDP type and the APN go to the X55: the Apple TLVs (dd/1b/1c/1d)
+        // are what its QMI_ERR_INTERNAL may be about. Its answer is passed on as it comes.
+        uint8_t req[128];
+        const uint32_t end = 7u + cbd_rd16(sdu + 5);
+        uint32_t w = 7;
+        for (uint32_t k = 0; k < 7u; k++) req[k] = sdu[k];
+        for (uint32_t at = 7u; at + 3u <= end && w + 3u < sizeof req;) {
+          const uint32_t l = cbd_rd16(sdu + at + 1);
+          if (at + 3u + l > end) break;
+          const uint8_t ty = sdu[at];
+          if ((ty == 0x01u || ty == 0x11u || ty == 0x14u) && w + 3u + l <= sizeof req) {
+            memcpy(req + w, sdu + at, 3u + l);
+            w += 3u + l;
+          }
+          at += 3u + l;
+        }
+        req[5] = (uint8_t)(w - 7u);
+        req[6] = (uint8_t)((w - 7u) >> 8);
+        mdm_milestone("WDS 0xc7 minimal, %u bytes to the X55", w - 7u);
+        bb_forward(r, req, w);
+        break;
+      }
       const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
       if (m) bb_push(channel, bb_out, m);
       mdm_milestone("WDS 0xc7 answered here (wds_apn_local)");
@@ -3036,6 +3060,8 @@ extern "C" void umi_bb_publish(void)
   int apnlocal = 0;
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
   (void)PE_parse_boot_argn("wds_start_profile", &bb_wds_start_profile, sizeof bb_wds_start_profile);
+  uint32_t profile_min = 0;
+  bb_wds_profile_min = PE_parse_boot_argn("wds_profile_min", &profile_min, sizeof profile_min) && profile_min != 0;
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
