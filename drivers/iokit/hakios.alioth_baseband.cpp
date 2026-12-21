@@ -1318,6 +1318,41 @@ static bool bb_wds_apn_local;
 static uint32_t bb_wds_start_profile;   // wds_start_profile=N: Start Network's profile index rewritten to N
 static uint32_t bb_wds_start_family;    // wds_start_family=N: Start Network's IP family (TLV 0x19) rewritten
 static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network without TLV 0x31 (default profile)
+/* WDS Bind Mux Data Port (0x00a2) + Set IP Family (0x004d) on a client before its Start, the OnePlus
+ * 8 Pro SDX55 sequence (wds_prepare=1). The answers carry txn 0xfeNN and are dropped as owed to nobody. */
+static bool bb_wds_prepare_on;
+static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS];
+static uint16_t bb_wds_prep_txn = 0xfe01;
+
+static void
+bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
+{
+  uint8_t req[40];
+  uint32_t w;
+  const uint16_t txn = bb_wds_prep_txn++;
+
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
+  req[3] = 0xa2; req[4] = 0x00;
+  w = 7;
+  req[w++] = 0x10; req[w++] = 8; req[w++] = 0;              /* endpoint info: u32 type, u32 iface */
+  req[w++] = 3; req[w++] = 0; req[w++] = 0; req[w++] = 0;   /* PCIe */
+  req[w++] = 4; req[w++] = 0; req[w++] = 0; req[w++] = 0;   /* IP_HW0 */
+  req[w++] = 0x11; req[w++] = 1; req[w++] = 0; req[w++] = 1; /* mux 1 */
+  req[w++] = 0x13; req[w++] = 4; req[w++] = 0; req[w++] = 1; req[w++] = 0; req[w++] = 0; req[w++] = 0; /* client type 1 */
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w))
+    mdm_milestone("WDS bind mux 1 sent (0x%x)", txn);
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)bb_wds_prep_txn; req[2] = (uint8_t)(bb_wds_prep_txn >> 8);
+  req[3] = 0x4d; req[4] = 0x00;
+  w = 7;
+  req[w++] = 0x01; req[w++] = 1; req[w++] = 0; req[w++] = 4; /* IP family IPv4 */
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w))
+    mdm_milestone("WDS set IP family 4 sent (0x%x)", bb_wds_prep_txn);
+  bb_wds_prep_txn++;
+}
 static char bb_wds_start_apn[33];       // wds_start_apn=NAME: TLV 0x14 APN added to Start Network if it has none
 static uint32_t bb_wds_start_insert_family; // wds_start_insert_family=N: TLV 0x19 added when Start has none
 static bool bb_wds_start_minimal;       // wds_start_minimal=1: Start keeps only TLV 0x19
@@ -1560,6 +1595,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (r.service != CBD_SVC_WDS || slot >= CBQ_MAX_CLIENTS) {
       bb_forward(r, sdu, n);
       break;
+    }
+    if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
+      bb_wds_prepared[slot] = 1;
+      bb_wds_prepare(r.local_port, r.node, r.port);
     }
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
@@ -3118,8 +3157,9 @@ extern "C" void umi_bb_publish(void)
   bb_wds_start_minimal = PE_parse_boot_argn("wds_start_minimal", &start_min, sizeof start_min) && start_min != 0;
   uint32_t start_strip = 0;
   bb_wds_start_strip = PE_parse_boot_argn("wds_start_strip", &start_strip, sizeof start_strip) && start_strip != 0;
-  uint32_t profile_min = 0;
+  uint32_t profile_min = 0, prepare = 0;
   bb_wds_profile_min = PE_parse_boot_argn("wds_profile_min", &profile_min, sizeof profile_min) && profile_min != 0;
+  bb_wds_prepare_on = PE_parse_boot_argn("wds_prepare", &prepare, sizeof prepare) && prepare != 0;
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;

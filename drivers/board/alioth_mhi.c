@@ -72,7 +72,7 @@
 #define CHANNEL_ENABLED         1
 #define CHANNEL_BURST_OFF       (2u << 8)
 #define CHANNEL_BURST_ON        (3u << 8)
-#define COMMAND_MS              5000    /* kona-mhi.dtsi: mhi,timeout (IP_HW0 may take >2s) */
+#define COMMAND_MS              8000    /* kona-mhi.dtsi: mhi,timeout (IP_HW0 may take >2s); mainline SDX55 uses 8 s */
 
 static const uint32_t event_elements[ALIOTH_MHI_EVENT_RINGS] = { 128, 256, 256, 32, 0, 1024, 2048 };
 static const uint32_t event_vectors[ALIOTH_MHI_EVENT_RINGS] = { 1, 2, 3, 4, 0, 5, 6 };       /* mhi,msi (polled all the same) */
