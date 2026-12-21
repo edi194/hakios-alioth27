@@ -97,32 +97,38 @@ cache_string(const char *name)
 
 /*
  * The image queue's payload, stashed where -_captureSession_commitInflightConfiguration
- * sends it from: the one the normal append method would have built. The keys are
- * CMCapture's own, found by name; the queue and slot are the sink's.
+ * sends it from: the six keys the normal payload has, with SectionID from the sink ID.
+ * The slot getter is called first: it makes the CAImageQueue (of the sink's dimensions).
  */
 static void
 stash_image_queue_payload(id pipeline, id sink)
 {
+	CFStringRef section_key = cache_string("kFigCaptureSessionNotificationPayloadKey_SectionID");
 	CFStringRef queue_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueue");
 	CFStringRef slot_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueSlot");
 	CFStringRef width_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueWidth");
 	CFStringRef height_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueHeight");
 	CFStringRef rotation_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_RotationDegrees");
-	void *queue = raw_pointer(sink, "_imageQueue");
 	long long slot = original_sink_slot != NULL ? (long long)original_sink_slot(sink, sel_registerName("imageQueueSlot")) : -1;
-	long long width = 1654, height = 1240, rotation = raw_integer(pipeline, "_previewRotationDegrees", 4);
+	void *queue = raw_pointer(sink, "_imageQueue");
+	long long width = raw_integer(sink, "_imageQueueWidth", 4);
+	long long height = raw_integer(sink, "_imageQueueHeight", 4);
+	long long rotation = raw_integer(pipeline, "_previewRotationDegrees", 4);
+	id sink_id = attribute_of(pipeline, "sinkID");
 	Ivar ivar = class_getInstanceVariable(object_getClass(pipeline),
 	    "_imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration");
 	CFNumberRef slot_number = NULL, width_number = NULL, height_number = NULL, rotation_number = NULL;
 	CFDictionaryRef payload = NULL;
 
-	if (queue_key == NULL || slot_key == NULL || width_key == NULL || height_key == NULL || rotation_key == NULL) {
-		say("hakios: cameracaptured: the image queue payload's keys are not all found (%d %d %d %d %d)\n",
+	if (section_key == NULL || queue_key == NULL || slot_key == NULL || width_key == NULL || height_key == NULL ||
+	    rotation_key == NULL) {
+		say("hakios: cameracaptured: the payload's keys are not all found (%d %d %d %d %d %d)\n", section_key != NULL,
 		    queue_key != NULL, slot_key != NULL, width_key != NULL, height_key != NULL, rotation_key != NULL);
 		return;
 	}
-	if (ivar == NULL || queue == NULL) {
-		say("hakios: cameracaptured: no payload stashed: ivar %s, image queue %p\n", ivar != NULL ? "found" : "absent", queue);
+	if (ivar == NULL || queue == NULL || sink_id == NULL) {
+		say("hakios: cameracaptured: no payload stashed: ivar %s, image queue %p, sink ID %s\n",
+		    ivar != NULL ? "found" : "absent", queue, object_text(sink_id));
 		return;
 	}
 	slot_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &slot);
@@ -130,17 +136,17 @@ stash_image_queue_payload(id pipeline, id sink)
 	height_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
 	rotation_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &rotation);
 	if (slot_number != NULL && width_number != NULL && height_number != NULL && rotation_number != NULL) {
-		const void *keys[] = { queue_key, slot_key, width_key, height_key, rotation_key };
-		const void *values[] = { queue, slot_number, width_number, height_number, rotation_number };
+		const void *keys[] = { section_key, queue_key, slot_key, width_key, height_key, rotation_key };
+		const void *values[] = { sink_id, queue, slot_number, width_number, height_number, rotation_number };
 
-		payload = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		payload = CFDictionaryCreate(NULL, keys, values, 6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	}
 	CFRelease(slot_number); CFRelease(width_number); CFRelease(height_number); CFRelease(rotation_number);
 	if (payload != NULL) {
 		object_setIvar(pipeline, ivar, (id)payload);
-		say("hakios: cameracaptured: the image queue payload stashed: %s\n", object_text(payload));
+		say("hakios: cameracaptured: the payload stashed: %s\n", object_text(payload));
 	} else {
-		say("hakios: cameracaptured: the image queue payload could not be made\n");
+		say("hakios: cameracaptured: the payload could not be made\n");
 	}
 }
 static void (*original_set_preview_running)(id, SEL, BOOL);
@@ -3790,22 +3796,31 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id conf
 					*(int *)((char *)sink + ivar_getOffset(h_ivar)) = (int)height;
 				}
 			}
+			(void)dimensions;
 			{
+				static bool listed;
 				Method stash = class_getInstanceMethod(object_getClass(pipeline),
 				    sel_registerName("_stashPreviewImageQueueUpdatedNotificationPayload:previewDimensions:remoteVideoPreview:"));
 
-				if (stash != NULL) {
-					void (*stash_fn)(id, SEL, int, unsigned long long, BOOL) =
-					    (void (*)(id, SEL, int, unsigned long long, BOOL))method_getImplementation(stash);
+				if (!listed) {
+					listed = true;
+					for (Class c = object_getClass(pipeline); c != Nil; c = class_getSuperclass(c)) {
+						unsigned count = 0;
+						Method *methods = class_copyMethodList(c, &count);
 
-					say("hakios: cameracaptured:   stashing with Apple's method: rotation %d, dimensions %llu (%ldx%ld), remote NO\n",
-					    rotation, dimensions, width, height);
-					stash_fn(pipeline, sel_registerName("_stashPreviewImageQueueUpdatedNotificationPayload:"
-					    "previewDimensions:remoteVideoPreview:"), rotation, dimensions, NO);
-				} else {
-					say("hakios: cameracaptured:   the stash method is not there: the payload is made by hand\n");
-					stash_image_queue_payload(pipeline, sink);
+						for (unsigned i = 0; i < count; i++) {
+							const char *name = sel_getName(method_getName(methods[i]));
+
+							if (strstr(name, "stash") != NULL || strstr(name, "NotificationPayload") != NULL) {
+								say("hakios: cameracaptured:   %s -%s type %s\n", class_getName(c), name,
+								    method_getTypeEncoding(methods[i]));
+							}
+						}
+						free(methods);
+					}
+					say("hakios: cameracaptured:   the stash method looked up: %s\n", stash != NULL ? "found" : "not found");
 				}
+				stash_image_queue_payload(pipeline, sink);
 			}
 			say("hakios: cameracaptured:   slot %u, image queue %p, the payload ivar %s\n",
 			    original_sink_slot != NULL ? original_sink_slot(sink, sel_registerName("imageQueueSlot")) : 0,
