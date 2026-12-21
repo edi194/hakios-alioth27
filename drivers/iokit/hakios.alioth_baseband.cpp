@@ -1253,8 +1253,11 @@ static bool bb_cbn_apn_fix(uint32_t service, uint8_t *sdu, uint32_t n)
 static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
   static uint32_t logged;
-  if (service != CBD_SVC_WDS || logged >= 256 || !cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
+  if (service != CBD_SVC_WDS || !cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
   const uint32_t msg = cbd_rd16(sdu + 3);
+  // Start Network is never skipped: its TLVs (after a rewrite) and the answer's error TLV are the point.
+  if (msg != 0x0020u && logged >= 256) return;
+  logged++;
   // Every WDS request and answer, by TLV type (values only for the APN, as before): the 2026-12-20
   // run left 0x30/0x85/0x3e/0x5566 unidentified and the ring alone cannot say which field failed.
   char desc[160];
