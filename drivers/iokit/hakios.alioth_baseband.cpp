@@ -1312,6 +1312,7 @@ static bool bb_wds_apn_local;
 static uint32_t bb_wds_start_profile;   // wds_start_profile=N: Start Network's profile index rewritten to N
 static uint32_t bb_wds_start_family;    // wds_start_family=N: Start Network's IP family (TLV 0x19) rewritten
 static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network without TLV 0x31 (default profile)
+static char bb_wds_start_apn[33];       // wds_start_apn=NAME: TLV 0x14 APN added to Start Network if it has none
 static uint8_t bb_wds_start_req[192];
 static bool bb_wds_profile_min;         // wds_profile_min=1: 0xc7 is forwarded with only 0x01/0x11/0x14
 
@@ -1595,6 +1596,21 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
             w += 3u + l;
           }
           at += 3u + l;
+        }
+        if (bb_wds_start_apn[0]) {
+          uint32_t alen = 0;
+          const uint8_t *apn = cbd_find(sdu, n, 0x14u, &alen);
+
+          if (!apn) {
+            alen = (uint32_t)strlen(bb_wds_start_apn);
+            if (w + 3u + alen <= sizeof bb_wds_start_req) {
+              bb_wds_start_req[w] = 0x14u;
+              bb_wds_start_req[w + 1] = (uint8_t)alen;
+              bb_wds_start_req[w + 2] = (uint8_t)(alen >> 8);
+              memcpy(bb_wds_start_req + w + 3u, bb_wds_start_apn, alen);
+              w += 3u + alen;
+            }
+          }
         }
         bb_wds_start_req[5] = (uint8_t)(w - 7u);
         bb_wds_start_req[6] = (uint8_t)((w - 7u) >> 8);
@@ -3075,6 +3091,7 @@ extern "C" void umi_bb_publish(void)
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
   (void)PE_parse_boot_argn("wds_start_profile", &bb_wds_start_profile, sizeof bb_wds_start_profile);
   (void)PE_parse_boot_argn("wds_start_family", &bb_wds_start_family, sizeof bb_wds_start_family);
+  (void)PE_parse_boot_argn("wds_start_apn", bb_wds_start_apn, sizeof bb_wds_start_apn);
   uint32_t start_strip = 0;
   bb_wds_start_strip = PE_parse_boot_argn("wds_start_strip", &start_strip, sizeof start_strip) && start_strip != 0;
   uint32_t profile_min = 0;
@@ -3425,6 +3442,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     if (r.service == CBD_SVC_WDS) {
       bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
       if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
+      bb_wds_tlv_log(r.service, sdu, size);   // the answer's TLVs too (error, call end reason)
     }
     if (r.service == BB_SVC_WDA) {
       bb_wda_answer(sdu, size);
