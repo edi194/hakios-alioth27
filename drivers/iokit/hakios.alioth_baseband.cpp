@@ -1324,11 +1324,12 @@ static bool bb_wds_prepare_on;
 static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS];
 static uint16_t bb_wds_prep_txn = 0xfe01;
 
-static void
+static bool
 bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
 {
   uint8_t req[40];
   uint32_t w;
+  bool sent = true;
   const uint16_t txn = bb_wds_prep_txn++;
 
   memset(req, 0, sizeof req);
@@ -1343,6 +1344,8 @@ bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
   req[5] = (uint8_t)(w - 7u); req[6] = 0;
   if (bb_queue_tx(local_port, node, port, req, w))
     mdm_milestone("WDS bind mux 1 sent (0x%x)", txn);
+  else
+    sent = false;
   memset(req, 0, sizeof req);
   req[0] = 0; req[1] = (uint8_t)bb_wds_prep_txn; req[2] = (uint8_t)(bb_wds_prep_txn >> 8);
   req[3] = 0x4d; req[4] = 0x00;
@@ -1351,7 +1354,12 @@ bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
   req[5] = (uint8_t)(w - 7u); req[6] = 0;
   if (bb_queue_tx(local_port, node, port, req, w))
     mdm_milestone("WDS set IP family 4 sent (0x%x)", bb_wds_prep_txn);
+  else
+    sent = false;
   bb_wds_prep_txn++;
+  if (!sent)
+    mdm_milestone("WDS prepare send failed, will retry");
+  return sent;
 }
 static char bb_wds_start_apn[33];       // wds_start_apn=NAME: TLV 0x14 APN added to Start Network if it has none
 static uint32_t bb_wds_start_insert_family; // wds_start_insert_family=N: TLV 0x19 added when Start has none
@@ -1596,10 +1604,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_forward(r, sdu, n);
       break;
     }
-    if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
+    if (bb_wds_prepare_on && !bb_wds_prepared[slot] && bb_wds_prepare(r.local_port, r.node, r.port))
       bb_wds_prepared[slot] = 1;
-      bb_wds_prepare(r.local_port, r.node, r.port);
-    }
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
     if (msg == WDS_BIND_SUBSCRIPTION) {
