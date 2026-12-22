@@ -876,6 +876,21 @@ photo_finished(id self, SEL sel, id output, id settings, id error)
 	say("hakios: Camera: camtest: capture finished %s, error %s\n", desc_of(settings), desc_of(error));
 }
 
+/* any other event of the delegate: its name and what it brings (so no selector is missing) */
+static void
+photo_event(id self, SEL sel, id output, id first, id second)
+{
+	(void)self; (void)output;
+	say("hakios: Camera: camtest: %s: %s, %s\n", sel_getName(sel), desc_of(first), desc_of(second));
+}
+
+static void
+photo_event_two(id self, SEL sel, id output, id first)
+{
+	(void)self; (void)output;
+	say("hakios: Camera: camtest: %s: %s\n", sel_getName(sel), desc_of(first));
+}
+
 static id
 photo_delegate(void)
 {
@@ -894,6 +909,17 @@ photo_delegate(void)
 			    (IMP)photo_finished, "v@:@@@");
 			class_addMethod(cls, sel_registerName("photoOutput:didFinishCaptureForResolvedSettings:error:"),
 			    (IMP)photo_finished, "v@:@@@");
+			/* (all of them: a missing one is an exception, and this library cannot catch one) */
+			class_addMethod(cls, sel_registerName("captureOutput:didFinishCapturingDeferredPhotoProxy:error:"),
+			    (IMP)photo_event, "v@:@@@");
+			class_addMethod(cls, sel_registerName("captureOutput:willBeginCaptureForResolvedSettings:"),
+			    (IMP)photo_event_two, "v@:@@");
+			class_addMethod(cls, sel_registerName("captureOutput:willCapturePhotoForResolvedSettings:"),
+			    (IMP)photo_event_two, "v@:@@");
+			class_addMethod(cls, sel_registerName("captureOutput:didCapturePhotoForResolvedSettings:"),
+			    (IMP)photo_event_two, "v@:@@");
+			class_addMethod(cls, sel_registerName("captureOutput:didFinishRecordingLivePhotoMovieForEventualFileAtURL:resolvedSettings:error:"),
+			    (IMP)photo_event, "v@:@@@@");
 			objc_registerClassPair(cls);
 			delegate = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
 		}
@@ -930,6 +956,12 @@ camtest_take_photo(void *context)
 	if (camtest_photo_output == nil || delegate == nil) {
 		say("hakios: Camera: camtest: no photo output (%s) or delegate\n", desc_of(camtest_photo_output));
 		return;
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(camtest_photo_output, sel_registerName("respondsToSelector:"),
+	    sel_registerName("setAutoDeferredPhotoDeliveryEnabled:"))) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(camtest_photo_output, sel_registerName("setAutoDeferredPhotoDeliveryEnabled:"),
+		    NO);
+		say("hakios: Camera: camtest: deferred photo delivery off\n");
 	}
 	settings = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("AVCapturePhotoSettings"),
 	    sel_registerName("photoSettings"));
