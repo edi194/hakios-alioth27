@@ -1847,7 +1847,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       // From the first WDS message of the client (v55/v60 shape): doing it at Start broke registration.
       if (!bb_wds_prep_said[slot]) {
         bb_wds_prep_said[slot] = 1;
-        mdm_milestone("WDS prepare try, msg 0x%x", msg);
+        mdm_milestone("WDS prepare no-op, msg 0x%x (reactive binds only)", msg);
       }
       if (bb_wds_prepare(r.local_port, r.node, r.port))
         bb_wds_prepared[slot] = 1;
@@ -1890,8 +1890,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (msg == CBP_START) {
       uint32_t len = 0;
       const uint8_t *profile = cbd_find(sdu, n, 0x31, &len);
-      const bool family6 = slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].family == 6u;
-      const bool internet = slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].mux == 1u;
+      const uint32_t profile_id = profile && len == 1u ? profile[0] : 0xffffffffu;
+      // The Internet PDN is profile 6. 7 and 8 are IMS and are never touched: v71 sent its 0x4d
+      // and rewrote a Start that the answer then showed on mux 2 (the client was rebound).
+      const bool internet = profile_id == 6u;
 
       static uint32_t said;
       if (said++ < 16)
@@ -1923,7 +1925,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
       if (bb_wds_last_result == 0x40u && bb_now_ms() - bb_wds_last_start_ms < 2000u) {
         // backoff: the same Start every 60 ms after 0x40 only floods the ring
-      } else if (((internet && bb_wds_4d_ok[slot]) || !family6) && (bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
+      } else if (internet && bb_wds_4d_ok[slot] && (bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
            bb_wds_start_insert || bb_wds_start_apn[0] || bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
         const uint32_t end = 7u + cbd_rd16(sdu + 5);
         uint32_t w = 7;
@@ -1983,10 +1985,12 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         mdm_milestone("WDS 0x20 rewritten: %u bytes, 31 %u 19 %u 14 %u, strip %u, prepared %u bind_err %d setfam_err %d", w - 7u,
           kept31 ? 1u : 0u, kept19 ? 1u : 0u, (kept14 || bb_wds_last_apn) ? 1u : 0u, bb_wds_start_strip ? 1u : 0u,
           slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u, bb_wds_bind_err, bb_wds_setfam_err);
-      } else if (family6 && !internet) {
-        static uint32_t said6;
-        if (said6++ < 8)
-          mdm_milestone("WDS Start family 6 passed unchanged (no 0x19 insert)");
+      } else {
+        static uint32_t said_pass;
+        if (said_pass++ < 16)
+          mdm_milestone("WDS Start mux %u profile %u family %u passed unchanged",
+                        slot < CBQ_MAX_CLIENTS ? bb_pdp_clients[slot].mux : 0u, profile_id,
+                        slot < CBQ_MAX_CLIENTS ? bb_pdp_clients[slot].family : 0u);
       }
     }
     // A Stop Network is being processed by the X55: its Apple-private status notifications (0x55xx) are
@@ -3818,7 +3822,8 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     ims_note("rx", r, sdu, size);
     if (r.service == CBD_SVC_WDS) {
       bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
-      if (sdu[0] == CBQ_QMI_RESPONSE && cbd_rd16(sdu + 3) == CBP_START) bb_wds_after_start(dst_port - CBQ_PORT_BASE);
+      if (sdu[0] == CBQ_QMI_RESPONSE && cbd_rd16(sdu + 3) == CBP_START && !cbd_error(sdu, size))
+        bb_wds_after_start(dst_port - CBQ_PORT_BASE);
       if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
       bb_wds_survey(r.cid, sdu, size);        // 0x2a/0x2b profile survey, 0xb0 bind subscription
       bb_wds_tlv_log(r.service, sdu, size);   // the answer's TLVs too (error, call end reason)
