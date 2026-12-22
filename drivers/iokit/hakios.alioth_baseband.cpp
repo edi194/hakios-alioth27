@@ -813,6 +813,7 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
 // clients wait, in order, until the one in flight is answered (or its port's Stop is), or BB_WDS_START_MS pass.
 static bool bb_wds_start_go;   // a start finished: send the next held one from umi_bb_poll
 static uint32_t bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n);   // defined with the WDS helpers
+static bool bb_wds_pacing(uint32_t slot);                                 // defined with the WDS helpers
 static bool bb_wds_4d_confirmed(uint32_t slot);                          // defined with the WDS helpers
 static void
 bb_wds_start_dispatch(void)
@@ -825,12 +826,14 @@ bb_wds_start_dispatch(void)
   bb_wds_start_go = false;
   while (!bb_wds_start_busy && bb_wds_held_count) {
     struct bb_wds_held_entry &q = bb_wds_held[bb_wds_held_head % BB_WDS_HELD];
+    const uint32_t slot = q.local_port - CBQ_PORT_BASE;
+    if (q.used && bb_wds_pacing(slot))
+      break;   // 500 ms since the last Start of this client: the next poll sends it
     struct cbq_result r;
     bb_wds_held_head = (bb_wds_held_head + 1u) % BB_WDS_HELD;
     bb_wds_held_count--;
     if (!q.used)
       continue;
-    const uint32_t slot = q.local_port - CBQ_PORT_BASE;
     if (slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].stop_pending && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
       bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "WDS Stop pending");
       continue;
@@ -1410,8 +1413,10 @@ static uint8_t bb_wds_survey_sent[CBQ_MAX_CLIENTS];
 static uint16_t bb_wds_2b_txn[CBQ_MAX_CLIENTS][3];
 static uint32_t bb_wds_start_sent_at[CBQ_MAX_CLIENTS];   // last Start sent for this client (retry backoff)
 static uint8_t bb_wds_4d_tries[CBQ_MAX_CLIENTS];         // Set IP Family 4 sent at Starts, capped
-static uint32_t bb_wds_handle_at[CBQ_MAX_CLIENTS];       // when the handle was won
-static uint32_t bb_wds_handle_owner[CBQ_MAX_CLIENTS];    // bb_pdp_owners token of that handle
+static bool bb_wds_pacing(uint32_t slot)
+{
+  return slot < CBQ_MAX_CLIENTS && bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] < 500u;
+}
 static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
 static uint8_t bb_wds_reg_wait[CBQ_MAX_CLIENTS];         // Internet Starts deferred for NAS (capped)
 static uint16_t bb_wds_2d_txn[CBQ_MAX_CLIENTS];           // the bridge's own Get Current Settings
@@ -1586,8 +1591,6 @@ bb_pdp_start_success(uint32_t slot, uint32_t cid, uint32_t handle)
   c.handle = handle;
   c.start_pending = 0;
   if (!c.family) c.family = 4;
-  bb_wds_handle_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
-  bb_wds_handle_owner[slot] = bb_pdp_owners[slot];
   BB_LOG("pdp: start success slot %u cid %u handle 0x%x: active %u -> 1 (mux %u family %u)\n", slot, cid, handle, was, c.mux, c.family);
   mdm_milestone("pdp start success cid %u handle 0x%x mux %u family %u active 1 port 0x%x", cid, handle, c.mux, c.family,
                 CBQ_PORT_BASE + slot);
@@ -1796,7 +1799,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_a2_txn[ws] = bb_wds_4d_txn[ws] = bb_wds_af_txn[ws] = 0;
       bb_wds_a2_ok[ws] = bb_wds_4d_ok[ws] = bb_wds_af_stage[ws] = bb_wds_survey_sent[ws] = 0;
       bb_wds_4d_tries[ws] = 0;
-      bb_wds_handle_at[ws] = bb_wds_handle_owner[ws] = 0;
       bb_wds_last_profile[ws] = 0;
       bb_wds_reg_wait[ws] = 0;
       bb_wds_2d_txn[ws] = 0; bb_wds_2d_at[ws] = 0; bb_wds_2d_said[ws] = 0;
@@ -2051,24 +2053,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
                r.local_port);
       // The X55 answers 0xe (CALL_FAILED) and CommCenter retries every ~60 ms: answer the close
       // repeats here instead of sending them, so the modem sees at most two Starts a second.
-      if (bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] < 500u) {
-        if (bb_pdp_clients[slot].handle && bb_wds_handle_at[slot] && bb_now_ms() - bb_wds_handle_at[slot] < 5000u &&
-            bb_wds_handle_owner[slot] == bb_pdp_owners[slot] && bb_qmux.client[slot].used &&
-            bb_qmux.client[slot].cid == r.cid && bb_qmux.client[slot].channel == r.channel) {
-          uint8_t hb[4], tlv[7];
-          cbd_wr32(hb, bb_pdp_clients[slot].handle);
-          const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
-          const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, cbd_rd16(sdu + 1), CBP_START, r.service, r.cid, 0,
-                                                 tlv, tn, bb_out, sizeof bb_out);
-          if (m) bb_push(bb_qmux_channel(r.channel), bb_out, m);
-          mdm_milestone("WDS duplicate start cid %u txn %u answered with handle 0x%x (same owner)", r.cid,
-                        cbd_rd16(sdu + 1), bb_pdp_clients[slot].handle);
-          break;
-        }
-        static uint32_t backed;
-        if (backed++ < 16)
-          BB_LOG("WDS start cid %u txn %u answered here: retry backoff\n", r.cid, cbd_rd16(sdu + 1));
-        bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), CBP_START, 0x0fu, "WDS start retry backoff");
+      if (bb_wds_pacing(slot) && bb_wds_start_hold(r, sdu, n)) {
+        static uint32_t paced;
+        if (paced++ < 16)
+          BB_LOG("WDS start cid %u txn %u held by the 500 ms pacing\n", r.cid, cbd_rd16(sdu + 1));
         break;
       }
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
