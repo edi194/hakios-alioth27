@@ -44,15 +44,19 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <ptrauth.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -4099,6 +4103,158 @@ graph_wait_hook(id self, SEL sel)
 static bool timeout_hooked, attr_hooked, wait_hooked;
 
 /*
+ * The timeout method is not in BWGraph's method list, so it is hooked where it is: its entry,
+ * after the null-self guard, is three instructions (pacibsp, the frame, a pair saved). They are
+ * replaced by a branch to timeout_entry (adrp/add/br, all within 4 GB), and the hook prints the
+ * description, the brief reason and the offending nodes, then returns to the call site as if the
+ * timeout had returned (the graph goes on instead of trapping).
+ */
+static void
+timeout_entry(id self, SEL sel, id description, id brief_reason, id offending_nodes)
+{
+	say("hakios: cameracaptured: TIMEOUT ENTRY: operation %s, brief reason %s, offending %s\n",
+	    object_text(description), object_text(brief_reason), object_text(offending_nodes));
+}
+
+static uint32_t
+arm64_adrp(unsigned rd, uintptr_t at, uintptr_t target)
+{
+	int64_t pages = ((int64_t)(target & ~(uintptr_t)0xfff) - (int64_t)(at & ~(uintptr_t)0xfff)) >> 12;
+	uint32_t imm = (uint32_t)(pages & 0x1fffff);
+
+	return 0x90000000u | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd;
+}
+
+static uint32_t
+arm64_add_imm(unsigned rd, unsigned rn, unsigned imm12)
+{
+	return 0x91000000u | ((imm12 & 0xfff) << 10) | (rn << 5) | rd;
+}
+
+static void
+patch_timeout_entry(void)
+{
+	static bool tried;
+	uintptr_t slide = cache_slide(), at, target, page;
+	uint32_t *words, patch[3];
+	int64_t delta;
+	kern_return_t kr;
+
+	if (tried) {
+		return;
+	}
+	tried = true;
+	if (slide == 0) {
+		say("hakios: cameracaptured: no slide: the timeout entry is left alone\n");
+		return;
+	}
+	at = slide + 0x1b0efaad4UL;
+	target = (uintptr_t)ptrauth_strip((void *)timeout_entry, ptrauth_key_function_pointer);
+	words = (uint32_t *)at;
+	if (words[0] != 0xd503237fu || words[1] != 0xd10243ffu || words[2] != 0xa90657f6u) {
+		say("hakios: cameracaptured: the timeout entry is not the expected code (%08x %08x %08x): left alone\n",
+		    words[0], words[1], words[2]);
+		return;
+	}
+	delta = (int64_t)(target & ~(uintptr_t)0xfff) - (int64_t)(at & ~(uintptr_t)0xfff);
+	if (delta > (int64_t)(0xfffffULL << 12) || delta < -(int64_t)(0x100000ULL << 12)) {
+		say("hakios: cameracaptured: the timeout entry is out of reach (%p from %p): left alone\n", (void *)target,
+		    (void *)at);
+		return;
+	}
+	patch[0] = arm64_adrp(16, at, target);
+	patch[1] = arm64_add_imm(16, 16, (unsigned)(target & 0xfff));
+	patch[2] = 0xd61f0200u;                  /* br x16 */
+	page = at & ~(uintptr_t)(vm_page_size - 1);
+	kr = vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		say("hakios: cameracaptured: the timeout entry's page cannot be written (%d): left alone\n", kr);
+		return;
+	}
+	words[0] = patch[0];
+	words[1] = patch[1];
+	words[2] = patch[2];
+	vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)at, 12);
+	say("hakios: cameracaptured: the timeout entry patched to %p (from %p)\n", (void *)target, (void *)at);
+}
+
+/* the graph's public transitions, for the order of the stop at a photograph */
+typedef BOOL (*graph_run_fn)(id, SEL, id *);
+static graph_run_fn original_graph_start, original_graph_stop;
+static BOOL
+graph_start(id self, SEL sel, id *error)
+{
+	BOOL made = original_graph_start(self, sel, error);
+
+	say("hakios: cameracaptured: BWGraph -start: %d, error %s\n", (int)made,
+	    error != NULL && *error != NULL ? error_text(*error) : "none");
+	return made;
+}
+static BOOL
+graph_stop(id self, SEL sel, id *error)
+{
+	say("hakios: cameracaptured: BWGraph -stop: begins\n");
+	BOOL made = original_graph_stop(self, sel, error);
+
+	say("hakios: cameracaptured: BWGraph -stop: %d, error %s\n", (int)made,
+	    error != NULL && *error != NULL ? error_text(*error) : "none");
+	return made;
+}
+
+static void
+dump_graph_nodes(id graph)
+{
+	static const char *const lists[] = { "_sourceNodes", "_sinkNodes" };
+
+	for (unsigned i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+		id array = attribute_of(graph, lists[i]);
+		long count = array != NULL ? ((long (*)(id, SEL))objc_msgSend)(array, sel_registerName("count")) : -1;
+
+		say("hakios: cameracaptured: graph %s: %ld\n", lists[i], count);
+		for (long j = 0; j < count && j < 20; j++) {
+			id node = ((id (*)(id, SEL, long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), j);
+
+			say("hakios: cameracaptured:   %s %s\n", object_getClassName(node), object_text(attribute_of(node, "name")));
+		}
+	}
+}
+
+static void (*original_wait_public)(id, SEL);
+static void
+graph_wait_public(id self, SEL sel)
+{
+	static unsigned told;
+
+	if (told++ < 5) {
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete begins, timeout %d s\n",
+		    (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
+		dump_graph_nodes(self);
+	}
+	original_wait_public(self, sel);
+	if (told <= 5) {
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete ends\n");
+	}
+}
+
+static void (*original_wait_stopping)(id, SEL, BOOL);
+static void
+graph_wait_stopping(id self, SEL sel, BOOL stopping)
+{
+	static unsigned told;
+
+	if (told++ < 5) {
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete (will be stopped immediately %d) begins\n", (int)stopping);
+		dump_graph_nodes(self);
+	}
+	original_wait_stopping(self, sel, stopping);
+	if (told <= 5) {
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete (stopping) ends\n");
+	}
+}
+
+/*
  * At the commit that may trap: the graph's own class is named and its methods listed once, and the
  * timeout chain is hooked by name if it is there now (the class's category may come later than
  * the scans; the crash is in it, so it is there by this commit).
@@ -4150,6 +4306,20 @@ try_timeout_hooks(id graph)
 			original_graph_wait = (graph_wait_fn)was;
 			wait_hooked = true;
 		}
+	}
+	patch_timeout_entry();
+	if (original_wait_public == NULL) {
+		replace("BWGraph", "waitForStartOrCommitToComplete", "v@:", (IMP)graph_wait_public, (IMP *)&original_wait_public);
+	}
+	if (original_wait_stopping == NULL) {
+		replace("BWGraph", "waitForStartOrCommitToCompleteWithWillBeStoppedImmediately:", "v@:B",
+		    (IMP)graph_wait_stopping, (IMP *)&original_wait_stopping);
+	}
+	if (original_graph_start == NULL) {
+		replace("BWGraph", "start:", "B@:^@", (IMP)graph_start, (IMP *)&original_graph_start);
+	}
+	if (original_graph_stop == NULL) {
+		replace("BWGraph", "stop:", "B@:^@", (IMP)graph_stop, (IMP *)&original_graph_stop);
 	}
 }
 
