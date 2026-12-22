@@ -926,6 +926,10 @@ static void bb_private_note(uint32_t service, uint32_t message)
 
 // ------------------------------------------------------------------ data: which mux carries what (bb_lock held)
 // WDS is entirely CommCenter's. Observe only lifecycle facts, never credentials or addresses.
+/* WDS prepare state (bound in bb_pdp_note's milestones too). */
+static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS];
+static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;
+
 static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, const uint8_t *sdu, uint32_t n)
 {
   const uint32_t slot = local_port - CBQ_PORT_BASE;
@@ -948,8 +952,9 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
   // Every failed WDS answer is a milestone: after a Stop the X55 leaves unanswered, Start and the
   // settings reads fail with 18 (kResourcesUnavailable) and the reason is only in these TLVs.
   if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
-    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u", cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux,
-      c.family, c.active);
+    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u, prepared %u bind_err %d setfam_err %d",
+      cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux, c.family, c.active, bb_wds_prepared[slot], bb_wds_bind_err,
+      bb_wds_setfam_err);
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     uint32_t reason_size = 0, verbose_size = 0;
@@ -1321,10 +1326,7 @@ static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network with
 /* WDS Bind Mux Data Port (0x00a2) + Set IP Family (0x004d) on a client before its Start, the OnePlus
  * 8 Pro SDX55 sequence (wds_prepare=1). The answers carry txn 0xfeNN and are dropped as owed to nobody. */
 static bool bb_wds_prepare_on;
-static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS];
 static uint16_t bb_wds_prep_txn = 0xfe01;
-static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;   // the X55's error to 0x00a2 / 0x004d (kept, not in the ring)
-static uint32_t bb_wds_prep_ok;
 
 static bool
 bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
