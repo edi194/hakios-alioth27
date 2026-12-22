@@ -1635,6 +1635,15 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     }
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
+    if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
+      // From the first WDS message of the client (v55/v60 shape): doing it at Start broke registration.
+      if (!bb_wds_prep_said[slot]) {
+        bb_wds_prep_said[slot] = 1;
+        mdm_milestone("WDS prepare try, msg 0x%x", msg);
+      }
+      if (bb_wds_prepare(r.local_port, r.node, r.port))
+        bb_wds_prepared[slot] = 1;
+    }
     if (msg == WDS_BIND_SUBSCRIPTION) {
       uint32_t len = 0;
       const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
@@ -1669,15 +1678,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (msg == CBP_START) {
       uint32_t len = 0;
       const uint8_t *profile = cbd_find(sdu, n, 0x31, &len);
-      // Bind and Set IP Family on the Start's own cid, not on whichever WDS message came first.
-      if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
-        if (!bb_wds_prep_said[slot]) {
-          bb_wds_prep_said[slot] = 1;
-          mdm_milestone("WDS prepare try at Start, cid %u", r.cid);
-        }
-        if (bb_wds_prepare(r.local_port, r.node, r.port))
-          bb_wds_prepared[slot] = 1;
-      }
+
       static uint32_t said;
       if (said++ < 16)
         BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
