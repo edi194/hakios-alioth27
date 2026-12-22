@@ -931,6 +931,7 @@ static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS], bb_wds_prep_said[CBQ_MAX_CLIENT
 static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;
 /* The last Start Network answer, kept outside the ring: count, QMI result, verbose reason. */
 static uint32_t bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype;
+static uint8_t bb_wds_last_apn;   // the last Start rewrite added TLV 0x14
 static int32_t bb_wds_last_vcode = -1;
 
 static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, const uint8_t *sdu, uint32_t n)
@@ -973,6 +974,8 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
     mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u, prepared %u bind_err %d setfam_err %d; starts %u last %u vb %u/%d",
       cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux, c.family, c.active, bb_wds_prepared[slot], bb_wds_bind_err,
       bb_wds_setfam_err, bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype, bb_wds_last_vcode);
+  if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
+    mdm_milestone("WDS Start detail: apn %u, last vb %u/%d", bb_wds_last_apn, bb_wds_last_vtype, bb_wds_last_vcode);
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     uint32_t reason_size = 0, verbose_size = 0;
@@ -1667,6 +1670,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         uint32_t w = 7;
         bool family_seen = false;
 
+        bb_wds_last_apn = 0;
+
         for (uint32_t k = 0; k < 7u; k++) bb_wds_start_req[k] = sdu[k];
         for (uint32_t at = 7u; at + 3u <= end;) {
           const uint32_t l = cbd_rd16(sdu + at + 1);
@@ -1704,6 +1709,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
               bb_wds_start_req[w + 2] = (uint8_t)(alen >> 8);
               memcpy(bb_wds_start_req + w + 3u, bb_wds_start_apn, alen);
               w += 3u + alen;
+              bb_wds_last_apn = 1;
             }
           }
         }
