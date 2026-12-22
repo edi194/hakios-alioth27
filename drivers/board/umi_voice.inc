@@ -76,11 +76,11 @@ static void voice_mask(const uint8_t *p, uint32_t n, uint32_t type, const char *
 
 static struct {
     int mode, nr5g_dis, set_mode, set_nr5g_dis;
-    int serving_reg, serving_rat;
+    int serving_reg, serving_rat, serving_cs_attach, serving_ps_attach;
     int lte_svc, lte_vops, endc_avail, dc_nr_restr;
     int nr5g_svc, nr5g_dom, nr5g_cap;
     uint32_t sys_info_seen, pref_seen, set_seen;
-} nas_obs = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0 };
+} nas_obs = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0 };
 
 static void voice_nas(const uint8_t *p, uint32_t n)
 {
@@ -106,6 +106,8 @@ static void voice_nas(const uint8_t *p, uint32_t n)
         if (!v || len < 5u || len != 5u + v[4]) return;
         static int said_reg = -1;
         nas_obs.serving_reg = v[0];
+        nas_obs.serving_cs_attach = v[1];
+        nas_obs.serving_ps_attach = v[2];
         if (v[4] > 0) nas_obs.serving_rat = v[5];
         if (nas_obs.serving_reg != said_reg) {
             said_reg = nas_obs.serving_reg;

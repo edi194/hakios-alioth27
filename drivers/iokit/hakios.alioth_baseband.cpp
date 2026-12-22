@@ -1399,6 +1399,8 @@ static uint8_t bb_wds_survey_sent[CBQ_MAX_CLIENTS];
 static uint16_t bb_wds_2b_txn[CBQ_MAX_CLIENTS][3];
 static uint32_t bb_wds_start_sent_at[CBQ_MAX_CLIENTS];   // last Start sent for this client (retry backoff)
 static uint8_t bb_wds_4d_tries[CBQ_MAX_CLIENTS];         // Set IP Family 4 sent at Starts, capped
+static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
+static uint8_t bb_wds_reg_wait[CBQ_MAX_CLIENTS];         // Internet Starts deferred for NAS (capped)
 static bool bb_wds_4d_confirmed(uint32_t slot) { return slot < CBQ_MAX_CLIENTS && bb_wds_4d_ok[slot] != 0u; }
 
 static bool
@@ -1493,11 +1495,13 @@ bb_wds_survey_send(uint32_t slot)
   for (uint32_t k = 0; k < 2; k++) {
     const uint16_t txn = bb_wds_prep_txn++;
     bb_wds_survey_txn[slot][k] = txn;
-    uint8_t req[7];
+    uint8_t req[12];
+    uint32_t w = 7;
     memset(req, 0, sizeof req);
     req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
     req[3] = k ? 0x2au : 0xb0u; req[4] = 0;
-    if (bb_queue_tx(CBQ_PORT_BASE + slot, srv->node, srv->port, req, 7))
+    if (k) { req[w++] = 0x10; req[w++] = 1; req[w++] = 0; req[w++] = 0; }   // Profile Type 0: 3GPP
+    if (bb_queue_tx(CBQ_PORT_BASE + slot, srv->node, srv->port, req, w))
       mdm_milestone("WDS survey 0x%x sent (0x%x)", k ? 0x2au : 0xb0u, txn);
   }
 }
@@ -1514,34 +1518,31 @@ bb_wds_survey_2b(uint32_t slot, uint32_t type, uint32_t id, uint32_t which)
   req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
   req[3] = 0x2bu; req[4] = 0x00;
   uint32_t w = 7;
-  req[w++] = 0x01; req[w++] = 1; req[w++] = 0; req[w++] = (uint8_t)id;
-  req[w++] = 0x02; req[w++] = 1; req[w++] = 0; req[w++] = (uint8_t)type;
+  req[w++] = 0x01; req[w++] = 2; req[w++] = 0; req[w++] = (uint8_t)type; req[w++] = (uint8_t)id;
   req[5] = (uint8_t)(w - 7u); req[6] = 0;
   if (bb_queue_tx(CBQ_PORT_BASE + slot, srv->node, srv->port, req, w))
     mdm_milestone("WDS survey 0x2b sent (0x%x) profile %u type %u", txn, id, type);
 }
 
-/* The profile list is TLV 0x01, an array of nested TLVs (0x01 type, 0x02 id, 0x03 name): ask for the
- * settings of the first three profiles. The answer can be ~750 bytes; it is logged, never copied. */
+/* The profile list is TLV 0x01: a one-byte element count, then {type, index, name} per element
+ * (libqmi qmi-service-wds.json). It is logged as hex (the list ring is short and its format can
+ * differ), and the settings of profiles 6, 7 and 8 -- Internet, IMS, and the one v68b started --
+ * are asked for. A 0x2b answer can be ~750 bytes: it is logged by type and length, never copied. */
 static void
 bb_wds_survey_profiles(uint32_t slot, const uint8_t *sdu, uint32_t n)
 {
   uint32_t len = 0;
   const uint8_t *list = cbd_find(sdu, n, 0x01, &len);
   if (!list || !len || slot >= CBQ_MAX_CLIENTS) return;
-  uint32_t type = 0xffffffffu, id = 0xffffffffu, sent = 0;
-  for (uint32_t at = 0; at + 3u <= len;) {
-    const uint32_t t = list[at], l = cbd_rd16(list + at + 1);
-    if (at + 3u + l > len) break;
-    if (t == 0x01u && l == 1u) {
-      if (id != 0xffffffffu && sent < 3u) bb_wds_survey_2b(slot, type, id, sent++);
-      type = list[at + 3u]; id = 0xffffffffu;
-    } else if (t == 0x02u && l == 1u) {
-      id = list[at + 3u];
-    }
-    at += 3u + l;
-  }
-  if (id != 0xffffffffu && sent < 3u) bb_wds_survey_2b(slot, type, id, sent);
+  char hex[3 * 24 + 1];
+  uint32_t used = 0;
+  for (uint32_t i = 0; i < len && i < 24u; i++)
+    used += (uint32_t)snprintf(hex + used, sizeof hex - used, "%02x", list[i]);
+  hex[used] = 0;
+  mdm_milestone("WDS profile list len %u first %s", len, hex);
+  bb_wds_survey_2b(slot, 0, 6, 0);
+  bb_wds_survey_2b(slot, 0, 7, 1);
+  bb_wds_survey_2b(slot, 0, 8, 2);
 }
 
 /* Answers to the bridge's own 0xfeNN WDS requests: matched, logged and never handed to ABM. */
@@ -1655,6 +1656,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_a2_txn[ws] = bb_wds_4d_txn[ws] = bb_wds_af_txn[ws] = 0;
       bb_wds_a2_ok[ws] = bb_wds_4d_ok[ws] = bb_wds_af_stage[ws] = bb_wds_survey_sent[ws] = 0;
       bb_wds_4d_tries[ws] = 0;
+      bb_wds_last_profile[ws] = 0;
+      bb_wds_reg_wait[ws] = 0;
       for (uint32_t k = 0; k < 2; k++) bb_wds_survey_txn[ws][k] = 0;
       for (uint32_t k = 0; k < 3; k++) bb_wds_2b_txn[ws][k] = 0;
     }
@@ -1909,6 +1912,16 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         break;
       }
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
+      bb_wds_last_profile[slot] = profile_id;
+      // The v72 Internet Start at 21.6 s got 6/55 (PDN already present) long before attach.
+      // Wait for NAS registration and PS attach, capped so a missing indication cannot block it.
+      if (internet && (nas_obs.serving_reg != 1 || nas_obs.serving_ps_attach == 0) && bb_wds_reg_wait[slot] < 30u) {
+        bb_wds_reg_wait[slot]++;
+        mdm_milestone("WDS Internet start waits for NAS: reg %d PS attach %d (wait %u)", nas_obs.serving_reg,
+                      nas_obs.serving_ps_attach, bb_wds_reg_wait[slot]);
+        bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), CBP_START, 0x0fu, "WDS NAS not ready");
+        break;
+      }
       if (internet && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
         bb_wds_send_setfam(r.local_port, r.node, r.port, slot);
       const uint32_t held_before = bb_wds_held_count;
@@ -3822,8 +3835,17 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     ims_note("rx", r, sdu, size);
     if (r.service == CBD_SVC_WDS) {
       bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
-      if (sdu[0] == CBQ_QMI_RESPONSE && cbd_rd16(sdu + 3) == CBP_START && !cbd_error(sdu, size))
-        bb_wds_after_start(dst_port - CBQ_PORT_BASE);
+      if (sdu[0] == CBQ_QMI_RESPONSE && cbd_rd16(sdu + 3) == CBP_START) {
+        const uint32_t sslot = dst_port - CBQ_PORT_BASE;
+        uint32_t hlen = 0;
+        const uint8_t *hv = cbd_find(sdu, size, 0x01, &hlen);
+        const uint32_t handle = hv && hlen == 4u ? cbd_rd32(hv) : 0xffffffffu;
+        const uint32_t rerr = cbd_error(sdu, size);
+        // Always in the milestone ring: the trace ring can lose the one line that matters.
+        mdm_milestone("WDS 0x20 rsp txn %u err 0x%x handle 0x%x len %u", cbd_rd16(sdu + 1), rerr, handle, size);
+        if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u) bb_wds_survey_send(sslot);
+        if (rerr == 0u && handle != 0xffffffffu && handle != 0u) bb_wds_after_start(sslot);
+      }
       if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
       bb_wds_survey(r.cid, sdu, size);        // 0x2a/0x2b profile survey, 0xb0 bind subscription
       bb_wds_tlv_log(r.service, sdu, size);   // the answer's TLVs too (error, call end reason)
