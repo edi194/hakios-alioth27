@@ -4128,8 +4128,8 @@ block_was_done(id block)
 }
 
 typedef void (*notify_fn)(id, SEL, long long, id);
-struct notify_owner { Class cls; IMP original; };
-static struct notify_owner notify_owners[16];
+struct notify_owner { Class cls; SEL sel; IMP original; bool has_config; };
+static struct notify_owner notify_owners[24];
 static unsigned notify_owner_count;
 
 static void
@@ -4156,13 +4156,42 @@ notify_hook(id self, SEL sel, long long configuration, id block)
 	}
 	for (Class c = object_getClass(self); c != Nil; c = class_getSuperclass(c)) {
 		for (unsigned i = 0; i < notify_owner_count; i++) {
-			if (notify_owners[i].cls == c) {
+			if (notify_owners[i].cls == c && notify_owners[i].sel == sel && notify_owners[i].has_config) {
 				((notify_fn)notify_owners[i].original)(self, sel, configuration, block);
 				return;
 			}
 		}
 	}
 	say("hakios: cameracaptured: notifyWhenConfigurationID: no original for %s\n", object_getClassName(self));
+}
+
+/* notifyWhenActive: / notifyWhenIdle: take only the block */
+typedef void (*notify_state_fn)(id, SEL, id);
+static void
+notify_state_hook(id self, SEL sel, id block)
+{
+	Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
+	BOOL is_qt = qt != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), qt);
+
+	say("hakios: cameracaptured: -%s: %s, quicktime %d, block %s\n", sel_getName(sel), object_getClassName(self),
+	    (int)is_qt, block != NULL ? "set" : "nil");
+	if (is_qt) {
+		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
+			blocks_done[blocks_done_count++] = block;
+			((struct block_layout *)block)->invoke(block);
+			say("hakios: cameracaptured:   the block called at once (the group left)\n");
+		}
+		return;
+	}
+	for (Class c = object_getClass(self); c != Nil; c = class_getSuperclass(c)) {
+		for (unsigned i = 0; i < notify_owner_count; i++) {
+			if (notify_owners[i].cls == c && notify_owners[i].sel == sel && !notify_owners[i].has_config) {
+				((notify_state_fn)notify_owners[i].original)(self, sel, block);
+				return;
+			}
+		}
+	}
+	say("hakios: cameracaptured: -%s: no original for %s\n", sel_getName(sel), object_getClassName(self));
 }
 
 typedef int (*int_getter_fn)(id, SEL);
@@ -4331,9 +4360,19 @@ static void
 wait_bypass_entry(id self, SEL sel)
 {
 	static unsigned told;
+	dispatch_group_t group = self != NULL ? *(dispatch_group_t *)((char *)self + 0xb0) : NULL;
+	const char *which = "_startGroup";
 
+	if (group == NULL && self != NULL) {
+		group = *(dispatch_group_t *)((char *)self + 0xb8);
+		which = "_commitGroup";
+	}
 	if (told++ < 4) {
-		say("hakios: cameracaptured: _waitForStartOrCommitToComplete bypassed (inline patch)\n");
+		say("hakios: cameracaptured: _waitForStartOrCommitToComplete bypassed (inline patch), %s %p\n", which, group);
+	}
+	if (group != NULL) {
+		dispatch_release(group);
+		*(void **)((char *)self + (strcmp(which, "_startGroup") == 0 ? 0xb0 : 0xb8)) = NULL;
 	}
 }
 
@@ -5008,25 +5047,40 @@ install_notify_hooks(void)
 		return;
 	}
 	count = objc_getClassList(classes, count);
-	for (int i = 0; i < count && notify_owner_count < 16; i++) {
+	static const char *const names[] = { "notifyWhenConfigurationID:becomesLive:", "notifyWhenActive:",
+		"notifyWhenIdle:" };
+
+	for (int i = 0; i < count && notify_owner_count < 24; i++) {
 		unsigned methods_count = 0;
 		Method *methods = class_copyMethodList(classes[i], &methods_count);
 
-		for (unsigned j = 0; j < methods_count && notify_owner_count < 16; j++) {
-			if (strcmp(sel_getName(method_getName(methods[j])), "notifyWhenConfigurationID:becomesLive:") != 0) {
+		for (unsigned j = 0; j < methods_count && notify_owner_count < 24; j++) {
+			const char *name = sel_getName(method_getName(methods[j]));
+			bool has_config = false, wanted = false;
+
+			for (unsigned k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+				if (strcmp(name, names[k]) == 0) {
+					wanted = true;
+					has_config = k == 0;
+				}
+			}
+			if (!wanted) {
 				continue;
 			}
-			if (method_getImplementation(methods[j]) == (IMP)notify_hook) {
+			if (method_getImplementation(methods[j]) == (IMP)notify_hook ||
+			    method_getImplementation(methods[j]) == (IMP)notify_state_hook) {
 				continue;
 			}
-			IMP was = method_setImplementation(methods[j], (IMP)notify_hook);
+			IMP was = method_setImplementation(methods[j], has_config ? (IMP)notify_hook : (IMP)notify_state_hook);
 
 			notify_owners[notify_owner_count].cls = classes[i];
+			notify_owners[notify_owner_count].sel = method_getName(methods[j]);
 			notify_owners[notify_owner_count].original = was;
+			notify_owners[notify_owner_count].has_config = has_config;
 			notify_owner_count++;
-			say("hakios: cameracaptured: %s [%s] -notifyWhenConfigurationID:becomesLive: hooked, type %s (owners %u)\n",
+			say("hakios: cameracaptured: %s [%s] -%s hooked, type %s (owners %u)\n",
 			    class_getName(classes[i]), class_getImageName(classes[i]) != NULL ? class_getImageName(classes[i]) : "?",
-			    method_getTypeEncoding(methods[j]), notify_owner_count);
+			    name, method_getTypeEncoding(methods[j]), notify_owner_count);
 		}
 		free(methods);
 	}
