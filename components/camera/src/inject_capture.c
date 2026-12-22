@@ -4211,9 +4211,21 @@ notify_state_hook(id self, SEL sel, id block)
 	say("hakios: cameracaptured: -%s: %s, quicktime %d, block %s\n", sel_getName(sel), object_getClassName(self),
 	    (int)is_qt, block != NULL ? "set" : "nil");
 	if (is_qt) {
+		const char *name = sel_getName(sel);
+
+		if (strcmp(name, "notifyWhenIdle:") == 0) {
+			/* (the idle block is the graph's guarantee that the pipeline queues are drained: only registered) */
+			for (unsigned i = 0; i < notify_owner_count; i++) {
+				if (notify_owners[i].sel == sel && !notify_owners[i].has_config) {
+					((notify_state_fn)notify_owners[i].original)(self, sel, block);
+					break;
+				}
+			}
+			return;
+		}
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
 			blocks_done[blocks_done_count++] = block;
-			call_block_later(block, sel_getName(sel), 0);
+			call_block_later(block, name, 0);
 		}
 		return;
 	}
@@ -4226,6 +4238,27 @@ notify_state_hook(id self, SEL sel, id block)
 		}
 	}
 	say("hakios: cameracaptured: -%s: no original for %s\n", sel_getName(sel), object_getClassName(self));
+}
+
+typedef void (*mrc_render_fn)(id, SEL, void *, id);
+static mrc_render_fn original_mrc_render;
+static void
+mrc_render(id self, SEL sel, void *sample, id input)
+{
+	Ivar ivar = class_getInstanceVariable(object_getClass(self), "_sampleBufferProcessor");
+	id processor = ivar != NULL ? object_getIvar(self, ivar) : NULL;
+	static unsigned told;
+
+	if (ivar != NULL && processor == NULL) {
+		if (told++ < 8) {
+			say("hakios: cameracaptured: BWMRCNode has no sample buffer processor: the buffer is dropped\n");
+		}
+		return;
+	}
+	if (ivar == NULL && told++ < 1) {
+		say("hakios: cameracaptured: BWMRCNode has no _sampleBufferProcessor ivar: the guard cannot hold\n");
+	}
+	original_mrc_render(self, sel, sample, input);
 }
 
 typedef int (*int_getter_fn)(id, SEL);
@@ -5150,6 +5183,9 @@ install_still_hooks(void)
 	install_notify_hooks();
 	if (original_source_state == NULL) {
 		replace_any("BWSourceNode", "sourceStartState", (IMP)source_state, (IMP *)&original_source_state);
+	}
+	if (original_mrc_render == NULL) {
+		replace_any("BWMRCNode", "renderSampleBuffer:forInput:", (IMP)mrc_render, (IMP *)&original_mrc_render);
 	}
 	if (original_transition_state == NULL) {
 		replace_any("BWSourceNode", "transitionStateForMakeOutputsLiveWithWillBeStoppedImmediately:",
