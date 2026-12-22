@@ -927,8 +927,11 @@ static void bb_private_note(uint32_t service, uint32_t message)
 // ------------------------------------------------------------------ data: which mux carries what (bb_lock held)
 // WDS is entirely CommCenter's. Observe only lifecycle facts, never credentials or addresses.
 /* WDS prepare state (bound in bb_pdp_note's milestones too). */
-static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS];
+static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS], bb_wds_prep_said[CBQ_MAX_CLIENTS];
 static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;
+/* The last Start Network answer, kept outside the ring: count, QMI result, verbose reason. */
+static uint32_t bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype;
+static int32_t bb_wds_last_vcode = -1;
 
 static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, const uint8_t *sdu, uint32_t n)
 {
@@ -951,10 +954,25 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
   }
   // Every failed WDS answer is a milestone: after a Stop the X55 leaves unanswered, Start and the
   // settings reads fail with 18 (kResourcesUnavailable) and the reason is only in these TLVs.
+  if (sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START) {
+    uint32_t rl = 0, vl = 0;
+    const uint8_t *rv = cbd_find(sdu, n, 0x10, &rl), *vv = cbd_find(sdu, n, 0x11, &vl);
+
+    bb_wds_start_count++;
+    bb_wds_last_result = cbd_error(sdu, n);
+    bb_wds_last_vtype = 0;
+    bb_wds_last_vcode = -1;
+    if (vv && vl == 4u) {
+      bb_wds_last_vtype = cbd_rd16(vv);
+      bb_wds_last_vcode = (int16_t)cbd_rd16(vv + 2);
+    } else if (rv && rl == 2u) {
+      bb_wds_last_vcode = (int16_t)cbd_rd16(rv);
+    }
+  }
   if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
-    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u, prepared %u bind_err %d setfam_err %d",
+    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u, prepared %u bind_err %d setfam_err %d; starts %u last %u vb %u/%d",
       cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux, c.family, c.active, bb_wds_prepared[slot], bb_wds_bind_err,
-      bb_wds_setfam_err);
+      bb_wds_setfam_err, bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype, bb_wds_last_vcode);
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     uint32_t reason_size = 0, verbose_size = 0;
@@ -1612,7 +1630,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
     if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
-      mdm_milestone("WDS prepare try, msg 0x%x", msg);   // says whether this path runs at all
+      if (!bb_wds_prep_said[slot]) {
+        bb_wds_prep_said[slot] = 1;
+        mdm_milestone("WDS prepare try, msg 0x%x", msg);   // says whether this path runs at all
+      }
       if (bb_wds_prepare(r.local_port, r.node, r.port))
         bb_wds_prepared[slot] = 1;
     }
