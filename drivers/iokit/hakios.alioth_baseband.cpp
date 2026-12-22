@@ -930,7 +930,8 @@ static void bb_private_note(uint32_t service, uint32_t message)
 static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS], bb_wds_prep_said[CBQ_MAX_CLIENTS];
 static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;
 /* The last Start Network answer, kept outside the ring: count, QMI result, verbose reason. */
-static uint32_t bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype;
+static uint32_t bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype, bb_wds_last_start_ms;
+static uint32_t bb_wds_setfam_force;   // wds_setfam_force=4: every host Set IP Family value becomes 4
 static uint8_t bb_wds_last_apn;   // the last Start rewrite added TLV 0x14
 static int32_t bb_wds_last_vcode = -1;
 
@@ -961,6 +962,7 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
 
     bb_wds_start_count++;
     bb_wds_last_result = cbd_error(sdu, n);
+    bb_wds_last_start_ms = bb_now_ms();
     bb_wds_last_vtype = 0;
     bb_wds_last_vcode = -1;
     if (vv && vl == 4u) {
@@ -1633,14 +1635,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     }
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
-    if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
-      if (!bb_wds_prep_said[slot]) {
-        bb_wds_prep_said[slot] = 1;
-        mdm_milestone("WDS prepare try, msg 0x%x", msg);   // says whether this path runs at all
-      }
-      if (bb_wds_prepare(r.local_port, r.node, r.port))
-        bb_wds_prepared[slot] = 1;
-    }
     if (msg == WDS_BIND_SUBSCRIPTION) {
       uint32_t len = 0;
       const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
@@ -1656,16 +1650,43 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         BB_LOG("WDS host bind subscription %u (TLV %u bytes) cid %u: the fallback bind now %u\n", v && len ? v[0] : 0xffffu, len,
                r.cid, bb_last_host_sub);
     }
+    if (msg == 0x004du && bb_wds_setfam_force && sdu[0] == 0u && n <= sizeof bb_wds_start_req) {
+      // thyme: Set IP Family first, 4/6 accepted; CommCenter sends 6 and a Start [19=4] then gets 0x40.
+      memcpy(bb_wds_start_req, sdu, n);
+      const uint32_t fend = 7u + cbd_rd16(bb_wds_start_req + 5);
+      for (uint32_t at = 7u; at + 3u <= fend;) {
+        const uint32_t l = cbd_rd16(bb_wds_start_req + at + 1);
+        if (at + 3u + l > fend) break;
+        if (bb_wds_start_req[at] == 0x01u && l == 1u) {
+          bb_wds_start_req[at + 3] = (uint8_t)bb_wds_setfam_force;
+          mdm_milestone("WDS 0x4d family %u -> %u", sdu[at + 3], bb_wds_setfam_force);
+          sdu = bb_wds_start_req;
+          break;
+        }
+        at += 3u + l;
+      }
+    }
     if (msg == CBP_START) {
       uint32_t len = 0;
       const uint8_t *profile = cbd_find(sdu, n, 0x31, &len);
+      // Bind and Set IP Family on the Start's own cid, not on whichever WDS message came first.
+      if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
+        if (!bb_wds_prep_said[slot]) {
+          bb_wds_prep_said[slot] = 1;
+          mdm_milestone("WDS prepare try at Start, cid %u", r.cid);
+        }
+        if (bb_wds_prepare(r.local_port, r.node, r.port))
+          bb_wds_prepared[slot] = 1;
+      }
       static uint32_t said;
       if (said++ < 16)
         BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
       // wds_start_profile=N: Start Network's TLV 0x31 (the profile index) is rewritten to N. With 0xc7
       // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
-      if ((bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
+      if (bb_wds_last_result == 0x40u && bb_now_ms() - bb_wds_last_start_ms < 2000u) {
+        // backoff: the same Start every 60 ms after 0x40 only floods the ring
+      } else if ((bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
            bb_wds_start_insert || bb_wds_start_apn[0] || bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
         const uint32_t end = 7u + cbd_rd16(sdu + 5);
         uint32_t w = 7;
@@ -3212,6 +3233,7 @@ extern "C" void umi_bb_publish(void)
   bb_wds_profile_min = PE_parse_boot_argn("wds_profile_min", &profile_min, sizeof profile_min) && profile_min != 0;
   bb_wds_prepare_on = PE_parse_boot_argn("wds_prepare", &prepare, sizeof prepare) && prepare != 0;
   (void)PE_parse_boot_argn("wds_setfam_value", &bb_wds_setfam_value, sizeof bb_wds_setfam_value);
+  (void)PE_parse_boot_argn("wds_setfam_force", &bb_wds_setfam_force, sizeof bb_wds_setfam_force);
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
