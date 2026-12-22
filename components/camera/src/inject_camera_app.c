@@ -1007,12 +1007,14 @@ camtest_zoom_one(void *context)
 	}
 }
 
+static void camtest_switch_back(void *context);
+
 static void
-camtest_switch_front(void *context)
+camtest_switch_device(long wanted)
 {
-	id devices, front = nil, inputs, new_input = nil, error = nil;
+	id devices, chosen = nil, inputs, new_input = nil, error = nil;
 	long count;
-	(void)context;
+	const char *label = wanted == 2 ? "front" : "back";
 	if (camtest_session == nil) {
 		say("hakios: Camera: camtest: no session to switch\n");
 		return;
@@ -1021,20 +1023,20 @@ camtest_switch_front(void *context)
 	    sel_registerName("devicesWithMediaType:"), ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
 	    sel_registerName("stringWithUTF8String:"), "vide"));
 	count = devices != NULL ? ((long (*)(id, SEL))objc_msgSend)(devices, sel_registerName("count")) : 0;
-	for (long i = 0; i < count && front == nil; i++) {
+	for (long i = 0; i < count && chosen == nil; i++) {
 		id device = ((id (*)(id, SEL, long))objc_msgSend)(devices, sel_registerName("objectAtIndex:"), i);
 
-		if (((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")) == 2) {
-			front = device;
+		if (((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")) == wanted) {
+			chosen = device;
 		}
 	}
-	say("hakios: Camera: camtest: the front device %s\n", desc_of(front));
-	if (front == nil) {
+	say("hakios: Camera: camtest: the %s device %s\n", label, desc_of(chosen));
+	if (chosen == nil) {
 		return;
 	}
 	new_input = ((id (*)(id, SEL, id, id *))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(objc_getClass("AVCaptureDeviceInput"),
-	    sel_registerName("alloc")), sel_registerName("initWithDevice:error:"), front, &error);
-	say("hakios: Camera: camtest: the front input %s, error %s\n", desc_of(new_input), desc_of(error));
+	    sel_registerName("alloc")), sel_registerName("initWithDevice:error:"), chosen, &error);
+	say("hakios: Camera: camtest: the %s input %s, error %s\n", label, desc_of(new_input), desc_of(error));
 	if (new_input == nil) {
 		return;
 	}
@@ -1047,13 +1049,34 @@ camtest_switch_front(void *context)
 	}
 	if (((BOOL (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("canAddInput:"), new_input)) {
 		((void (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("addInput:"), new_input);
-		camtest_device = front;
-		say("hakios: Camera: camtest: the front input added\n");
+		camtest_device = chosen;
+		say("hakios: Camera: camtest: the %s input added\n", label);
 	} else {
-		say("hakios: Camera: camtest: the session will not take the front input\n");
+		say("hakios: Camera: camtest: the session will not take the %s input\n", label);
 	}
 	((void (*)(id, SEL))objc_msgSend)(camtest_session, sel_registerName("commitConfiguration"));
-	say("hakios: Camera: camtest: the configuration committed\n");
+	say("hakios: Camera: camtest: the configuration committed (%s)\n", label);
+	if (wanted == 2) {
+		/* after the front is live: a photograph there, then back to the wide one and another */
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_back);
+	} else {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
+	}
+}
+
+static void
+camtest_switch_front(void *context)
+{
+	(void)context;
+	camtest_switch_device(2);
+}
+
+static void
+camtest_switch_back(void *context)
+{
+	(void)context;
+	camtest_switch_device(1);
 }
 
 static void
