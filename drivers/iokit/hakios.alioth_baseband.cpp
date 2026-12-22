@@ -1367,6 +1367,7 @@ bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
 }
 static char bb_wds_start_apn[33];       // wds_start_apn=NAME: TLV 0x14 APN added to Start Network if it has none
 static uint32_t bb_wds_start_insert_family; // wds_start_insert_family=N: TLV 0x19 added when Start has none
+static bool bb_wds_start_insert;        // wds_start_insert=1: TLV 0x19=0 added (the value 0, never tried)
 static bool bb_wds_start_minimal;       // wds_start_minimal=1: Start keeps only TLV 0x19
 static uint8_t bb_wds_start_req[192];
 static bool bb_wds_profile_min;         // wds_profile_min=1: 0xc7 is forwarded with only 0x01/0x11/0x14
@@ -1663,11 +1664,11 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         }
         /* The OnePlus 8 Pro sequence is a Start with only TLV 0x19 (IP family): iOS never sends
          * one, so it has to be added, not rewritten. */
-        if (!family_seen && bb_wds_start_insert_family && w + 4u <= sizeof bb_wds_start_req) {
+        if (!family_seen && (bb_wds_start_insert_family || bb_wds_start_insert) && w + 4u <= sizeof bb_wds_start_req) {
           bb_wds_start_req[w] = 0x19u;
           bb_wds_start_req[w + 1] = 1u;
           bb_wds_start_req[w + 2] = 0u;
-          bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_insert_family;
+          bb_wds_start_req[w + 3] = (uint8_t)(bb_wds_start_insert ? 0u : bb_wds_start_insert_family);
           w += 4u;
         }
         if (bb_wds_start_apn[0]) {
@@ -3167,6 +3168,8 @@ extern "C" void umi_bb_publish(void)
   (void)PE_parse_boot_argn("wds_start_family", &bb_wds_start_family, sizeof bb_wds_start_family);
   (void)PE_parse_boot_argn("wds_start_apn", bb_wds_start_apn, sizeof bb_wds_start_apn);
   (void)PE_parse_boot_argn("wds_start_insert_family", &bb_wds_start_insert_family, sizeof bb_wds_start_insert_family);
+  uint32_t start_insert = 0;
+  bb_wds_start_insert = PE_parse_boot_argn("wds_start_insert", &start_insert, sizeof start_insert) && start_insert != 0;
   uint32_t start_min = 0;
   bb_wds_start_minimal = PE_parse_boot_argn("wds_start_minimal", &start_min, sizeof start_min) && start_min != 0;
   uint32_t start_strip = 0;
