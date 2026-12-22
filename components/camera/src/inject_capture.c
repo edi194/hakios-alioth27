@@ -762,6 +762,35 @@ image_queue_render(id self, SEL selector, void *sample_buffer, id input)
 			if (original_sink_slot != NULL) {
 				say("hakios: cameracaptured:   its imageQueueSlot getter: %u\n", original_sink_slot(self, sel_registerName("imageQueueSlot")));
 			}
+			/* the session running: the post again, once (the one at became live was not seen by the application) */
+			{
+				static bool posted_again;
+				id payload = wired_preview_pipeline != NULL ?
+				    attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration") : NULL;
+
+				if (!posted_again && payload != NULL && wired_capture_session != NULL) {
+					CFStringRef notification = cache_string("kFigCaptureSessionVideoPreviewSinkNotification_ImageQueueUpdated");
+
+					posted_again = true;
+					if (notification != NULL) {
+						uintptr_t slide = cache_slide();
+						void (*post)(id, id, id) = (void (*)(id, id, id))(0x1b0ad30dc + slide);
+
+						if (original_set_image_queue_sent != NULL) {
+							original_set_image_queue_sent(wired_preview_pipeline,
+							    sel_registerName("setImageQueueUpdatedNotificationSent:"), NO);
+						}
+						say("hakios: cameracaptured:   posting again with the frames running: %p, %s, %s\n", post,
+						    object_text(wired_capture_session), object_text((id)notification));
+						post(wired_capture_session, (id)notification, payload);
+						say("hakios: cameracaptured:   posted again\n");
+						if (original_set_image_queue_sent != NULL) {
+							original_set_image_queue_sent(wired_preview_pipeline,
+							    sel_registerName("setImageQueueUpdatedNotificationSent:"), YES);
+						}
+					}
+				}
+			}
 		}
 	}
 	original_image_queue_render(self, selector, sample_buffer, input);

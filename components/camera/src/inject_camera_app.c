@@ -415,6 +415,17 @@ did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, lay
 	original_did_update(self, sel, slot, image_queue, rotation, size);
 }
 
+/* the notification the preview layer is given: the image queue update arrives here or not at all */
+static void (*original_layer_notification)(id, SEL, id, id);
+
+static void
+layer_notification(id self, SEL sel, id name, id payload)
+{
+	say("hakios: Camera: preview layer %s notification %s payload %s\n", object_getClassName(self), desc_of(name),
+	    desc_of(payload));
+	original_layer_notification(self, sel, name, payload);
+}
+
 static id (*original_preview_add_connection)(id, SEL, id, id *);
 
 static id
@@ -585,6 +596,15 @@ hook_layout(void)
 			say("hakios: %s -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: hooked\n", class_getName(c));
 		} else {
 			say("hakios: no -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: of type v@:I@d{} (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_handleNotification:payload:")) : NULL;
+		if (m != NULL && types_are(m, "v@:@@")) {
+			original_layer_notification = (void (*)(id, SEL, id, id))method_setImplementation(m,
+			    (IMP)layer_notification);
+			say("hakios: %s -_handleNotification:payload: hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -_handleNotification:payload: of type v@:@@ (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("addConnection:error:")) : NULL;
