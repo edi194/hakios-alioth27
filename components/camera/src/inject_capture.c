@@ -87,6 +87,7 @@ static id wired_preview_pipeline;
 static bool wired_remote_preview;      /* the client's preview is remote: the payload has no ImageQueue */
 static void try_timeout_hooks(id graph);
 static uint64_t now_ms(void);
+static void dump_graph_groups(id graph, const char *where);
 static id wired_capture_session;       /* the FigCaptureSession under the BWFigCaptureSession */
 
 /* a CMCapture string by name (its data symbol holds the CFString) */
@@ -4127,7 +4128,10 @@ block_was_done(id block)
 }
 
 typedef void (*notify_fn)(id, SEL, long long, id);
-static notify_fn original_notify;
+struct notify_owner { Class cls; IMP original; };
+static struct notify_owner notify_owners[16];
+static unsigned notify_owner_count;
+
 static void
 notify_hook(id self, SEL sel, long long configuration, id block)
 {
@@ -4150,9 +4154,15 @@ notify_hook(id self, SEL sel, long long configuration, id block)
 		}
 		return;
 	}
-	if (original_notify != NULL) {
-		original_notify(self, sel, configuration, block);
+	for (Class c = object_getClass(self); c != Nil; c = class_getSuperclass(c)) {
+		for (unsigned i = 0; i < notify_owner_count; i++) {
+			if (notify_owners[i].cls == c) {
+				((notify_fn)notify_owners[i].original)(self, sel, configuration, block);
+				return;
+			}
+		}
 	}
+	say("hakios: cameracaptured: notifyWhenConfigurationID: no original for %s\n", object_getClassName(self));
 }
 
 typedef int (*int_getter_fn)(id, SEL);
@@ -4327,6 +4337,7 @@ timeout_entry(id self, SEL sel, id description, id arg3, id arg4)
 	say("hakios: cameracaptured: TIMEOUT ENTRY: self %lx sel %lx description %lx arg3 %lx arg4 %lx from %lx\n",
 	    (unsigned long)self, (unsigned long)sel, (unsigned long)description, (unsigned long)arg3, (unsigned long)arg4,
 	    (unsigned long)from);
+	dump_graph_groups(self, "timeout entry");
 	say("hakios: cameracaptured:   description %s\n", safe_object_text(description));
 	say("hakios: cameracaptured:   arg3 %s\n", safe_object_text(arg3));
 	if (readable((uintptr_t)arg3) && readable((uintptr_t)arg3 + 56)) {
@@ -4546,6 +4557,27 @@ say_caller(const char *what)
 }
 
 static void
+dump_graph_groups(id graph, const char *where)
+{
+	static const struct { const char *name; ptrdiff_t fallback; } slots[] = {
+		{ "_inflightConfigurationID", 0x90 }, { "_sourceNodesStartGroup", 0x98 }, { "_startGroup", 0xb0 },
+		{ "_commitGroup", 0xb8 }, { "_graphStateTransitionTimeoutSeconds", 0x130 },
+	};
+	Class cls = object_getClass(graph);
+
+	say("hakios: cameracaptured: graph groups at %s:", where);
+	for (unsigned i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+		Ivar ivar = class_getInstanceVariable(cls, slots[i].name);
+		ptrdiff_t off = ivar != NULL ? ivar_getOffset(ivar) : slots[i].fallback;
+		uint64_t value = 0;
+
+		memcpy(&value, (char *)graph + off, sizeof(value));
+		say(" %s=%#llx", slots[i].name, (unsigned long long)value);
+	}
+	say("\n");
+}
+
+static void
 graph_wait_public(id self, SEL sel)
 {
 	static unsigned told;
@@ -4555,10 +4587,12 @@ graph_wait_public(id self, SEL sel)
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete begins, timeout %d s\n",
 		    (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
 		dump_graph_nodes(self);
+		dump_graph_groups(self, "wait begin");
 		say_caller("waitForStartOrCommitToComplete");
 	}
 	original_wait_public(self, sel);
 	if (told <= 5) {
+		dump_graph_groups(self, "wait end");
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete ends after %llu ms\n",
 		    (unsigned long long)(now_ms() - began));
 	}
@@ -4575,7 +4609,17 @@ graph_wait_stopping(id self, SEL sel, BOOL stopping)
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete (will be stopped immediately %d) begins, timeout %d s\n",
 		    (int)stopping, (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
 		dump_graph_nodes(self);
+		dump_graph_groups(self, "wait (stopping) begin");
 		say_caller("waitForStartOrCommitToComplete (stopping)");
+	}
+	{
+		static unsigned skipped;
+
+		if (stopping && skipped < 2 && boot_arg("camnowait=1")) {
+			skipped++;
+			say("hakios: cameracaptured: not waiting for the graph's start or commit (camnowait=1): the caller goes on\n");
+			return;
+		}
 	}
 	original_wait_stopping(self, sel, stopping);
 	if (told <= 5) {
@@ -4767,7 +4811,7 @@ static const char *const session_parts[] = { "CapturePhoto", "capturePhoto", "St
 static const char *const live_parts[] = { "prepareForCurrentConfigurationToBecomeLive",
 	"hasNonLiveConfigurationChanges", "configurationWithID", "didBecomeLive" };
 static const char *const graph_parts[] = { "startDeferredSourceNodesIfNeeded", "cancelDeferredSourceNodeStart",
-	"waitForNonDeferredSourceNodesToStart" };
+	"waitForNonDeferredSourceNodesToStart", "DispatchGroup", "BecomesLive", "notify" };
 #define PARTS(x) x, sizeof(x) / sizeof(x[0])
 static const struct generic_class generic_classes[] = {
 	{ "BWFigCaptureSession", PARTS(still_parts) },
@@ -4873,6 +4917,54 @@ now_ms(void)
 	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
+/*
+ * notifyWhenConfigurationID:becomesLive: is defined by more than one class (the subclasses
+ * override it), so every class that has it of its own is hooked, and the original is kept for
+ * each: the hook finds self's class in the table.
+ */
+static void
+install_notify_hooks(void)
+{
+	static bool scanned;
+	int count = objc_getClassList(NULL, 0);
+	Class *classes;
+
+	if (scanned || objc_getClass("BWQuickTimeMovieFileSinkNode") == NULL || objc_getClass("BWSinkNode") == NULL) {
+		return;
+	}
+	scanned = true;
+	if (count <= 0) {
+		return;
+	}
+	classes = malloc(sizeof(Class) * (unsigned)count);
+	if (classes == NULL) {
+		return;
+	}
+	count = objc_getClassList(classes, count);
+	for (int i = 0; i < count && notify_owner_count < 16; i++) {
+		unsigned methods_count = 0;
+		Method *methods = class_copyMethodList(classes[i], &methods_count);
+
+		for (unsigned j = 0; j < methods_count && notify_owner_count < 16; j++) {
+			if (strcmp(sel_getName(method_getName(methods[j])), "notifyWhenConfigurationID:becomesLive:") != 0) {
+				continue;
+			}
+			if (method_getImplementation(methods[j]) == (IMP)notify_hook) {
+				continue;
+			}
+			IMP was = method_setImplementation(methods[j], (IMP)notify_hook);
+
+			notify_owners[notify_owner_count].cls = classes[i];
+			notify_owners[notify_owner_count].original = was;
+			notify_owner_count++;
+			say("hakios: cameracaptured: %s -notifyWhenConfigurationID:becomesLive: hooked, type %s\n",
+			    class_getName(classes[i]), method_getTypeEncoding(methods[j]));
+		}
+		free(methods);
+	}
+	free(classes);
+}
+
 /* the still image methods hooked by name, as soon as their classes are there (called at every entry) */
 static void
 install_still_hooks(void)
@@ -4901,22 +4993,7 @@ install_still_hooks(void)
 		replace_any("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)source_prepare,
 		    (IMP *)&original_source_prepare);
 	}
-	if (original_notify == NULL) {
-		Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
-		Class base = objc_getClass("BWSinkNode");
-		Method qt_m = qt != NULL ? class_getInstanceMethod(qt, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
-		Method base_m = base != NULL ? class_getInstanceMethod(base, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
-
-		if (qt_m != NULL && base_m != NULL && method_getImplementation(qt_m) != method_getImplementation(base_m)) {
-			original_notify = NULL;
-			method_setImplementation(qt_m, (IMP)notify_hook);
-			say("hakios: cameracaptured: -[BWQuickTimeMovieFileSinkNode notifyWhenConfigurationID:becomesLive:] hooked, type %s\n",
-			    method_getTypeEncoding(qt_m));
-		} else if (replace_any("BWSinkNode", "notifyWhenConfigurationID:becomesLive:", (IMP)notify_hook,
-		    (IMP *)&original_notify)) {
-			/* (the hook tells QuickTime from the rest by isKindOfClass:) */
-		}
-	}
+	install_notify_hooks();
 	if (original_source_state == NULL) {
 		replace_any("BWSourceNode", "sourceStartState", (IMP)source_state, (IMP *)&original_source_state);
 	}
