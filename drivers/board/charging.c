@@ -337,19 +337,31 @@ apsd_rerun(void)
 	if (cmd < 0) {
 		cmd = 0;
 	}
+	say("charging: APSD rerun: CMD_APSD 0x1341 <- 0x%02x\n", cmd | 1);
 	if (!smb5_write(usbin, 0x41, (uint8_t)(cmd | 1))) {
 		say("charging: APSD is not asked again: the write did not take\n");
+		say_apsd("after (unchanged)");
 		return;
 	}
-	for (slept = 0; slept < 2000; slept += 100) {
-		sleep_ms(100);
-		status = smb5_value(usbin, 0x07);
-		if (status >= 0 && (status & 1)) {
-			break;
+	say("charging: APSD rerun: written; the done bit watched for 2500 ms\n");
+	{
+		int last = -1;
+
+		for (slept = 0; slept < 2500; slept += 100) {
+			sleep_ms(100);
+			status = smb5_value(usbin, 0x07);
+			if (status != last) {
+				say("charging: APSD rerun: after %u ms, status 0x%x\n", slept + 100, status);
+				last = status;
+			}
+			if (status >= 0 && (status & 1)) {
+				slept += 100;
+				break;
+			}
 		}
 	}
 	say("charging: APSD rerun: the done bit %s after %u ms (status %#x)\n",
-	    status >= 0 && (status & 1) ? "CAME" : "did NOT come", slept + 100, status);
+	    status >= 0 && (status & 1) ? "CAME" : "did NOT come", slept, status);
 	say_apsd("after");
 }
 
