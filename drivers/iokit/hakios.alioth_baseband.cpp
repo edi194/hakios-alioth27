@@ -1411,6 +1411,8 @@ static uint8_t bb_wds_af_stage[CBQ_MAX_CLIENTS];              // 0 not sent, 1 s
 static uint16_t bb_wds_survey_txn[CBQ_MAX_CLIENTS][2];        // 0xb0, 0x2a
 static uint8_t bb_wds_survey_sent[CBQ_MAX_CLIENTS];
 static uint16_t bb_wds_2b_txn[CBQ_MAX_CLIENTS][3];
+static uint8_t bb_wds_2d_cache[CBQ_MAX_CLIENTS][160];   // the X55's 0x2d TLVs, to answer the host's own 0x2d
+static uint16_t bb_wds_2d_cache_len[CBQ_MAX_CLIENTS];
 static uint32_t bb_wds_start_sent_at[CBQ_MAX_CLIENTS];   // last Start sent for this client (retry backoff)
 static uint8_t bb_wds_4d_tries[CBQ_MAX_CLIENTS];         // Set IP Family 4 sent at Starts, capped
 static bool bb_wds_pacing(uint32_t slot)
@@ -1621,6 +1623,10 @@ bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t
   if (slot >= CBQ_MAX_CLIENTS) return;
   bb_wds_2d_said[slot] = 1;
   const uint32_t err = cbd_error(sdu, n);
+  if (n >= 7u && n - 7u <= sizeof bb_wds_2d_cache[slot]) {
+    memcpy(bb_wds_2d_cache[slot], sdu + 7, n - 7u);
+    bb_wds_2d_cache_len[slot] = (uint16_t)(n - 7u);
+  }
   mdm_milestone("WDS 0x2d answer err 0x%x len %u", err, n);
   bb_wds_survey(cid, sdu, n);   // TLV types and lengths
   if (err) return;
@@ -1805,6 +1811,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_survey_at[ws] = 0; bb_wds_survey_seen[ws] = bb_wds_survey_stale[ws] = 0;
       for (uint32_t k = 0; k < 2; k++) bb_wds_survey_txn[ws][k] = 0;
       for (uint32_t k = 0; k < 3; k++) bb_wds_2b_txn[ws][k] = 0;
+      bb_wds_2d_cache_len[ws] = 0;
     }
     ims_note_ctl(data, len, bb_out, r.len);
     bb_push(channel, bb_out, r.len);
@@ -2034,6 +2041,15 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         }
         at += 3u + l;
       }
+    }
+    if (msg == CBP_SETTINGS && cbd_sdu_ok(sdu, n) && bb_wds_2d_cache_len[slot] && 7u + bb_wds_2d_cache_len[slot] <= sizeof bb_out) {
+      const uint32_t cl = bb_wds_2d_cache_len[slot];
+      bb_out[0] = CBQ_QMI_RESPONSE; bb_out[1] = sdu[1]; bb_out[2] = sdu[2];
+      bb_out[3] = 0x2du; bb_out[4] = 0; bb_out[5] = (uint8_t)cl; bb_out[6] = (uint8_t)(cl >> 8);
+      memcpy(bb_out + 7, bb_wds_2d_cache[slot], cl);
+      bb_push(channel, bb_out, 7u + cl);
+      mdm_milestone("WDS host 0x2d answered from the X55 cache (%u bytes) port 0x%x", cl, r.local_port);
+      break;
     }
     if (msg == CBP_START) {
       uint32_t len = 0;
@@ -4216,6 +4232,16 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
             const uint8_t *b = reinterpret_cast<const uint8_t *>(&sa.sin_addr);
             mdm_milestone("pdp_ip%u IPv4 ifaddr %u.%u.%u.%u", unit4, b[0], b[1], b[2], b[3]);
           }
+        }
+        ifnet_free_address_list(addrs);
+      }
+      addrs = nullptr;
+      if (!ifnet_get_address_list_family(ifp, &addrs, AF_INET6) && addrs) {
+        for (uint32_t k = 0; addrs[k]; k++) {
+          struct sockaddr_in6 sa6 = {};
+          if (!ifaddr_address(addrs[k], reinterpret_cast<struct sockaddr *>(&sa6), sizeof sa6) && sa6.sin6_family == AF_INET6)
+            mdm_milestone("pdp_ip%u IPv6 ifaddr %02x%02x::%02x%02x", unit4, sa6.sin6_addr.s6_addr[0], sa6.sin6_addr.s6_addr[1],
+                          sa6.sin6_addr.s6_addr[14], sa6.sin6_addr.s6_addr[15]);
         }
         ifnet_free_address_list(addrs);
       }
