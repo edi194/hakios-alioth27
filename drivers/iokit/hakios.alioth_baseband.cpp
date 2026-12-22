@@ -1653,7 +1653,10 @@ bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t
     mdm_milestone("WDS 0x2d IPv4 without a mask: not installed");
   }
   const uint8_t *mtu = cbd_find(sdu, n, 0x29, &lmtu);
-  if (mtu && lmtu == 4u) mdm_milestone("WDS 0x2d mtu %u", cbd_rd32(mtu));
+  if (mtu && lmtu == 4u)
+    mdm_milestone("WDS 0x2d mtu %u", cbd_rd32(mtu));
+  else
+    mdm_milestone("WDS 0x2d no MTU TLV (0x29)");
   uint32_t lp = 0;
   const uint8_t *prof = cbd_find(sdu, n, 0x11, &lp);
   if (prof && lp == 2u) mdm_milestone("WDS 0x2d profile type %u index %u", prof[0], prof[1]);
@@ -2013,9 +2016,12 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       uint32_t len = 0;
       const uint8_t *profile = cbd_find(sdu, n, 0x31, &len);
       const uint32_t profile_id = profile && len == 1u ? profile[0] : 0xffffffffu;
-      // The Internet PDN is profile 6. 7 and 8 are IMS and are never touched: v71 sent its 0x4d
-      // and rewrote a Start that the answer then showed on mux 2 (the client was rebound).
-      const bool internet = profile_id == 6u;
+      const bool mux1 = slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].mux == 1u;
+      const bool family6_start = slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].family == 6u;
+      // The Internet line is mux 1. Only its family 6 Start gets the Set IP Family 4 + hold + 0x19=4
+      // rewrite (v75 won with it; v76's mux 1 profile 7 family 6, passed unchanged, failed 6/50).
+      // Mux 2/3 (IMS and the rest) and every family 4 Start are left exactly as the host sent them.
+      const bool internet = mux1 && family6_start;
 
       static uint32_t said;
       if (said++ < 16)
@@ -4131,6 +4137,8 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
       IOLockLock(bb_pdp_lock);
       bb_pdp_ifaces[unit4].owned_families |= cbp_family_bit(4);
       bb_pdp_ifaces[unit4].blocked = 0;
+      mdm_milestone("pdp pdp_ip%u owned families %u blocked %u", unit4, bb_pdp_ifaces[unit4].owned_families,
+                    bb_pdp_ifaces[unit4].blocked);
       IOLockUnlock(bb_pdp_lock);
     }
   }
