@@ -172,3 +172,15 @@ Phase 1's question: does the port's classification change (SDP, CDP or DCP) when
 is run again, and does a DCP bring the input current limit up (ICL max 30, 1.5 A at 50 mA a
 step)?  The figures to compare are in the log as "APSD before" and "APSD after".
 
+Phase 1 has run twice (`run27-charging-apac-20261222.bin`, 150 s each, no panic):
+
+- on a computer's port (SDP, ICL max 10): the rerun finished after 2000 ms, the port became FLOAT,
+  and the input limit stayed 10 (500 mA);
+- on the charger (CDP, ICL max 30): the port became FLOAT and the limit went to 28-30 (1.4-1.5 A),
+  with the monitor reading adapter FLOAT, QC 5 V, FCC 30, the BQ2597x at VBUS ~5 V and VBAT ~4.45 V
+  and IBUS/IBAT 0.
+
+So the one write does make the SMB5 reclassify and can raise the input limit to 1.5 A at 5 V, but
+never to DCP, and the charge pump stays idle.  More than that needs the SMB5 (and the pump)
+taken from the UEFI stack -- not done.
+
