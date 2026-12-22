@@ -932,6 +932,8 @@ static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;
 /* The last Start Network answer, kept outside the ring: count, QMI result, verbose reason. */
 static uint32_t bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype, bb_wds_last_start_ms;
 static uint32_t bb_wds_setfam_force;   // wds_setfam_force=4: every host Set IP Family value becomes 4
+static uint32_t bb_wds_force_after = 60000, bb_wds_first_4d_ms;  // only this long after the first 0x4d
+static uint8_t bb_wds_force_said;
 static uint8_t bb_wds_last_apn;   // the last Start rewrite added TLV 0x14
 static int32_t bb_wds_last_vcode = -1;
 
@@ -1659,7 +1661,11 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         BB_LOG("WDS host bind subscription %u (TLV %u bytes) cid %u: the fallback bind now %u\n", v && len ? v[0] : 0xffffu, len,
                r.cid, bb_last_host_sub);
     }
-    if (msg == 0x004du && bb_wds_setfam_force && sdu[0] == 0u && n <= sizeof bb_wds_start_req) {
+    if (msg == 0x004du && bb_wds_setfam_force && !bb_wds_first_4d_ms) bb_wds_first_4d_ms = bb_now_ms() ? bb_now_ms() : 1u;
+    if (msg == 0x004du && bb_wds_setfam_force && bb_now_ms() - bb_wds_first_4d_ms >= bb_wds_force_after &&
+        sdu[0] == 0u && n <= sizeof bb_wds_start_req) {
+      // Gated: the force at 16 s (before UIM/NAS) came with NotRegistered in v61/v62; v60, without it, registered.
+      if (!bb_wds_force_said) { bb_wds_force_said = 1; mdm_milestone("WDS force active after %u ms", bb_wds_force_after); }
       // thyme: Set IP Family first, 4/6 accepted; CommCenter sends 6 and a Start [19=4] then gets 0x40.
       memcpy(bb_wds_start_req, sdu, n);
       const uint32_t fend = 7u + cbd_rd16(bb_wds_start_req + 5);
@@ -3235,6 +3241,7 @@ extern "C" void umi_bb_publish(void)
   bb_wds_prepare_on = PE_parse_boot_argn("wds_prepare", &prepare, sizeof prepare) && prepare != 0;
   (void)PE_parse_boot_argn("wds_setfam_value", &bb_wds_setfam_value, sizeof bb_wds_setfam_value);
   (void)PE_parse_boot_argn("wds_setfam_force", &bb_wds_setfam_force, sizeof bb_wds_setfam_force);
+  (void)PE_parse_boot_argn("wds_force_after_ms", &bb_wds_force_after, sizeof bb_wds_force_after);
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
