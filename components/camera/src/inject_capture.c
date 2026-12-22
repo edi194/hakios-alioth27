@@ -4517,7 +4517,7 @@ static const struct { const char *name; int kind; } late_extra[] = {
 
 /* methods watched by one hook: the arguments are forwarded as they came, and the class named at install */
 struct raw_watch { const char *name; IMP original; bool first_object; unsigned told; };
-static struct raw_watch raw_watches[64];
+static struct raw_watch raw_watches[128];
 static unsigned raw_watch_count;
 
 static bool
@@ -4545,6 +4545,15 @@ raw_watch_hook(id self, SEL sel, unsigned long a, unsigned long b, unsigned long
 			unsigned long made = ((unsigned long (*)(id, SEL, unsigned long, unsigned long, unsigned long,
 			    unsigned long))raw_watches[i].original)(self, sel, a, b, c, d);
 
+			if (strstr(name, "setStillImageSceneMonitoringFlashMode") != NULL && raw_watches[i].told < 4) {
+				void *frames[14];
+				int count = backtrace(frames, 14);
+
+				say("hakios: cameracaptured: still image: -%s caller (%d frames):\n", name, count);
+				for (int k = 0; k < count; k++) {
+					say("hakios: cameracaptured:   %d %lx\n", k, (unsigned long)(uintptr_t)frames[k]);
+				}
+			}
 			if (raw_watches[i].told++ < 20) {
 				if (raw_watches[i].first_object) {
 					say("hakios: cameracaptured: still image: -%s(%s) -> %lx\n", name, object_text((id)a), made);
@@ -4606,12 +4615,24 @@ static const char *const still_parts[] = { "StillImage", "stillImage", "CaptureP
 	"prepareForStill", "PrepareForStill" };
 static const char *const session_parts[] = { "CapturePhoto", "capturePhoto", "StillImage", "stillImage",
 	"commitInflight", "updateGraphConfiguration" };
+static const char *const live_parts[] = { "prepareForCurrentConfigurationToBecomeLive",
+	"hasNonLiveConfigurationChanges", "configurationWithID", "didBecomeLive" };
+static const char *const graph_parts[] = { "startDeferredSourceNodesIfNeeded", "cancelDeferredSourceNodeStart",
+	"waitForNonDeferredSourceNodesToStart" };
+#define PARTS(x) x, sizeof(x) / sizeof(x[0])
 static const struct generic_class generic_classes[] = {
-	{ "BWFigCaptureSession", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
-	{ "FigCaptureCameraSourcePipeline", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
-	{ "BWMultiStreamCameraSourceNode", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
-	{ "BWFigVideoCaptureDevice", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
-	{ "FigCaptureSession", session_parts, sizeof(session_parts) / sizeof(session_parts[0]) },
+	{ "BWFigCaptureSession", PARTS(still_parts) },
+	{ "FigCaptureCameraSourcePipeline", PARTS(still_parts) },
+	{ "BWMultiStreamCameraSourceNode", PARTS(still_parts) },
+	{ "BWMultiStreamCameraSourceNode", PARTS(live_parts) },
+	{ "BWFigVideoCaptureDevice", PARTS(still_parts) },
+	{ "FigCaptureSession", PARTS(session_parts) },
+	{ "BWGraph", PARTS(graph_parts) },
+	{ "BWNode", PARTS(live_parts) },
+	{ "BWNodeInput", PARTS(live_parts) },
+	{ "BWNodeOutput", PARTS(live_parts) },
+	{ "BWQuickTimeMovieFileSinkNode", PARTS(live_parts) },
+	{ "BWStillImageSampleBufferSinkNode", PARTS(live_parts) },
 };
 
 /* true when every class named is loaded (so the pass need not be made again) */
