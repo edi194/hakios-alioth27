@@ -115,6 +115,7 @@ struct bb_in6_aliasreq {
 static_assert(sizeof(bb_in6_aliasreq) == 128, "the kernel if6_aliasreq ioctl size");
 #define BB_IN6_IFF_NODAD 0x0020u   // the network assigned this address; CommCenter's own configuration follows
 extern "C" int in6_control(struct socket *, u_long, caddr_t, struct ifnet *, struct proc *);
+extern "C" int in_control(struct socket *, u_long, caddr_t, struct ifnet *, struct proc *);
 #include <sys/kpi_mbuf.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
@@ -173,7 +174,7 @@ struct bb_channel {
 struct bb_tx { uint32_t local_port, node, port, len; uint8_t *data; };
 struct bb_pdp_if {
   ifnet_t ifp;
-  uint32_t families, blocked;
+  uint32_t families, blocked, owned_families;   // owned: installed by the bridge from a 0x2d answer
   uint64_t tx, rx, dropped, bytes_out, bytes_in;
   uint8_t dad_addrs[4][16];
   uint8_t dad_prefixes[4];
@@ -1408,6 +1409,7 @@ static uint8_t bb_wds_2d_said[CBQ_MAX_CLIENTS];
 static uint32_t bb_wds_survey_at[CBQ_MAX_CLIENTS];
 static uint8_t bb_wds_survey_seen[CBQ_MAX_CLIENTS], bb_wds_survey_stale[CBQ_MAX_CLIENTS];
 static struct { uint32_t pending, unit; uint8_t v6[17]; } bb_pdp_install_v6;   // bb_pdp_lock
+static struct { uint32_t pending, unit; uint8_t v4[4], mask[4], gw[4]; } bb_pdp_install_v4;   // bb_pdp_lock
 static bool bb_wds_4d_confirmed(uint32_t slot) { return slot < CBQ_MAX_CLIENTS && bb_wds_4d_ok[slot] != 0u; }
 
 static bool
@@ -1556,7 +1558,7 @@ bb_wds_survey_profiles(uint32_t slot, const uint8_t *sdu, uint32_t n)
 /* A Start answer with a handle: mark that pdp client active even when the transaction no longer
  * matches its last request (CommCenter can have several Starts on one client). */
 static void
-bb_pdp_start_success(uint32_t slot, uint32_t handle)
+bb_pdp_start_success(uint32_t slot, uint32_t cid, uint32_t handle)
 {
   if (slot >= CBQ_MAX_CLIENTS || !handle || handle == 0xffffffffu) return;
   struct cbp_client &c = bb_pdp_clients[slot];
@@ -1565,8 +1567,8 @@ bb_pdp_start_success(uint32_t slot, uint32_t handle)
   c.handle = handle;
   c.start_pending = 0;
   if (!c.family) c.family = 4;
-  BB_LOG("pdp: start success on slot %u handle 0x%x: active %u -> 1 (mux %u family %u)\n", slot, handle, was, c.mux, c.family);
-  mdm_milestone("pdp start success handle 0x%x active 1", handle);
+  BB_LOG("pdp: start success slot %u cid %u handle 0x%x: active %u -> 1 (mux %u family %u)\n", slot, cid, handle, was, c.mux, c.family);
+  mdm_milestone("pdp start success cid %u handle 0x%x mux %u family %u active 1", cid, handle, c.mux, c.family);
 }
 
 /* The bridge's own Get Current Settings (0x2d) after a Start succeeded: v73 never got the X55's
@@ -1597,25 +1599,52 @@ bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t
   mdm_milestone("WDS 0x2d answer err 0x%x len %u", err, n);
   bb_wds_survey(cid, sdu, n);   // TLV types and lengths
   if (err) return;
-  uint32_t len = 0;
-  const uint8_t *v6 = cbd_find(sdu, n, 0x25, &len);
-  if (v6 && len == 17u && v6[16] && v6[16] <= 128u && bb_pdp_lock) {
-    const uint32_t unit = bb_pdp_clients[slot].mux ? bb_pdp_clients[slot].mux - 1u : 0u;
-    IOLockLock(bb_pdp_lock);
-    bb_pdp_install_v6.pending = 1;
-    bb_pdp_install_v6.unit = unit;
-    memcpy(bb_pdp_install_v6.v6, v6, 17);
-    IOLockUnlock(bb_pdp_lock);
+  char hex[3 * 40 + 1];
+  uint32_t hu = 0;
+  for (uint32_t i = 0; i < n && i < 40u; i++)
+    hu += (uint32_t)snprintf(hex + hu, sizeof hex - hu, "%02x", sdu[i]);
+  hex[hu] = 0;
+  mdm_milestone("WDS 0x2d hex %s", hex);
+  uint32_t l6 = 0, l4 = 0, lm = 0, lg = 0, lmtu = 0;
+  const uint32_t unit = bb_pdp_clients[slot].mux ? bb_pdp_clients[slot].mux - 1u : 0u;
+  const uint8_t *v6 = cbd_find(sdu, n, 0x25, &l6);
+  if (v6 && l6 == 17u && v6[16] && v6[16] <= 128u) {
     mdm_milestone("WDS 0x2d IPv6 %02x%02x:%02x%02x prefix %u queued for pdp_ip%u", v6[0], v6[1], v6[2], v6[3], v6[16], unit);
+    if (bb_pdp_lock) {
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_install_v6.pending = 1;
+      bb_pdp_install_v6.unit = unit;
+      memcpy(bb_pdp_install_v6.v6, v6, 17);
+      IOLockUnlock(bb_pdp_lock);
+    }
+  } else {
+    mdm_milestone("WDS 0x2d no IPv6 address TLV (0x25)");
   }
-  const uint8_t *v4 = cbd_find(sdu, n, 0x1e, &len);
-  if (v4 && len == 4u) mdm_milestone("WDS 0x2d IPv4 %u.%u.%u.%u", v4[0], v4[1], v4[2], v4[3]);
-  const uint8_t *mask = cbd_find(sdu, n, 0x21, &len);
-  if (mask && len == 4u) mdm_milestone("WDS 0x2d mask %u.%u.%u.%u", mask[0], mask[1], mask[2], mask[3]);
-  const uint8_t *gw = cbd_find(sdu, n, 0x20, &len);
-  if (gw && len == 4u) mdm_milestone("WDS 0x2d gw %u.%u.%u.%u", gw[0], gw[1], gw[2], gw[3]);
-  const uint8_t *mtu = cbd_find(sdu, n, 0x29, &len);
-  if (mtu && len == 4u) mdm_milestone("WDS 0x2d mtu %u", cbd_rd32(mtu));
+  const uint8_t *v4 = cbd_find(sdu, n, 0x1e, &l4);
+  const uint8_t *mask = cbd_find(sdu, n, 0x21, &lm);
+  const uint8_t *gw = cbd_find(sdu, n, 0x20, &lg);
+  if (v4 && l4 == 4u && mask && lm == 4u) {
+    /* QMI IPv4 fields are guint32 little-endian: the wire bytes are reversed. */
+    const uint8_t a[4] = { v4[3], v4[2], v4[1], v4[0] };
+    const uint8_t m[4] = { mask[3], mask[2], mask[1], mask[0] };
+    const uint8_t g[4] = { (uint8_t)(gw && lg == 4u ? gw[3] : 0u), (uint8_t)(gw && lg == 4u ? gw[2] : 0u),
+                           (uint8_t)(gw && lg == 4u ? gw[1] : 0u), (uint8_t)(gw && lg == 4u ? gw[0] : 0u) };
+    mdm_milestone("WDS 0x2d IPv4 %u.%u.%u.%u mask %u.%u.%u.%u gw %u.%u.%u.%u queued for pdp_ip%u",
+                  a[0], a[1], a[2], a[3], m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3], unit);
+    if (bb_pdp_lock) {
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_install_v4.pending = 1;
+      bb_pdp_install_v4.unit = unit;
+      memcpy(bb_pdp_install_v4.v4, a, 4);
+      memcpy(bb_pdp_install_v4.mask, m, 4);
+      memcpy(bb_pdp_install_v4.gw, g, 4);
+      IOLockUnlock(bb_pdp_lock);
+    }
+  } else if (v4 && l4 == 4u) {
+    mdm_milestone("WDS 0x2d IPv4 without a mask: not installed");
+  }
+  const uint8_t *mtu = cbd_find(sdu, n, 0x29, &lmtu);
+  if (mtu && lmtu == 4u) mdm_milestone("WDS 0x2d mtu %u", cbd_rd32(mtu));
 }
 
 /* Answers to the bridge's own 0xfeNN WDS requests: matched, logged and never handed to ABM. */
@@ -2976,6 +3005,22 @@ static errno_t bb_pdp_ifaddr_add(ifnet_t ifp, const uint8_t v6[17])
   ifra.ifra_lifetime.vltime = ifra.ifra_lifetime.pltime = 0xffffffffu;
   return in6_control(nullptr, SIOCAIFADDR_IN6, reinterpret_cast<caddr_t>(&ifra), reinterpret_cast<struct ifnet *>(ifp), kernproc);
 }
+/* The IPv4 twin: the address, mask and broadcast from a 0x2d answer (already byte-reversed). */
+static errno_t bb_pdp_ifaddr_add_v4(ifnet_t ifp, const uint8_t v4[4], const uint8_t mask[4], const uint8_t gw[4])
+{
+  if (!ifp) return EINVAL;
+  struct ifaliasreq ifra = {};
+  snprintf(ifra.ifra_name, sizeof ifra.ifra_name, "pdp_ip%u", ifnet_unit(ifp));
+  struct sockaddr_in *a = reinterpret_cast<struct sockaddr_in *>(&ifra.ifra_addr);
+  a->sin_len = sizeof *a; a->sin_family = AF_INET; memcpy(&a->sin_addr, v4, 4);
+  struct sockaddr_in *m = reinterpret_cast<struct sockaddr_in *>(&ifra.ifra_mask);
+  m->sin_len = sizeof *m; m->sin_family = AF_INET; memcpy(&m->sin_addr, mask, 4);
+  struct sockaddr_in *b = reinterpret_cast<struct sockaddr_in *>(&ifra.ifra_broadaddr);
+  b->sin_len = sizeof *b; b->sin_family = AF_INET;
+  for (uint32_t i = 0; i < 4u; i++) reinterpret_cast<uint8_t *>(&b->sin_addr)[i] = (uint8_t)((v4[i] & mask[i]) | ~mask[i]);
+  (void)gw;
+  return in_control(nullptr, SIOCAIFADDR, reinterpret_cast<caddr_t>(&ifra), reinterpret_cast<struct ifnet *>(ifp), kernproc);
+}
 static void bb_pdp_emit_dad_complete(unsigned mux, const uint8_t ipv6[16], uint8_t prefix_len, const char *source)
 {
   uint8_t sdu[32];
@@ -3078,6 +3123,7 @@ static void bb_pdp_update(void)
     bb_pdp_if *p = &bb_pdp_ifaces[i];
     if (!p->ifp) continue;
     IOLockLock(bb_pdp_lock);
+    active[i] |= p->owned_families;
     const bool changed = p->families != active[i];
     if ((p->families & ~active[i]) || p->blocked) ifnet_purge(p->ifp);
     if (!(active[i] & cbp_family_bit(6))) { p->dad_count = 0; p->dad_last_ms = 0; }
@@ -3923,7 +3969,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
         mdm_milestone("WDS 0x20 rsp txn %u err 0x%x handle 0x%x len %u", cbd_rd16(sdu + 1), rerr, handle, size);
         if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u) bb_wds_survey_send(sslot);
         if (sslot < CBQ_MAX_CLIENTS && rerr == 0u && handle != 0xffffffffu && handle != 0u) {
-          bb_pdp_start_success(sslot, handle);
+          bb_pdp_start_success(sslot, r.cid, handle);
           bb_wds_request_settings(sslot);
           bb_wds_after_start(sslot);
         }
@@ -4045,15 +4091,33 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
   if (bb_pdp_lock) {
     IOLockLock(bb_pdp_lock);
-    const bool install = bb_pdp_install_v6.pending != 0;
-    const uint32_t unit = bb_pdp_install_v6.unit;
-    uint8_t v6[17];
+    const bool install6 = bb_pdp_install_v6.pending != 0, install4 = bb_pdp_install_v4.pending != 0;
+    const uint32_t unit6 = bb_pdp_install_v6.unit, unit4 = bb_pdp_install_v4.unit;
+    uint8_t v6[17], v4[4], mask[4], gw[4];
     memcpy(v6, bb_pdp_install_v6.v6, sizeof v6);
-    bb_pdp_install_v6.pending = 0;
+    memcpy(v4, bb_pdp_install_v4.v4, 4); memcpy(mask, bb_pdp_install_v4.mask, 4); memcpy(gw, bb_pdp_install_v4.gw, 4);
+    bb_pdp_install_v6.pending = bb_pdp_install_v4.pending = 0;
     IOLockUnlock(bb_pdp_lock);
-    if (install && unit < CBP_INTERFACES && bb_pdp_ifaces[unit].ifp) {
-      const errno_t error = bb_pdp_ifaddr_add(bb_pdp_ifaces[unit].ifp, v6);
-      BB_LOG("pdp: 0x2d IPv6 address for pdp_ip%u installed by the bridge (prefix %u): result %d\n", unit, v6[16], error);
+    if (install6 && unit6 < CBP_INTERFACES && bb_pdp_ifaces[unit6].ifp) {
+      const errno_t error = bb_pdp_ifaddr_add(bb_pdp_ifaces[unit6].ifp, v6);
+      BB_LOG("pdp: 0x2d IPv6 address for pdp_ip%u installed by the bridge (prefix %u): result %d\n", unit6, v6[16], error);
+      if (!error) {
+        IOLockLock(bb_pdp_lock);
+        bb_pdp_ifaces[unit6].owned_families |= cbp_family_bit(6);
+        bb_pdp_ifaces[unit6].blocked = 0;
+        IOLockUnlock(bb_pdp_lock);
+      }
+    }
+    if (install4 && unit4 < CBP_INTERFACES && bb_pdp_ifaces[unit4].ifp) {
+      const errno_t error = bb_pdp_ifaddr_add_v4(bb_pdp_ifaces[unit4].ifp, v4, mask, gw);
+      BB_LOG("pdp: 0x2d IPv4 address %u.%u.%u.%u for pdp_ip%u installed by the bridge: result %d\n",
+             v4[0], v4[1], v4[2], v4[3], unit4, error);
+      if (!error) {
+        IOLockLock(bb_pdp_lock);
+        bb_pdp_ifaces[unit4].owned_families |= cbp_family_bit(4);
+        bb_pdp_ifaces[unit4].blocked = 0;
+        IOLockUnlock(bb_pdp_lock);
+      }
     }
   }
   IOLockLock(bb_lock);
