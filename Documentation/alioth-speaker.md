@@ -20,8 +20,11 @@ does not repeat it. The full phone picture is `Documentation/alioth-audio.md` on
 - The per-unit calibration `cs35l41_cal*.bin` is not in the image (it lives on Android's
   persist partition): the fallback `R=8392` is used, `CAL_R_SELECTED` is not set by the
   firmware, and the default ceiling stays -30 dB unless `sound_below` is explicit.
-- Not done: the Darwin / `AVAudioPlayer` path has no test; the OTP trims of the 16.5 port are
-  not ported; suspend/resume is an API without a sleep hook in this kernel.
+- Darwin path: the first `sound=4` run (2026-12-22) reached level 4 and loaded the firmware,
+  but no frames reached the kernel sink and the CS35L41 output was never started (see the
+  `sound=4` section). A follow-up payload forces the HAL device and adds a raw write; it is
+  built, not tested yet. The OTP trims of the 16.5 port are not ported; suspend/resume is an
+  API without a sleep hook in this kernel.
 - The branch's code is in `drivers/board/cs35l41.c`, `drivers/board/sound.c` and
   `include/board/audio.h`; the final HEAD is the commit that carries this document.
 
@@ -103,6 +106,9 @@ tested separately.
   `AVAudioPlayer` harness; the kernel path (`sound=3`) is what was tested.
 - **suspend/resume:** implemented in the driver, but this kernel has no sleep hook to call it.
 - The protection firmware and coefficients are Cirrus's, not ours: private, never committed.
+  Their WMDR metadata (K11A tuning) says `amplifier_gain 18.5`, `CS35L41B`, `platform halo`,
+  `sample_rate 48000`; `0x41` is `K11A_P2_Btm_default_1218` and `0x40`
+  `K11A_P2_Top_default_1218`, so they must not be swapped.
 
 ## probe28: the protection firmware, and the first sound (2026-12-20)
 
@@ -226,9 +232,24 @@ CS35L41 prepare/start/stop lines, `sound_test: ... AudioQueueStart: 0`,
 `protection DSP error`, `did not answer`; `sound_test: route:` says where Darwin thinks the
 sound goes.
 
-Built through the queue on 2026-12-22 (not tested on the phone yet):
-`run27-speaker-sound4-20261222.bin` sha256
-`0fea6440bb34e008486cc518d6b2532e2f0c5d2af42c5ecb64b75332b561731a` (60,021,912 B);
+The first sound=4 payload (`run27-speaker-sound4-20261222.bin`, sha256 `0fea6440...`) reached level 4
+and loaded the protection firmware (both K11A DSPs running, amplifier power `0x3321`, CSPL error 0),
+but **no sound reached the kernel sink**: there is no `sound: Darwin plays: the amplifiers are
+started`, no `the protected output started` and no volume line. `sound_test` handed 144000 frames
+to Darwin's audio stack, while `route` said `0 outputs` and the output context `0 devices`.
+
+The route was asked before the audio session was activated, so 0 is not proof by itself. What is
+certain is that the 3 s tone ran before `hakios_audio_set_sink()` and the watcher started (the
+firmware load blocks the sound thread), and the later system sounds did not start the amplifiers
+either. The follow-up payload (`run27-speaker-sound4-20261222b.bin`) waits 40 s after `route`,
+writes `raw 2` straight to `/dev/hakios-audio`, plays `tone 3` and asks `route` again;
+`sound_test` now activates an `AVAudioSession` playback session and pins its AudioQueue to the HAL
+device UID `"Speaker"`. If `raw` starts the amplifiers but `tone` does not, the kernel/speaker
+path is good and what remains is Darwin's route to the HAL.
+
+Built through the queue on 2026-12-22 (not tested yet):
+`run27-speaker-sound4-20261222b.bin` sha256
+`4e85a957ede4dd0522a9287150bb99952f593190bc6aa3a4d5772f7532d26290` (60,030,104 B);
 root `/home/build/work/ios27-speaker30/root26-darwin.apfs` sha256
-`aaeffdbe1c5341d9e31faccf44a4203a4903eb621e0c4e384800209194a92a8c` (39,374,848 B);
+`bc7e9038c262760d92af698a6a92e9d9af5860884197b7c542bb0d5c5c69f21b` (39,383,040 B);
 kernel probe30 `b7f3983dc2ae12ca122249fb1da0a5a0c89641286c4cd1a75e4be1c7cadb6c6d`.
