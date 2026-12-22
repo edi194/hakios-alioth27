@@ -2092,6 +2092,25 @@ set_upstream(id self, SEL sel, id output)
 	original_set_upstream(self, sel, output);
 }
 
+/* the still image request's steps: where it stops is the question (the sink is given nothing) */
+struct still_step { const char *name; IMP original; };
+static struct still_step still_steps[8];
+static unsigned still_step_count;
+
+static void
+still_step_hook(id self, SEL sel)
+{
+	const char *name = sel_getName(sel);
+
+	say("hakios: cameracaptured: still image: -%s\n", name);
+	for (unsigned i = 0; i < still_step_count; i++) {
+		if (strcmp(still_steps[i].name, name) == 0) {
+			((void (*)(id, SEL))still_steps[i].original)(self, sel);
+			return;
+		}
+	}
+}
+
 /* the operation a graph waited too long for: it traps with this, and the names are in its arguments */
 typedef void (*timeout_fn)(id, SEL, id, id, id);
 static timeout_fn original_timeout;
@@ -3533,6 +3552,22 @@ camera_init(void)
 			} else {
 				say("hakios: cameracaptured: no FigCaptureSessionPreviewSinkPipeline -%s of type v@:B (%s)\n",
 				    setters[i].name, m != NULL ? method_getTypeEncoding(m) : "none");
+			}
+		}
+	}
+	{
+		Class cls = objc_getClass("BWStillImageCoordinatorNode");
+		static const char *const steps[] = { "_beginCapture", "_beginInitiatingCapture", "_beginPreparingCapture",
+			"_beginResolvingCapture", "_capturedAllFrames", "_attemptToCompleteRequest" };
+
+		for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]) && still_step_count < 8; i++) {
+			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(steps[i])) : NULL;
+
+			if (m != NULL && types_are(m, "v@:")) {
+				still_steps[still_step_count].name = sel_getName(method_getName(m));
+				still_steps[still_step_count].original = method_setImplementation(m, (IMP)still_step_hook);
+				still_step_count++;
+				say("hakios: cameracaptured: BWStillImageCoordinatorNode -%s watched\n", steps[i]);
 			}
 		}
 	}
