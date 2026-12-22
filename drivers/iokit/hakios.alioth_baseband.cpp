@@ -1699,6 +1699,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
           bb_wds_start_req[w + 1] = 1u;
           bb_wds_start_req[w + 2] = 0u;
           bb_wds_start_req[w + 3] = (uint8_t)(bb_wds_start_insert ? 0u : bb_wds_start_insert_family);
+          kept19 = true;   /* the inserted one counts too: it is why the milestone said 19 0 on a 4 byte Start */
           w += 4u;
         }
         if (bb_wds_start_apn[0]) {
