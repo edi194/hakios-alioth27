@@ -1065,7 +1065,11 @@ camtest_schedule(void)
 	 */
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
+	if (boot_arg("camnofront=1")) {
+		say("hakios: Camera: camtest: the front camera switch is left out (camnofront=1)\n");
+	} else {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
+	}
 }
 
 static bool session_hooks;

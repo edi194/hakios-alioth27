@@ -1352,9 +1352,12 @@ static void
 still_work(void *context)
 {
 	struct still_job *j = context;
+	bool made;
 
-	deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
-	say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
+	say("the photograph's own queue: begins (%u pending)", __atomic_load_n(&j->s->stills_pending, __ATOMIC_ACQUIRE));
+	made = deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
+	say("the photograph's own queue: deliver %d, %llu given", (int)made,
+	    (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
 	free(j->raw);
 	if (j->metadata != NULL) {
 		CFRelease(j->metadata);
