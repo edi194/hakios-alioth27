@@ -1057,9 +1057,15 @@ camtest_schedule(void)
 	camtest_scheduled = true;
 	say("hakios: Camera: camtest: the sequence begins in 2 s (session %s, photo output %s, device %s)\n",
 	    desc_of(camtest_session), desc_of(camtest_photo_output), desc_of(camtest_device));
+	/*
+	 * One thing at a time: the zoom during the photograph's capture made the graph
+	 * reconfigure while it was starting, and it timed out (v101: the trap after the zoom,
+	 * the photograph then failed with -11819). The photograph finishes first (or its
+	 * callbacks are in), then the zoom, then the front camera.
+	 */
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
 }
 
 static bool session_hooks;
