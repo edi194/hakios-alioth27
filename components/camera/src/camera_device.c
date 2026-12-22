@@ -527,6 +527,7 @@ struct stream {
 	CFDictionaryRef metadata;       /* the last frame's (frame_metadata()), for a buffer that has none of its own */
 	pthread_mutex_t metadata_lock;  /* (not `lock': AddAttachmentsToSampleBuffer may come while a frame is given out) */
 	unsigned        stills_wanted;  /* photographs asked for by StillImageCaptureNow, not yet given */
+	unsigned        still_af_wait;  /* frames waited for an active AF search to settle before snapping */
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
@@ -1121,7 +1122,7 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *st, CFStringRef port,
-    const struct stream *st_of)
+    const struct stream *st_of, bool af_busy, bool af_locked)
 {
 	CFMutableDictionaryRef m;
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9, analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1;
@@ -1143,13 +1144,14 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_FRAME_RATE, number_f(fps));
 	md_put(m, MD_LUX, number_i((int64_t)(lux + 0.5)));
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
-	md_put(m, MD_AF_STATUS, number_i(0));
-	md_put(m, MD_FOCUSING, number_i(0));
+	/* (what the still image, in-progress state machine reads: the AF search in flight, and whether AF is locked) */
+	md_put(m, MD_AF_STATUS, number_i(af_busy ? 2 : 4));
+	md_put(m, MD_FOCUSING, number_i(af_busy ? 1 : 0));
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
 	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
-	md_put(m, MD_AF_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AF_LOCKED, CFRetain(af_locked ? kCFBooleanTrue : kCFBooleanFalse));
 	/*
 	 * The zoom the picture was made with: the source node takes it for what the ISP applied
 	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
@@ -1831,7 +1833,9 @@ worker(void *context)
 		t_af += mach_absolute_time() - a0;
 		s->frames++;
 
-		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s);
+		bool af_busy = f->focus != HAKIOS_CAMERA_NO_FOCUS &&
+		    (af.state == AF_CLIMB || af.state == AF_SWEEP || af.state == AF_FINE_SEARCH || af.state == AF_SETTLE);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, &st, s->port, s, af_busy, s->af_locked);
 
 		/*
 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
@@ -1864,6 +1868,12 @@ worker(void *context)
 				continue;
 			}
 			if (still && s->stills_wanted == 0) {
+				s->still_af_wait = 0;
+				continue;
+			}
+			if (still && af_busy && s->still_af_wait < 20) {
+				/* (the coordinator's state machine wants the focus settled first: wait a while for it) */
+				s->still_af_wait++;
 				continue;
 			}
 			uint64_t d0 = mach_absolute_time();
@@ -1884,6 +1894,7 @@ worker(void *context)
 			n_out[i]++;
 			if (still) {
 				s->stills_wanted--;
+				s->still_af_wait = 0;
 				trace_frames = 90;
 				trace_from = mach_absolute_time();
 			}
