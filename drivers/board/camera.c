@@ -4710,6 +4710,7 @@ darwin_select(unsigned index, uint32_t mode_n)
 	}
 	if (mode_n >= ctab->modes) {
 		uint64_t best = 0;
+		bool found = false;
 
 		mode_n = 0;
 		for (uint32_t m = 0; m < ctab->modes; m++) {
@@ -4719,7 +4720,27 @@ darwin_select(unsigned index, uint32_t mode_n)
 			if (o->width * 3 == o->height * 4 && darwin_mode_fits(o) && pixels > best) {
 				best = pixels;
 				mode_n = m;
+				found = true;
 			}
+		}
+		if (!found) {
+			/*
+			 * No 4:3 mode fits (the front sensor's table is 1.336:1 and 16:9): the largest that
+			 * does fit, whatever its aspect, rather than mode 0, which may be past the limits.
+			 */
+			for (uint32_t m = 0; m < ctab->modes; m++) {
+				const struct ctab_mode *o = &ctab_modes[m];
+				uint64_t pixels = (uint64_t)o->width * o->height;
+
+				if (darwin_mode_fits(o) && pixels > best) {
+					best = pixels;
+					mode_n = m;
+					found = true;
+				}
+			}
+		}
+		if (!found) {
+			mode_n = 0;     /* (none fits: the first, whose refusal says why) */
 		}
 	}
 	if (!darwin_mode_fits(&ctab_modes[mode_n])) {
