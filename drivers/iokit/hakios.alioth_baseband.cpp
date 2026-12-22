@@ -1348,6 +1348,7 @@ static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network with
  * 8 Pro SDX55 sequence (wds_prepare=1). The answers carry txn 0xfeNN and are dropped as owed to nobody. */
 static bool bb_wds_prepare_on;
 static uint16_t bb_wds_prep_txn = 0xfe01;
+static uint32_t bb_wds_setfam_value = 4;   // wds_setfam_value: TLV 0x01 of Set IP Family (4 as before)
 
 static bool
 bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
@@ -1375,7 +1376,7 @@ bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
   req[0] = 0; req[1] = (uint8_t)bb_wds_prep_txn; req[2] = (uint8_t)(bb_wds_prep_txn >> 8);
   req[3] = 0x4d; req[4] = 0x00;
   w = 7;
-  req[w++] = 0x01; req[w++] = 1; req[w++] = 0; req[w++] = 4; /* IP family IPv4 */
+  req[w++] = 0x01; req[w++] = 1; req[w++] = 0; req[w++] = (uint8_t)bb_wds_setfam_value;
   req[5] = (uint8_t)(w - 7u); req[6] = 0;
   if (bb_queue_tx(local_port, node, port, req, w))
     mdm_milestone("WDS set IP family 4 sent (0x%x)", bb_wds_prep_txn);
@@ -3209,6 +3210,7 @@ extern "C" void umi_bb_publish(void)
   uint32_t profile_min = 0, prepare = 0;
   bb_wds_profile_min = PE_parse_boot_argn("wds_profile_min", &profile_min, sizeof profile_min) && profile_min != 0;
   bb_wds_prepare_on = PE_parse_boot_argn("wds_prepare", &prepare, sizeof prepare) && prepare != 0;
+  (void)PE_parse_boot_argn("wds_setfam_value", &bb_wds_setfam_value, sizeof bb_wds_setfam_value);
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
