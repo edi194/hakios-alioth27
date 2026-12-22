@@ -1373,7 +1373,14 @@ static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
   }
   logged++;
   BB_LOG("WDS ind msg 0x%x len %u tlvs=[%s]\n", cbd_rd16(sdu + 3), n, desc);
-  if (cbd_rd16(sdu + 3) == 0x0022u) mdm_milestone("WDS ind 0x22 len %u tlvs=[%s]", n, desc);
+  if (cbd_rd16(sdu + 3) == 0x0022u) {
+    char hex[3 * 24 + 1];
+    uint32_t hu = 0;
+    for (uint32_t i = 0; i < n && i < 24u; i++)
+      hu += (uint32_t)snprintf(hex + hu, sizeof hex - hu, "%02x", sdu[i]);
+    hex[hu] = 0;
+    mdm_milestone("WDS ind 0x22 len %u hex %s", n, hex);
+  }
 }
 
 // wds_apn_local=1 (off by default; 2026-12-08, issue #6 by @quanliew28): iOS's attach-APN push after a hand edit in
@@ -1599,12 +1606,14 @@ bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t
   mdm_milestone("WDS 0x2d answer err 0x%x len %u", err, n);
   bb_wds_survey(cid, sdu, n);   // TLV types and lengths
   if (err) return;
-  char hex[3 * 40 + 1];
-  uint32_t hu = 0;
-  for (uint32_t i = 0; i < n && i < 40u; i++)
-    hu += (uint32_t)snprintf(hex + hu, sizeof hex - hu, "%02x", sdu[i]);
-  hex[hu] = 0;
-  mdm_milestone("WDS 0x2d hex %s", hex);
+  char hex[3 * 32 + 1];
+  for (uint32_t off = 0; off < n && off < 128u; off += 32u) {
+    uint32_t hu = 0;
+    for (uint32_t i = off; i < n && i < off + 32u; i++)
+      hu += (uint32_t)snprintf(hex + hu, sizeof hex - hu, "%02x", sdu[i]);
+    hex[hu] = 0;
+    mdm_milestone("WDS 0x2d hex+%u %s", off, hex);
+  }
   uint32_t l6 = 0, l4 = 0, lm = 0, lg = 0, lmtu = 0;
   const uint32_t unit = bb_pdp_clients[slot].mux ? bb_pdp_clients[slot].mux - 1u : 0u;
   const uint8_t *v6 = cbd_find(sdu, n, 0x25, &l6);
@@ -1645,6 +1654,9 @@ bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t
   }
   const uint8_t *mtu = cbd_find(sdu, n, 0x29, &lmtu);
   if (mtu && lmtu == 4u) mdm_milestone("WDS 0x2d mtu %u", cbd_rd32(mtu));
+  uint32_t lp = 0;
+  const uint8_t *prof = cbd_find(sdu, n, 0x11, &lp);
+  if (prof && lp == 2u) mdm_milestone("WDS 0x2d profile type %u index %u", prof[0], prof[1]);
 }
 
 /* Answers to the bridge's own 0xfeNN WDS requests: matched, logged and never handed to ABM. */
@@ -2102,9 +2114,9 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         bb_wds_start_req[6] = (uint8_t)((w - 7u) >> 8);
         sdu = bb_wds_start_req;
         n = w;
-        mdm_milestone("WDS 0x20 rewritten: %u bytes, 31 %u 19 %u 14 %u, strip %u, prepared %u bind_err %d setfam_err %d", w - 7u,
+        mdm_milestone("WDS 0x20 rewritten: %u bytes, 31 %u 19 %u 14 %u, strip %u, prepared %u bind_err %d setfam_err %d cid %u", w - 7u,
           kept31 ? 1u : 0u, kept19 ? 1u : 0u, (kept14 || bb_wds_last_apn) ? 1u : 0u, bb_wds_start_strip ? 1u : 0u,
-          slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u, bb_wds_bind_err, bb_wds_setfam_err);
+          slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u, bb_wds_bind_err, bb_wds_setfam_err, r.cid);
       } else {
         static uint32_t said_pass;
         if (said_pass++ < 16)
@@ -3966,7 +3978,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
         const uint32_t handle = hv && hlen == 4u ? cbd_rd32(hv) : 0xffffffffu;
         const uint32_t rerr = cbd_error(sdu, size);
         // Always in the milestone ring: the trace ring can lose the one line that matters.
-        mdm_milestone("WDS 0x20 rsp txn %u err 0x%x handle 0x%x len %u", cbd_rd16(sdu + 1), rerr, handle, size);
+        mdm_milestone("WDS 0x20 rsp txn %u err 0x%x handle 0x%x len %u port 0x%x", cbd_rd16(sdu + 1), rerr, handle, size, dst_port);
         if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u) bb_wds_survey_send(sslot);
         if (sslot < CBQ_MAX_CLIENTS && rerr == 0u && handle != 0xffffffffu && handle != 0u) {
           bb_pdp_start_success(sslot, r.cid, handle);
@@ -4098,26 +4110,28 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
     memcpy(v4, bb_pdp_install_v4.v4, 4); memcpy(mask, bb_pdp_install_v4.mask, 4); memcpy(gw, bb_pdp_install_v4.gw, 4);
     bb_pdp_install_v6.pending = bb_pdp_install_v4.pending = 0;
     IOLockUnlock(bb_pdp_lock);
+    if (install6 || install4)
+      mdm_milestone("pdp install consuming: unit6 %u unit4 %u", unit6, unit4);
     if (install6 && unit6 < CBP_INTERFACES && bb_pdp_ifaces[unit6].ifp) {
-      const errno_t error = bb_pdp_ifaddr_add(bb_pdp_ifaces[unit6].ifp, v6);
-      BB_LOG("pdp: 0x2d IPv6 address for pdp_ip%u installed by the bridge (prefix %u): result %d\n", unit6, v6[16], error);
-      if (!error) {
-        IOLockLock(bb_pdp_lock);
-        bb_pdp_ifaces[unit6].owned_families |= cbp_family_bit(6);
-        bb_pdp_ifaces[unit6].blocked = 0;
-        IOLockUnlock(bb_pdp_lock);
-      }
+      ifnet_t ifp = bb_pdp_ifaces[unit6].ifp;
+      ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+      const errno_t error = bb_pdp_ifaddr_add(ifp, v6);
+      mdm_milestone("pdp IPv6 install pdp_ip%u prefix %u errno %d flags 0x%x", unit6, v6[16], error, ifnet_flags(ifp));
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_ifaces[unit6].owned_families |= cbp_family_bit(6);
+      bb_pdp_ifaces[unit6].blocked = 0;
+      IOLockUnlock(bb_pdp_lock);
     }
     if (install4 && unit4 < CBP_INTERFACES && bb_pdp_ifaces[unit4].ifp) {
-      const errno_t error = bb_pdp_ifaddr_add_v4(bb_pdp_ifaces[unit4].ifp, v4, mask, gw);
-      BB_LOG("pdp: 0x2d IPv4 address %u.%u.%u.%u for pdp_ip%u installed by the bridge: result %d\n",
-             v4[0], v4[1], v4[2], v4[3], unit4, error);
-      if (!error) {
-        IOLockLock(bb_pdp_lock);
-        bb_pdp_ifaces[unit4].owned_families |= cbp_family_bit(4);
-        bb_pdp_ifaces[unit4].blocked = 0;
-        IOLockUnlock(bb_pdp_lock);
-      }
+      ifnet_t ifp = bb_pdp_ifaces[unit4].ifp;
+      ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+      const errno_t error = bb_pdp_ifaddr_add_v4(ifp, v4, mask, gw);
+      mdm_milestone("pdp IPv4 install pdp_ip%u %u.%u.%u.%u errno %d flags 0x%x", unit4, v4[0], v4[1], v4[2], v4[3], error,
+                    ifnet_flags(ifp));
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_ifaces[unit4].owned_families |= cbp_family_bit(4);
+      bb_pdp_ifaces[unit4].blocked = 0;
+      IOLockUnlock(bb_pdp_lock);
     }
   }
   IOLockLock(bb_lock);
