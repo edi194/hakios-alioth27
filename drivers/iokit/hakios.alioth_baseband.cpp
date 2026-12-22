@@ -2052,7 +2052,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu,
                r.local_port);
       static uint32_t said_ms;
-      if (said_ms++ < 10u)
+      if (said_ms++ < 40u)
         mdm_milestone("WDS start req cid %u txn %u mux %u family %u profile %u port 0x%x", r.cid, cbd_rd16(sdu + 1),
                       bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile_id, r.local_port);
       // The X55 answers 0xe (CALL_FAILED) and CommCenter retries every ~60 ms: answer the close

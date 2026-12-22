@@ -184,7 +184,7 @@ mdm_say(const char *format, ...)
  */
 static uint64_t since_reset_ms(void);
 static uint64_t mdm_now_ms(void);
-#define MDM_MILESTONES          64
+#define MDM_MILESTONES          256
 #define MDM_MILESTONE_LEN       176
 static char mdm_milestones[MDM_MILESTONES][MDM_MILESTONE_LEN];
 static uint32_t mdm_milestone_head, mdm_milestone_count;
