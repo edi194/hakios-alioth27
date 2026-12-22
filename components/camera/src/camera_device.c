@@ -41,6 +41,8 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -151,7 +153,7 @@ static const char *const md_names[MD_KEYS] = {
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
 
-static bool plausible_block(const void *pointer);
+static bool is_real_block(const void *pointer);
 
 static bool
 find_functions(void)
@@ -913,20 +915,16 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
 				if (out->handler != NULL) {
-					if (plausible_block(out->handler)) {
-						_Block_release(out->handler);
-					} else {
-						say("stream: output %s handler %p is not a pointer: dropped", output_names[k], out->handler);
-					}
+					/* (every kept handler came from _Block_copy) */
+					_Block_release(out->handler);
 				}
 				/* (a block of the graph's may be a stack block: CFRetain would not keep it) */
-				if (h != NULL && plausible_block(h)) {
+				if (is_real_block(h)) {
 					out->handler = (void *)_Block_copy(h);
+					say("stream: output %s handler set (%p)", output_names[k], out->handler);
 				} else {
 					out->handler = NULL;
-					if (h != NULL) {
-						say("stream: output %s handler %p is not a pointer: taken as none", output_names[k], h);
-					}
+					say("stream: output %s handler %p cleared (not a block)", output_names[k], h);
 				}
 				say("stream: output %s handler %s", output_names[k], out->handler != NULL ? "set" : "none");
 			}
@@ -1220,11 +1218,22 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		 * whole frame, is the experiment: the still image sink takes it or refuses it.
 		 */
 		static bool said;
+		uint32_t want_w = f->width, want_h = f->height, want_pf = PF_420F;
 
-		if (CVPixelBufferCreate(NULL, f->width, f->height, PF_420F, NULL, &pb) == kCVReturnSuccess) {
+		if (out->config != NULL) {
+			CFNumberRef value = CFDictionaryGetValue(out->config, CFSTR("Width"));
+
+			if (value != NULL) CFNumberGetValue(value, kCFNumberSInt32Type, &want_w);
+			value = CFDictionaryGetValue(out->config, CFSTR("Height"));
+			if (value != NULL) CFNumberGetValue(value, kCFNumberSInt32Type, &want_h);
+			value = CFDictionaryGetValue(out->config, CFSTR("PixelFormat"));
+			if (value != NULL) CFNumberGetValue(value, kCFNumberSInt32Type, &want_pf);
+		}
+		if (CVPixelBufferCreate(NULL, want_w, want_h, want_pf, NULL, &pb) == kCVReturnSuccess) {
 			if (!said) {
 				said = true;
-				say("StillImage: a buffer of our own, %ux%u 420f (no pool of the graph's)", f->width, f->height);
+				say("StillImage: a buffer of our own, %ux%u %c%c%c%c (no pool of the graph's)", want_w, want_h,
+				    want_pf >> 24, want_pf >> 16 & 255, want_pf >> 8 & 255, want_pf & 255);
 			}
 		}
 	}
@@ -1343,68 +1352,6 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
 		    pf >> 8 & 255, pf & 255);
 	}
-	return true;
-}
-
-/*
- * A photograph made on a queue of its own: the whole sensor, every pixel demosaiced, 4224x2376 in some 225 ms -- made
- * on the frames' thread it held them up for that long, seven frames of the preview lost at every photograph, and its
- * pieces took the big cores from the preview's for the seconds after (28.11). Here the frame's raw words are copied and
- * the photograph made at utility QoS, the frames going on: 5 of some 92 frames lost in the 3 s after the shutter, where
- * at user-initiated (the photograph in 0.45-0.9 s rather than 1-2.9) it was 12 and 24; the stream's stop waits for it.
- */
-struct still_job {
-	struct stream *s;
-	struct output *out;
-	struct isp isp;
-	struct hakios_camera_frame f;
-	uint8_t *raw;
-	CFDictionaryRef metadata;
-};
-
-static void
-still_work(void *context)
-{
-	struct still_job *j = context;
-	bool made;
-
-	say("the photograph's own queue: begins (%u pending)", __atomic_load_n(&j->s->stills_pending, __ATOMIC_ACQUIRE));
-	made = deliver(j->s, j->out, &j->isp, &j->f, j->raw, j->metadata, &j->s->lock, QOS_CLASS_UTILITY);
-	say("the photograph's own queue: deliver %d, %llu given", (int)made,
-	    (unsigned long long)__atomic_add_fetch(&j->s->stills_given, 1, __ATOMIC_RELAXED));
-	free(j->raw);
-	if (j->metadata != NULL) {
-		CFRelease(j->metadata);
-	}
-	__atomic_sub_fetch(&j->s->stills_pending, 1, __ATOMIC_RELEASE);
-	free(j);
-}
-
-/* (the frame's thread, holding the stream's lock: false if it could not be queued -- then made here, as before) */
-static bool
-still_queue(struct stream *s, struct output *out, const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw,
-    CFDictionaryRef metadata)
-{
-	static dispatch_queue_t q;
-	static dispatch_once_t once;
-	size_t bytes = (size_t)f->stride * f->height;
-	struct still_job *j = calloc(1, sizeof(*j));
-
-	dispatch_once(&once, ^{
-		q = dispatch_queue_create("hakios-camera-still", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-	});
-	if (j == NULL || q == NULL || (j->raw = malloc(bytes)) == NULL) {
-		free(j);
-		return false;
-	}
-	memcpy(j->raw, raw, bytes);
-	j->s = s;
-	j->out = out;
-	j->isp = *isp;
-	j->f = *f;
-	j->metadata = metadata != NULL ? CFRetain(metadata) : NULL;
-	__atomic_add_fetch(&s->stills_pending, 1, __ATOMIC_ACQUIRE);
-	dispatch_async_f(q, j, still_work);
 	return true;
 }
 
@@ -1894,10 +1841,12 @@ worker(void *context)
 				continue;
 			}
 			uint64_t d0 = mach_absolute_time();
-			if (still && still_queue(s, out, &isp, f, raw, metadata)) {
-				say("a photograph queued");
-			} else if (still) {
-				/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
+			if (still) {
+				/*
+				 * Made here, on the frames' thread: the graph waits for the buffer, and the photograph's own
+				 * queue never ran under the preview's load (v125: queued, never given). A dropped one is asked
+				 * for again on the next frame.
+				 */
 				if (deliver(s, out, &isp, f, raw, metadata, NULL, QOS_CLASS_USER_INTERACTIVE)) {
 					say("the photograph is given (%llu so far)", (unsigned long long)__atomic_add_fetch(&s->stills_given, 1,
 					    __ATOMIC_RELAXED));
@@ -1984,13 +1933,26 @@ static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
 extern void *_Block_copy(const void *);
 extern void _Block_release(const void *);
 
-/* a block pointer this can be: in the process's address space, and aligned (a small number is not) */
+/*
+ * A handler is a block, or a sentinel (kCFNull, NSNull) that means none. A block's class is one of
+ * the runtime's block classes; anything else is not passed to _Block_copy (which would read it as one).
+ */
 static bool
-plausible_block(const void *pointer)
+is_real_block(const void *pointer)
 {
 	uintptr_t at = (uintptr_t)pointer;
+	Class cls;
+	const char *name;
 
-	return at >= 0x100000000ULL && (at & 7) == 0;
+	if (pointer == NULL || pointer == (const void *)kCFNull || at < 0x100000000ULL || (at & 7) != 0) {
+		return false;
+	}
+	cls = object_getClass((id)pointer);
+	name = cls != NULL ? class_getName(cls) : NULL;
+	if (name == NULL || strstr(name, "Null") != NULL) {
+		return false;
+	}
+	return strstr(name, "Block") != NULL || strncmp(name, "_NSConcrete", 11) == 0;
 }
 
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -2069,6 +2031,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	say("stream: frames begin (format %d)", s->format_index);
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
 		__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&s->graph_running, false, __ATOMIC_RELEASE);
 		status = ERR_UNSUPPORTED;
 	} else {
 		s->worker_started = true;
@@ -2091,15 +2054,9 @@ stream_stop_locked(CMBaseObjectRef o)
 
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
-	/* (a photograph still being made gets its buffer and handler as it was asked for, at most a second's wait) */
-	for (int waited = 0; __atomic_load_n(&s->stills_pending, __ATOMIC_ACQUIRE) != 0 && waited < 1000; waited++) {
-		usleep(1000);
-	}
+	/* (no frames first, then the worker, then the photographs, and only then the buffers it uses) */
 	pthread_mutex_lock(&s->lock);
 	s->graph_running = false;
-	for (int i = 0; i < OUTPUTS; i++) {
-		let_go(&s->out[i]);
-	}
 	pthread_mutex_unlock(&s->lock);
 	__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
 	if (s->worker_started) {
@@ -2111,6 +2068,15 @@ stream_stop_locked(CMBaseObjectRef o)
 		took = now_ms() - began;
 		say("stream: the worker stopped in %llu ms", (unsigned long long)took);
 	}
+	/* (a photograph still being made gets its buffer and handler as it was asked for, as long as it takes) */
+	while (__atomic_load_n(&s->stills_pending, __ATOMIC_ACQUIRE) != 0) {
+		usleep(1000);
+	}
+	pthread_mutex_lock(&s->lock);
+	for (int i = 0; i < OUTPUTS; i++) {
+		let_go(&s->out[i]);
+	}
+	pthread_mutex_unlock(&s->lock);
 }
 
 static OSStatus
@@ -2209,9 +2175,7 @@ stream_finalize(CMBaseObjectRef o)
 			CFRelease(s->out[i].config);
 		}
 		if (s->out[i].handler) {
-			if (plausible_block(s->out[i].handler)) {
-				_Block_release(s->out[i].handler);
-			}
+			_Block_release(s->out[i].handler);
 			s->out[i].handler = NULL;
 		}
 	}
