@@ -4116,21 +4116,23 @@ struct block_layout { void *isa; int flags; int reserved; void (*invoke)(void *)
 extern void *_Block_copy(const void *);
 extern void _Block_release(const void *);
 
-struct block_call { void *block; };
+struct block_call { void *block; const char *what; long long configuration; };
 static void
 block_call_run(void *context)
 {
 	struct block_call *call = context;
 	void (*invoke)(void *) = ((struct block_layout *)call->block)->invoke;
 
-	say("hakios: cameracaptured:   the copied block %p (invoke %p) is called now\n", call->block, (void *)invoke);
+	say("hakios: cameracaptured:   the copied block %p (invoke %p) is called now: %s, configuration %lld\n",
+	    call->block, (void *)invoke, call->what, call->configuration);
 	invoke(call->block);
 	_Block_release(call->block);
 	free(call);
 }
 
+/* a little later: the caller of the notify has returned, and the group is left off its stack */
 static void
-call_block_later(id block)
+call_block_later(id block, const char *what, long long configuration)
 {
 	struct block_call *call = malloc(sizeof(*call));
 
@@ -4138,11 +4140,14 @@ call_block_later(id block)
 		return;
 	}
 	call->block = _Block_copy(block);
+	call->what = what;
+	call->configuration = configuration;
 	if (call->block == NULL) {
 		free(call);
 		return;
 	}
-	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), call, block_call_run);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+	    call, block_call_run);
 }
 static id blocks_done[16];
 static unsigned blocks_done_count;
@@ -4180,7 +4185,7 @@ notify_hook(id self, SEL sel, long long configuration, id block)
 	if (is_qt) {
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
 			blocks_done[blocks_done_count++] = block;
-			call_block_later(block);
+			call_block_later(block, "becomesLive", configuration);
 		}
 		return;
 	}
@@ -4208,7 +4213,7 @@ notify_state_hook(id self, SEL sel, id block)
 	if (is_qt) {
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
 			blocks_done[blocks_done_count++] = block;
-			call_block_later(block);
+			call_block_later(block, sel_getName(sel), 0);
 		}
 		return;
 	}
