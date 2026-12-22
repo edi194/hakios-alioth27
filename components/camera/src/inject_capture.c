@@ -2158,6 +2158,50 @@ still_step_hook(id self, SEL sel)
 	}
 }
 
+/* the same for the request's methods that return a status */
+struct int_step { const char *name; IMP original; };
+static struct int_step int_steps[8];
+static unsigned int_step_count;
+
+static int
+int_step_hook(id self, SEL sel, id arg)
+{
+	const char *name = sel_getName(sel);
+	int made = 0;
+
+	for (unsigned i = 0; i < int_step_count; i++) {
+		if (strcmp(int_steps[i].name, name) == 0) {
+			made = ((int (*)(id, SEL, id))int_steps[i].original)(self, sel, arg);
+			break;
+		}
+	}
+	say("hakios: cameracaptured: still image: -%s(%s) -> %d\n", name, object_text(arg), made);
+	return made;
+}
+
+/* the device's prepare (the block it is given), and the capture that starts */
+typedef void (*prepare_still_fn)(id, SEL, id, id);
+static prepare_still_fn original_prepare_still;
+static void
+prepare_still_hook(id self, SEL sel, id settings, id handler)
+{
+	say("hakios: cameracaptured: still image: -prepareToCaptureStillImageNowWithSettings: (settings %s, handler %s)\n",
+	    object_text(settings), object_text(handler));
+	original_prepare_still(self, sel, settings, handler);
+}
+
+typedef int (*capture3_fn)(id, SEL, id, id, id);
+static capture3_fn original_capture3;
+static int
+capture3_hook(id self, SEL sel, id settings, id capture_settings, id bundle)
+{
+	int made = original_capture3(self, sel, settings, capture_settings, bundle);
+
+	say("hakios: cameracaptured: still image: -captureStillImageNowWithSettings:captureSettings:assetBundle: -> %d (settings %s)\n",
+	    made, object_text(settings));
+	return made;
+}
+
 /* the operation a graph waited too long for: it traps with this, and the names are in its arguments */
 typedef void (*timeout_fn)(id, SEL, id, id, id);
 static timeout_fn original_timeout;
@@ -2168,44 +2212,6 @@ graph_timeout(id self, SEL selector, id description, id brief_reason, id offendi
 	say("hakios: cameracaptured: the graph timed out: %s, %s, offending %s\n", object_text(description),
 	    object_text(brief_reason), object_text(offending_nodes));
 	original_timeout(self, selector, description, brief_reason, offending_nodes);
-}
-
-/* the still image state machine: its substate, and the two methods that feed it */
-typedef uint64_t (*substate_fn)(id, SEL, id, id, unsigned, unsigned);
-static substate_fn original_substate;
-static uint64_t
-substate_hook(id self, SEL selector, id statistics, id primary, unsigned capture_type, unsigned flags)
-{
-	static unsigned told;
-	uint64_t made = original_substate(self, selector, statistics, primary, capture_type, flags);
-
-	if (told++ < 30) {
-		say("hakios: cameracaptured: the still image substate %llu: capture type %u, flags %#x, statistics %s, primary %s\n",
-		    (unsigned long long)made, capture_type, flags, object_text(statistics), object_text(primary));
-	}
-	return made;
-}
-
-typedef void (*capture_now_fn)(id, SEL, id, id);
-static capture_now_fn original_capture_now;
-static void
-capture_now_hook(id self, SEL selector, id settings, id bundle)
-{
-	say("hakios: cameracaptured: capture still image now: settings %s, bundle %s\n", object_text(settings), object_text(bundle));
-	original_capture_now(self, selector, settings, bundle);
-}
-
-typedef void (*update_state_fn)(id, SEL, id, id);
-static update_state_fn original_update_state;
-static void
-update_state_hook(id self, SEL selector, id sample, id stream)
-{
-	static unsigned told;
-
-	if (told++ < 10) {
-		say("hakios: cameracaptured: state updated with sample buffer %s from %s\n", object_text(sample), object_text(stream));
-	}
-	original_update_state(self, selector, sample, stream);
 }
 
 typedef BOOL (*graph_failed_fn)(id, SEL, int);
@@ -2606,6 +2612,21 @@ camstill(void)
 	return on != 0;
 }
 
+/* is this connection one of the still image pipeline's (its output or input named so)? */
+static bool
+still_connection(id output, id input)
+{
+	const char *names[4] = { object_text(attribute_of(output, "name")), object_text(attribute_of(input, "name")),
+		object_text(output), object_text(input) };
+
+	for (unsigned i = 0; i < 4; i++) {
+		if (names[i] != NULL && (strstr(names[i], "Still") != NULL || strstr(names[i], "still") != NULL)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
  * The output of the connection whose format will not resolve is a passthrough
  * output without a format (v56: passthrough 1, driving input 0, resolved format
@@ -2617,15 +2638,25 @@ camstill(void)
 static BOOL
 resolve_connection(id self, SEL selector)
 {
-	if (!camstill()) {
-		/* (the experiment: the graph resolves the connection by itself, nothing forced) */
-		return original_resolve_connection(self, selector);
-	}
 	id output = attribute_of(self, "output");
 	id input = attribute_of(self, "input");
 	id configuration = attribute_of(output, "primaryMediaConfiguration");
 	int passthrough = -1;
 	BOOL resolved;
+
+	if (!camstill()) {
+		/* (the experiment: only the still image connections are left to the graph, nothing forced on them) */
+		bool still = still_connection(output, input);
+		static unsigned told;
+
+		if (told++ < 20) {
+			say("hakios: cameracaptured: camstill=0: %s -> %s: %s\n", object_text(output), object_text(input),
+			    still ? "still image, the graph resolves it" : "not still image, forced as before");
+		}
+		if (still) {
+			return original_resolve_connection(self, selector);
+		}
+	}
 
 	if (configuration != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration,
 	    sel_registerName("respondsToSelector:"), sel_registerName("passthroughMode")) &&
@@ -4042,14 +4073,17 @@ preview_path(void)
 	}
 }
 
-/* where the still image request stops, and what the device's state machine makes of it */
-static const char *const late_timeout = "_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:";
-static const char *const late_steps[] = { "_beginCapture", "_beginInitiatingCapture", "_beginPreparingCapture",
-	"_beginResolvingCapture", "_capturedAllFrames", "_attemptToCompleteRequest" };
-static const char *const late_substate =
-    "_stillImageCaptureInProgressSubstateForFrameStatisticsByPortType:primaryPortType:captureType:captureFlags:";
-static const char *const late_capture_now = "_captureStillImageNowWithSettings:assetBundle:";
-static const char *const late_update_state = "_updateStateUsingVideoSampleBuffer:fromCaptureStream:";
+/* where the still image request stops: the methods the runtime dump showed (v108) */
+enum { LATE_INT, LATE_VOID, LATE_PREPARE, LATE_CAPTURE3 };
+static const struct { const char *name; int kind; } late_extra[] = {
+	{ "initiateStillImageCaptureNowWithSettings:", LATE_INT },
+	{ "prepareStillImageCaptureNowWithSettings:", LATE_INT },
+	{ "captureStillImageNowWithSettings:", LATE_INT },
+	{ "captureStreamWillBeginStillImageCapture:", LATE_VOID },
+	{ "captureStreamDidCompleteStillImageCapture:", LATE_VOID },
+	{ "prepareToCaptureStillImageNowWithSettings:completionHandler:", LATE_PREPARE },
+	{ "captureStillImageNowWithSettings:captureSettings:assetBundle:", LATE_CAPTURE3 },
+};
 
 /* what the runtime has, when the scan finds nothing: the classes by name, and their methods of interest */
 static void
@@ -4095,37 +4129,26 @@ cmcapture_loaded(void)
 }
 
 /*
- * The methods whose class was not there at the first look: tried again as the camera's graph is
- * built, one walk of the class list for all of them and at most a few walks in all -- a walk for
- * every image, seven times a walk, held up the camera's start for seconds (v106).
+ * The still image methods found by their selectors, one walk of the class list for all of them,
+ * at most a few walks in all (a walk for every image held up the camera's start, v106).
  */
 static void
 late_hooks(void)
 {
-	static bool timeout_done, extras_done;
+	static bool done;
 	static unsigned scans;
-	Class found[10] = { Nil };
-	const char *names[10];
-	unsigned count = 0, at_steps, at_substate, at_capture, at_update, got;
+	static bool said[sizeof(late_extra) / sizeof(late_extra[0])];
+	Class found[sizeof(late_extra) / sizeof(late_extra[0])] = { Nil };
+	const char *names[sizeof(late_extra) / sizeof(late_extra[0])];
+	unsigned count = sizeof(late_extra) / sizeof(late_extra[0]), got, installed = 0;
 
-	if (original_timeout != NULL) {
-		timeout_done = true;
-	}
-	if ((timeout_done && extras_done && still_step_count >= 6) || !cmcapture_loaded() || scans >= 32) {
+	if (done || !cmcapture_loaded() || scans >= 32) {
 		return;
 	}
 	scans++;
-	names[count++] = late_timeout;
-	at_steps = count;
-	for (unsigned i = 0; i < sizeof(late_steps) / sizeof(late_steps[0]); i++) {
-		names[count++] = late_steps[i];
+	for (unsigned i = 0; i < count; i++) {
+		names[i] = late_extra[i].name;
 	}
-	at_substate = count;
-	names[count++] = late_substate;
-	at_capture = count;
-	names[count++] = late_capture_now;
-	at_update = count;
-	names[count++] = late_update_state;
 	got = classes_with_selectors(names, found, count);
 	if (scans == 1 || scans % 8 == 0) {
 		say("hakios: cameracaptured: late scan %u: %u of %u methods found\n", scans, got, count);
@@ -4133,65 +4156,69 @@ late_hooks(void)
 	if (scans == 1 || scans == 8 || scans == 16 || scans == 32) {
 		runtime_probe(scans);
 	}
+	for (unsigned i = 0; i < count; i++) {
+		Class cls = found[i];
+		Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(late_extra[i].name)) : NULL;
+		bool hooked = false;
 
-	if (!timeout_done && found[0] != Nil) {
-		Method m = class_getInstanceMethod(found[0], sel_registerName(late_timeout));
-
-		if (m != NULL) {
-			original_timeout = (timeout_fn)method_setImplementation(m, (IMP)graph_timeout);
-			timeout_done = true;
-			say("hakios: cameracaptured: %s -%s hooked, type %s\n", class_getName(found[0]), late_timeout,
+		if (m == NULL) {
+			continue;
+		}
+		switch (late_extra[i].kind) {
+		case LATE_INT: {
+			for (unsigned j = 0; j < int_step_count; j++) {
+				hooked = hooked || strcmp(int_steps[j].name, late_extra[i].name) == 0;
+			}
+			if (!hooked && int_step_count < 8 && types_are(m, "i@:@")) {
+				int_steps[int_step_count].name = sel_getName(method_getName(m));
+				int_steps[int_step_count].original = method_setImplementation(m, (IMP)int_step_hook);
+				int_step_count++;
+				hooked = true;
+			}
+			break;
+		}
+		case LATE_VOID: {
+			for (unsigned j = 0; j < still_step_count; j++) {
+				hooked = hooked || strcmp(still_steps[j].name, late_extra[i].name) == 0;
+			}
+			if (!hooked && still_step_count < 8 && types_are(m, "v@:@")) {
+				still_steps[still_step_count].name = sel_getName(method_getName(m));
+				still_steps[still_step_count].original = method_setImplementation(m, (IMP)still_step_hook);
+				still_step_count++;
+				hooked = true;
+			}
+			break;
+		}
+		case LATE_PREPARE:
+			hooked = original_prepare_still != NULL;
+			if (!hooked && types_are(m, "v@:@@")) {
+				original_prepare_still = (prepare_still_fn)method_setImplementation(m, (IMP)prepare_still_hook);
+				hooked = true;
+			}
+			break;
+		case LATE_CAPTURE3:
+			hooked = original_capture3 != NULL;
+			if (!hooked && types_are(m, "i@:@@@")) {
+				original_capture3 = (capture3_fn)method_setImplementation(m, (IMP)capture3_hook);
+				hooked = true;
+			}
+			break;
+		}
+		if (hooked) {
+			installed++;
+			if (!said[i]) {
+				said[i] = true;
+				say("hakios: cameracaptured: %s -%s hooked, type %s\n", class_getName(cls), late_extra[i].name,
+				    method_getTypeEncoding(m));
+			}
+		} else if (!said[i]) {
+			said[i] = true;
+			say("hakios: cameracaptured: %s -%s type %s, not hooked\n", class_getName(cls), late_extra[i].name,
 			    method_getTypeEncoding(m));
 		}
 	}
-	for (unsigned i = 0; i < sizeof(late_steps) / sizeof(late_steps[0]); i++) {
-		Class cls = found[at_steps + i];
-		Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(late_steps[i])) : NULL;
-		bool have = false;
-
-		for (unsigned j = 0; j < still_step_count; j++) {
-			have = have || strcmp(still_steps[j].name, late_steps[i]) == 0;
-		}
-		if (m != NULL && !have && still_step_count < 8 && types_are(m, "v@:")) {
-			still_steps[still_step_count].name = sel_getName(method_getName(m));
-			still_steps[still_step_count].original = method_setImplementation(m, (IMP)still_step_hook);
-			still_step_count++;
-			say("hakios: cameracaptured: %s -%s watched\n", class_getName(cls), late_steps[i]);
-		}
-	}
-	{
-		Class cls = found[at_substate];
-		Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(late_substate)) : NULL;
-
-		if (m != NULL && original_substate == NULL) {
-			original_substate = (substate_fn)method_setImplementation(m, (IMP)substate_hook);
-			say("hakios: cameracaptured: %s -%s hooked, type %s\n", class_getName(cls), late_substate,
-			    method_getTypeEncoding(m));
-		}
-	}
-	{
-		Class cls = found[at_capture];
-		Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(late_capture_now)) : NULL;
-
-		if (m != NULL && original_capture_now == NULL) {
-			original_capture_now = (capture_now_fn)method_setImplementation(m, (IMP)capture_now_hook);
-			say("hakios: cameracaptured: %s -%s hooked, type %s\n", class_getName(cls), late_capture_now,
-			    method_getTypeEncoding(m));
-		}
-	}
-	{
-		Class cls = found[at_update];
-		Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(late_update_state)) : NULL;
-
-		if (m != NULL && original_update_state == NULL) {
-			original_update_state = (update_state_fn)method_setImplementation(m, (IMP)update_state_hook);
-			say("hakios: cameracaptured: %s -%s hooked, type %s\n", class_getName(cls), late_update_state,
-			    method_getTypeEncoding(m));
-		}
-	}
-	if (timeout_done && original_substate != NULL && original_capture_now != NULL && original_update_state != NULL &&
-	    still_step_count >= 6) {
-		extras_done = true;
+	if (installed >= count) {
+		done = true;
 	}
 }
 
