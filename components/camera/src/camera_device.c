@@ -556,6 +556,7 @@ struct stream {
 	bool            worker_started; /* there is a worker to be joined */
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
+	bool            unlock_for_handler; /* the next deliver of a photograph runs its handler without the lock */
 	int             torch;
 	uint64_t        frames, stills_given;
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
@@ -1329,6 +1330,25 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			((pixel_buffer_handler)out->handler)(pb, pts);
 		}
 		pthread_mutex_unlock(lock);
+	} else if (s->unlock_for_handler) {
+		/*
+		 * The caller holds the stream's lock. The graph's handler is the one that goes on with the
+		 * photograph (and may set the stream's properties itself): it is run without the lock, and
+		 * the lock is taken again after it.
+		 */
+		void *handler = out->handler;
+
+		s->unlock_for_handler = false;
+		if (s->graph_running && handler != NULL) {
+			void *copy = _Block_copy(handler);
+
+			if (copy != NULL) {
+				pthread_mutex_unlock(&s->lock);
+				((pixel_buffer_handler)copy)(pb, pts);
+				_Block_release(copy);
+				pthread_mutex_lock(&s->lock);
+			}
+		}
 	} else {
 		((pixel_buffer_handler)out->handler)(pb, pts);
 	}
@@ -1842,6 +1862,7 @@ worker(void *context)
 			}
 			uint64_t d0 = mach_absolute_time();
 			if (still) {
+				s->unlock_for_handler = true;
 				/*
 				 * Made here, on the frames' thread: the graph waits for the buffer, and the photograph's own
 				 * queue never ran under the preview's load (v125: queued, never given). A dropped one is asked
