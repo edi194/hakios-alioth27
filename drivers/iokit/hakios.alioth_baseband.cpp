@@ -1652,6 +1652,11 @@ bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t
   } else if (v4 && l4 == 4u) {
     mdm_milestone("WDS 0x2d IPv4 without a mask: not installed");
   }
+  uint32_t ld1 = 0, ld2 = 0;
+  const uint8_t *d1 = cbd_find(sdu, n, 0x15, &ld1);
+  const uint8_t *d2 = cbd_find(sdu, n, 0x16, &ld2);
+  if (d1 && ld1 == 4u && d2 && ld2 == 4u)
+    mdm_milestone("WDS 0x2d DNS %u.%u.%u.%u %u.%u.%u.%u", d1[3], d1[2], d1[1], d1[0], d2[3], d2[2], d2[1], d2[0]);
   const uint8_t *mtu = cbd_find(sdu, n, 0x29, &lmtu);
   if (mtu && lmtu == 4u)
     mdm_milestone("WDS 0x2d mtu %u", cbd_rd32(mtu));
@@ -3023,6 +3028,26 @@ static errno_t bb_pdp_ifaddr_add(ifnet_t ifp, const uint8_t v6[17])
   ifra.ifra_lifetime.vltime = ifra.ifra_lifetime.pltime = 0xffffffffu;
   return in6_control(nullptr, SIOCAIFADDR_IN6, reinterpret_cast<caddr_t>(&ifra), reinterpret_cast<struct ifnet *>(ifp), kernproc);
 }
+#ifndef RTM_ADD
+#define RTM_ADD 0x1
+#define RTF_UP 0x1
+#define RTF_GATEWAY 0x2
+#define RTF_STATIC 0x800
+#endif
+struct rtentry;
+extern "C" int rtrequest(int, struct sockaddr *, struct sockaddr *, struct sockaddr *, int, struct rtentry **);
+/* The default route through the PDP's gateway; the connected route comes with the address. */
+static errno_t bb_pdp_add_default_route(ifnet_t ifp, const uint8_t gw[4])
+{
+  if (!ifp) return EINVAL;
+  struct sockaddr_in dst = {}, gate = {}, mask = {};
+  dst.sin_len = sizeof dst; dst.sin_family = AF_INET; dst.sin_addr.s_addr = INADDR_ANY;
+  gate.sin_len = sizeof gate; gate.sin_family = AF_INET; memcpy(&gate.sin_addr, gw, 4);
+  mask.sin_len = sizeof mask; mask.sin_family = AF_INET; mask.sin_addr.s_addr = INADDR_ANY;
+  const int error = rtrequest(RTM_ADD, reinterpret_cast<struct sockaddr *>(&dst), reinterpret_cast<struct sockaddr *>(&gate),
+                              reinterpret_cast<struct sockaddr *>(&mask), RTF_UP | RTF_GATEWAY | RTF_STATIC, nullptr);
+  return error == EEXIST ? 0 : (errno_t)error;
+}
 /* The IPv4 twin: the address, mask and broadcast from a 0x2d answer (already byte-reversed). */
 static errno_t bb_pdp_ifaddr_add_v4(ifnet_t ifp, const uint8_t v4[4], const uint8_t mask[4], const uint8_t gw[4])
 {
@@ -4140,6 +4165,20 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
       mdm_milestone("pdp pdp_ip%u owned families %u blocked %u", unit4, bb_pdp_ifaces[unit4].owned_families,
                     bb_pdp_ifaces[unit4].blocked);
       IOLockUnlock(bb_pdp_lock);
+      (void)ifnet_set_mtu(ifp, BB_PDP_MTU);
+      const errno_t rterr = bb_pdp_add_default_route(ifp, gw);
+      mdm_milestone("pdp pdp_ip%u mtu %u default route %u.%u.%u.%u errno %d", unit4, ifnet_mtu(ifp), gw[0], gw[1], gw[2], gw[3], rterr);
+      ifaddr_t *addrs = nullptr;
+      if (!ifnet_get_address_list_family(ifp, &addrs, AF_INET) && addrs) {
+        for (uint32_t k = 0; addrs[k]; k++) {
+          struct sockaddr_in sa = {};
+          if (!ifaddr_address(addrs[k], reinterpret_cast<struct sockaddr *>(&sa), sizeof sa) && sa.sin_family == AF_INET) {
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(&sa.sin_addr);
+            mdm_milestone("pdp_ip%u IPv4 ifaddr %u.%u.%u.%u", unit4, b[0], b[1], b[2], b[3]);
+          }
+        }
+        ifnet_free_address_list(addrs);
+      }
     }
   }
   IOLockLock(bb_lock);
