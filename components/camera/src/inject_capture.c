@@ -616,6 +616,51 @@ fourcc(unsigned code)
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 /* the preview's way out: the image queue sink takes the buffers the window server shows */
+/* and the session hears of the enqueue and of the first frame shown */
+typedef void (*enqueue_fn)(id, SEL, id, void *, BOOL);
+static enqueue_fn original_enqueue_attempt;
+
+static void
+enqueue_attempt(id self, SEL sel, id sink, void *sample, BOOL success)
+{
+	static unsigned told;
+
+	if (told++ < 10) {
+		say("hakios: cameracaptured: the image queue enqueue: success %d\n", (int)success);
+	}
+	original_enqueue_attempt(self, sel, sink, sample, success);
+}
+
+typedef void (*first_frame_fn)(id, SEL, id, long long);
+typedef void (*first_frame_config_fn)(id, SEL, id, long long, long long);
+static first_frame_fn original_first_frame;
+static first_frame_config_fn original_first_frame_config;
+
+static void
+first_frame(id self, SEL sel, id sink, long long host_time)
+{
+	say("hakios: cameracaptured: the image queue's first frame displayed at %lld\n", host_time);
+	original_first_frame(self, sel, sink, host_time);
+}
+
+static void
+first_frame_config(id self, SEL sel, id sink, long long host_time, long long started)
+{
+	say("hakios: cameracaptured: the image queue's first frame for the configuration displayed at %lld (started %lld)\n",
+	    host_time, started);
+	original_first_frame_config(self, sel, sink, host_time, started);
+}
+
+typedef void (*first_frame_timeout_fn)(id, SEL, id, BOOL);
+static first_frame_timeout_fn original_first_frame_timeout;
+
+static void
+first_frame_timeout(id self, SEL sel, id sink, BOOL timed_out)
+{
+	say("hakios: cameracaptured: the image queue's first frame: timed out %d\n", (int)timed_out);
+	original_first_frame_timeout(self, sel, sink, timed_out);
+}
+
 static void (*original_sink_prepare)(id, SEL);
 static void (*original_sink_make_live)(id, SEL);
 static void (*original_sink_frame_sender)(id, SEL);
@@ -3516,6 +3561,30 @@ camera_init(void)
 		} else {
 			say("hakios: cameracaptured: no BWVideoFormat +formatByResolvingRequirements:printErrors: of a known type (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+	}
+	{
+		IMP was;
+
+		if (replace("BWFigCaptureSession", "imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess:",
+		    "v@:^{}@B", (IMP)enqueue_attempt, &was)) {
+			original_enqueue_attempt = (enqueue_fn)was;
+			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess: hooked\n");
+		}
+		if (replace("BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrame:atHostTime:", "v@:@q",
+		    (IMP)first_frame, &was)) {
+			original_first_frame = (first_frame_fn)was;
+			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNodeDidDisplayFirstFrame:atHostTime: hooked\n");
+		}
+		if (replace("BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrameForCurrentConfiguration:atHostTime:withPreviewStartedTime:",
+		    "v@:@qq", (IMP)first_frame_config, &was)) {
+			original_first_frame_config = (first_frame_config_fn)was;
+			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNodeDidDisplayFirstFrameForCurrentConfiguration:atHostTime:withPreviewStartedTime: hooked\n");
+		}
+		if (replace("BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrame:timedOut:", "v@:@B",
+		    (IMP)first_frame_timeout, &was)) {
+			original_first_frame_timeout = (first_frame_timeout_fn)was;
+			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNodeDidDisplayFirstFrame:timedOut: hooked\n");
 		}
 	}
 	{
