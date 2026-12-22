@@ -426,6 +426,16 @@ layer_notification(id self, SEL sel, id name, id payload)
 	original_layer_notification(self, sel, name, payload);
 }
 
+/* the photograph asked for */
+static void (*original_capture_photo)(id, SEL, id, id);
+
+static void
+capture_photo(id self, SEL sel, id settings, id delegate)
+{
+	say("hakios: Camera: -capturePhotoWithSettings: %s delegate %s\n", desc_of(settings), desc_of(delegate));
+	original_capture_photo(self, sel, settings, delegate);
+}
+
 static id (*original_preview_add_connection)(id, SEL, id, id *);
 
 static id
@@ -629,6 +639,18 @@ hook_layout(void)
 		if (m != NULL && types_are(m, "v@:@")) {
 			original_set_session = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)set_session);
 			say("hakios: Camera: AVCaptureVideoPreviewLayer -setSession: hooked\n");
+		}
+	}
+	{
+		Class c = objc_getClass("AVCapturePhotoOutput");
+		Method m = c != Nil ? class_getInstanceMethod(c, sel_registerName("capturePhotoWithSettings:delegate:")) : NULL;
+
+		if (m != NULL && types_are(m, "v@:@@")) {
+			original_capture_photo = (void (*)(id, SEL, id, id))method_setImplementation(m, (IMP)capture_photo);
+			say("hakios: Camera: AVCapturePhotoOutput -capturePhotoWithSettings:delegate: hooked\n");
+		} else {
+			say("hakios: Camera: no AVCapturePhotoOutput -capturePhotoWithSettings:delegate: of type v@:@@ (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 	}
 	{

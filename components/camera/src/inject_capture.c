@@ -635,6 +635,28 @@ fourcc(unsigned code)
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 /* the preview's way out: the image queue sink takes the buffers the window server shows */
+/* the photograph's last node: the sink is given the still image buffers */
+typedef void (*still_render_fn)(id, SEL, void *, id);
+static still_render_fn original_still_render;
+
+static void
+still_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	static unsigned told;
+
+	if (sample_buffer != NULL && told < 5) {
+		id image = (id)CMSampleBufferGetImageBuffer((CMSampleBufferRef)sample_buffer);
+
+		told++;
+		say("hakios: cameracaptured: the still image sink is given %zux%zu %s, input %s\n",
+		    image != NULL ? CVPixelBufferGetWidth((CVPixelBufferRef)image) : 0,
+		    image != NULL ? CVPixelBufferGetHeight((CVPixelBufferRef)image) : 0,
+		    image != NULL ? fourcc(CVPixelBufferGetPixelFormatType((CVPixelBufferRef)image)) : "no image",
+		    object_text(input));
+	}
+	original_still_render(self, sel, sample_buffer, input);
+}
+
 /* and the session hears of the enqueue and of the first frame shown */
 typedef void (*enqueue_fn)(id, SEL, id, void *, BOOL);
 static enqueue_fn original_enqueue_attempt;
@@ -3593,6 +3615,13 @@ camera_init(void)
 	{
 		IMP was;
 
+		if (replace_any("BWStillImageSampleBufferSinkNode", "renderSampleBuffer:forInput:", (IMP)still_render, &was)) {
+			original_still_render = (still_render_fn)was;
+		}
+	}
+	{
+		IMP was;
+
 		if (replace_any("BWFigCaptureSession", "imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess:",
 		    (IMP)enqueue_attempt, &was)) {
 			original_enqueue_attempt = (enqueue_fn)was;
@@ -3907,6 +3936,19 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id conf
 		return;
 	}
 	{
+		static id wired_graph;
+
+		if (wired_graph == graph) {
+			say("hakios: cameracaptured:   the graph %s is wired already\n", object_text(graph));
+			return;
+		}
+		if (attribute_of(input, "connection") != NULL) {
+			say("hakios: cameracaptured:   the input %s has a connection already\n", object_text(input));
+			return;
+		}
+		wired_graph = graph;
+	}
+	{
 		id error = NULL;
 
 		added = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(graph, sel_registerName("addNode:error:"), sink, &error);
@@ -3942,6 +3984,17 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id conf
 					}
 				}
 			}
+			{
+				id source_format = attribute_of(source_preview, "format");
+
+				/* (the buffers are this size: the queue was made 1170x2532, the layer's layout, and the
+				 * picture showed small inside it) */
+				if (source_format != NULL) {
+					width = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("width"));
+					height = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("height"));
+				}
+				say("hakios: cameracaptured: the source preview's frame is %ldx%ld\n", width, height);
+			}
 			if (connection != NULL) {
 				typedef struct { long first, second; } pair;
 				pair transform = { 0, 0 };
@@ -3950,7 +4003,8 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id conf
 				    sel_registerName("transform"))) {
 					transform = ((pair (*)(id, SEL))objc_msgSend)(connection, sel_registerName("transform"));
 				}
-				if ((transform.second & 0xffffffff) != 0 && (unsigned long long)transform.second >> 32 != 0) {
+				if (width == 0 && height == 0 && (transform.second & 0xffffffff) != 0 &&
+				    (unsigned long long)transform.second >> 32 != 0) {
 					width = (long)(transform.second & 0xffffffff);
 					height = (long)((unsigned long long)transform.second >> 32);
 				}
