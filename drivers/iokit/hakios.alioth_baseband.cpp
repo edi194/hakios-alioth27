@@ -1668,7 +1668,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
            bb_wds_start_insert || bb_wds_start_apn[0] || bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
         const uint32_t end = 7u + cbd_rd16(sdu + 5);
         uint32_t w = 7;
-        bool family_seen = false;
+        bool family_seen = false, kept31 = false, kept19 = false, kept14 = false;
 
         bb_wds_last_apn = 0;
 
@@ -1684,6 +1684,9 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
             memcpy(bb_wds_start_req + w, sdu + at, 3u + l);
             if (ty == 0x31u && l == 1u && bb_wds_start_profile) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_profile;
             if (ty == 0x19u && l == 1u && bb_wds_start_family) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_family;
+            kept31 |= ty == 0x31u;
+            kept19 |= ty == 0x19u;
+            kept14 |= ty == 0x14u;
             w += 3u + l;
           }
           at += 3u + l;
@@ -1717,8 +1720,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         bb_wds_start_req[6] = (uint8_t)((w - 7u) >> 8);
         sdu = bb_wds_start_req;
         n = w;
-        mdm_milestone("WDS 0x20 rewritten: %u bytes, profile %u, family %u, strip %u, prepared %u bind_err %d setfam_err %d", w - 7u,
-          bb_wds_start_profile, bb_wds_start_family, bb_wds_start_strip ? 1u : 0u,
+        mdm_milestone("WDS 0x20 rewritten: %u bytes, 31 %u 19 %u 14 %u, strip %u, prepared %u bind_err %d setfam_err %d", w - 7u,
+          kept31 ? 1u : 0u, kept19 ? 1u : 0u, (kept14 || bb_wds_last_apn) ? 1u : 0u, bb_wds_start_strip ? 1u : 0u,
           slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u, bb_wds_bind_err, bb_wds_setfam_err);
       }
     }
