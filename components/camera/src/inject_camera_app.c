@@ -867,6 +867,14 @@ photo_processed(id self, SEL sel, id output, id photo, id error)
 {
 	(void)self; (void)sel; (void)output;
 	say("hakios: Camera: camtest: photograph processed %s, error %s\n", desc_of(photo), desc_of(error));
+	if (photo != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(photo, sel_registerName("respondsToSelector:"),
+	    sel_registerName("fileDataRepresentation"))) {
+		id data = ((id (*)(id, SEL))objc_msgSend)(photo, sel_registerName("fileDataRepresentation"));
+		unsigned long length = data != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(data, sel_registerName("length")) : 0;
+
+		say("hakios: Camera: camtest: the photograph's data %s, %lu bytes\n",
+		    data != NULL ? object_getClassName(data) : "nil", length);
+	}
 }
 
 static void
@@ -1065,7 +1073,10 @@ camtest_schedule(void)
 	 */
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
-	if (boot_arg("camnofront=1")) {
+	if (boot_arg("camfront=1")) {
+		say("hakios: Camera: camtest: the front camera switch is asked for (camfront=1)\n");
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
+	} else if (boot_arg("camnofront=1")) {
 		say("hakios: Camera: camtest: the front camera switch is left out (camnofront=1)\n");
 	} else {
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);

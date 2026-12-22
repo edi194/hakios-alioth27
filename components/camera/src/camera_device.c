@@ -559,6 +559,7 @@ struct stream {
 	bool            unlock_for_handler; /* the next deliver of a photograph runs its handler without the lock */
 	int             torch;
 	uint64_t        frames, stills_given;
+	CVPixelBufferRef still_kept;           /* the last photograph's buffer, kept until the next or the stop */
 	uint32_t        stills_pending;         /* photographs on their own queue, not made yet (still_queue) */
 };
 
@@ -899,6 +900,20 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				}
 				let_go(out);
 				out->config = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? CFRetain(values[i]) : NULL;
+				if (out->config != NULL) {
+					CFNumberRef w = CFDictionaryGetValue(out->config, CFSTR("Width"));
+					CFNumberRef h = CFDictionaryGetValue(out->config, CFSTR("Height"));
+					CFNumberRef pf = CFDictionaryGetValue(out->config, CFSTR("PixelFormat"));
+					CFTypeRef pool = CFDictionaryGetValue(out->config, CFSTR("BufferPool"));
+					long long ww = 0, hh = 0, pp = 0;
+
+					if (w != NULL) CFNumberGetValue(w, kCFNumberSInt64Type, &ww);
+					if (h != NULL) CFNumberGetValue(h, kCFNumberSInt64Type, &hh);
+					if (pf != NULL) CFNumberGetValue(pf, kCFNumberSInt64Type, &pp);
+					say("stream: output %s configuration %lldx%lld %c%c%c%c pool %s", output_names[k], ww, hh,
+					    (unsigned)pp >> 24, (unsigned)pp >> 16 & 255, (unsigned)pp >> 8 & 255, (unsigned)pp & 255,
+					    pool != NULL ? "set" : "none");
+				}
 			} else if (enabled) {
 				int64_t on = 1;
 
@@ -1369,13 +1384,14 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		/*
 		 * The photograph's buffer is kept after the handler: the still image pipeline goes on
 		 * with it (the encoder, the sink) after the block returns, and a released buffer goes
-		 * back to the pool and is written over. One kept per photograph (a leak, for the test).
+		 * back to the pool and is written over. The one before it is let go here.
 		 */
-		static unsigned kept;
-
-		if (kept++ < 4) {
-			say("StillImage: the buffer %p kept after the handler", pb);
+		if (s->still_kept != NULL) {
+			say("StillImage: the buffer %p released (the next photograph)", s->still_kept);
+			CVPixelBufferRelease(s->still_kept);
 		}
+		s->still_kept = pb;
+		say("StillImage: the buffer %p kept after the handler", pb);
 	}
 	if (out->delivered++ == 0) {
 		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
@@ -2103,6 +2119,11 @@ stream_stop_locked(CMBaseObjectRef o)
 		usleep(1000);
 	}
 	pthread_mutex_lock(&s->lock);
+	if (s->still_kept != NULL) {
+		say("StillImage: the buffer %p released at the stop", s->still_kept);
+		CVPixelBufferRelease(s->still_kept);
+		s->still_kept = NULL;
+	}
 	for (int i = 0; i < OUTPUTS; i++) {
 		let_go(&s->out[i]);
 	}
