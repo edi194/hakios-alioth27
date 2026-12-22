@@ -3083,8 +3083,6 @@ sensor_table(const char *name)
 		say("camera: the tables have no \"%s\"\n", name);
 		return false;
 	}
-	unsigned unacknowledged = 0;
-
 	for (uint32_t i = 0; i < count; i++) {
 		uint8_t out[4];
 		unsigned n = 0;
@@ -3103,18 +3101,27 @@ sensor_table(const char *name)
 			out[n++] = (uint8_t)(e[i].data >> 8);
 		}
 		out[n++] = (uint8_t)e[i].data;
-		if (broken || !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
-			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
-			/*
-			 * The vendor's init table has registers this variant of the sensor does not answer
-			 * (the front S5K3T2's 0x6f12 <- 0x646): a few of them are gone on past, and the
-			 * table goes on. Anything else (a bus that is broken, too many) is given up as before.
-			 */
-			if (strcmp(name, "init") != 0 || ++unacknowledged > 8) {
-				give_up("a sensor write nobody acknowledged");
-				return false;
-			}
-			say("camera: the \"%s\" goes on past it (%u unacknowledged)\n", name, unacknowledged);
+		bool wrote = !broken && i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0);
+		unsigned retries = 0;
+
+		/*
+		 * The init table is the sensor's firmware, a mailbox word by word (0x6f12 <- ...): a NACK
+		 * there is the mailbox not ready, and skipping the word leaves the firmware incomplete
+		 * (no CSI packets at all, v139). The write is tried again, and only a mailbox that never
+		 * takes it is given up.
+		 */
+		while (!wrote && !broken && retries < 200) {
+			spin_us(100);
+			retries++;
+			wrote = i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0);
+		}
+		if (!wrote) {
+			say("camera: \"%s\" %u: %#x <- %#x not acknowledged (%u retries)\n", name, i, e[i].address, e[i].data, retries);
+			give_up("a sensor write nobody acknowledged");
+			return false;
+		}
+		if (retries != 0) {
+			say("camera: \"%s\" %u: %#x <- %#x after %u retries\n", name, i, e[i].address, e[i].data, retries);
 		}
 		if (e[i].delay_us != 0) {
 			spin_us(e[i].delay_us > 100000 ? 100000 : e[i].delay_us);
