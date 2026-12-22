@@ -911,9 +911,10 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
 				if (out->handler != NULL) {
-					CFRelease(out->handler);
+					_Block_release(out->handler);
 				}
-				out->handler = h != NULL ? (void *)CFRetain(h) : NULL;
+				/* (a block of the graph's may be a stack block: CFRetain would not keep it) */
+				out->handler = h != NULL ? (void *)_Block_copy(h) : NULL;
 				say("stream: output %s handler %s", output_names[k], out->handler != NULL ? "set" : "none");
 			}
 		}
@@ -1967,6 +1968,9 @@ static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
  * never joined, reading frames into a stream freed under it) or join one twice. The workers never take it: a stop
  * waits for its worker with it held. Also all_streams[] is changed only under it.
  */
+extern void *_Block_copy(const void *);
+extern void _Block_release(const void *);
+
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
 static void stream_stop_locked(CMBaseObjectRef o);
 
@@ -2183,7 +2187,7 @@ stream_finalize(CMBaseObjectRef o)
 			CFRelease(s->out[i].config);
 		}
 		if (s->out[i].handler) {
-			CFRelease(s->out[i].handler);
+			_Block_release(s->out[i].handler);
 		}
 	}
 	if (s->formats) {
