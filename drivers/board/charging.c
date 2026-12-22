@@ -240,12 +240,18 @@ static bool
 smb5_write(struct smb5_part *p, uint8_t reg, uint8_t value)
 {
 	const char *problem;
+	vm_offset_t channel;
 
 	if (p == NULL || p->channel < 0) {
 		return false;
 	}
+	/*
+	 * The write channel's registers are mapped BEFORE the bus's spin lock is taken: ml_io_map() takes a
+	 * lock that can sleep, and a lock taken with preemption disabled panics (it did, on 22 December).
+	 */
+	channel = hakios_spmi_map_write(&arb, (uint32_t)p->channel);
 	hakios_spmi_lock();
-	problem = hakios_spmi_write(hakios_spmi_map_write(&arb, (uint32_t)p->channel), reg, value);
+	problem = hakios_spmi_write(channel, reg, value);
 	hakios_spmi_unlock();
 	if (problem != NULL) {
 		say("charging: SMB5 %s 0x%02x <- 0x%02x: NOT WRITTEN: %s\n", p->name, reg, value, problem);
