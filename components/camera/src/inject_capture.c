@@ -4128,35 +4128,50 @@ readable(uintptr_t at)
 
 /*
  * A description only when the pointer is surely an object's: its page is readable, and so is
- * the page of the word its isa would be. Anything else is the address in hex -- the timeout's
- * arguments are not all objects (v112: the last one was 1, and description on it took far 1).
+ * the page of the word its isa would be. Data pointers may be signed, so the pointer is tried
+ * as it is and stripped with the data keys. Anything else is the address in hex -- the timeout's
+ * arguments are not all objects (v112: one was 1, and description on it took far 1).
  */
 static const char *
 safe_object_text(void *pointer)
 {
-	static char buffers[4][32];
+	static char buffers[4][64];
 	static unsigned n;
 	char *hex = buffers[n++ % 4];
 	uintptr_t at = (uintptr_t)pointer;
+	uintptr_t tries[3] = { at, (uintptr_t)ptrauth_strip(pointer, ptrauth_key_asda),
+		(uintptr_t)ptrauth_strip(pointer, ptrauth_key_asia) };
 
-	if (at >= 0x100000000ULL && readable(at) && readable(*(uintptr_t *)at)) {
-		return object_text((id)pointer);
+	for (unsigned i = 0; i < 3; i++) {
+		uintptr_t tried = tries[i];
+
+		if (tried >= 0x100000000ULL && readable(tried) && readable(*(uintptr_t *)tried)) {
+			return object_text((id)tried);
+		}
 	}
-	snprintf(hex, 32, "%#lx", (unsigned long)at);
+	snprintf(hex, 64, "%#lx (page %s, isa page %s)", (unsigned long)at, readable(at) ? "readable" : "not",
+	    at >= 0x100000000ULL && readable(at) ? (readable(*(uintptr_t *)at) ? "readable" : "not") : "not asked");
 	return hex;
 }
 
 static void
-timeout_entry(id self, SEL sel, id description, id brief_reason, id offending_nodes)
+timeout_entry(id self, SEL sel, id description, id arg3, id arg4)
 {
 	uintptr_t from = (uintptr_t)__builtin_return_address(0);
+	void *frames[16];
+	int frame_count;
 
 	/* the raw registers first: nothing is read through them before this line */
-	say("hakios: cameracaptured: TIMEOUT ENTRY: self %lx sel %lx description %lx brief reason %lx offending %lx from %lx\n",
-	    (unsigned long)self, (unsigned long)sel, (unsigned long)description, (unsigned long)brief_reason,
-	    (unsigned long)offending_nodes, (unsigned long)from);
-	say("hakios: cameracaptured:   as text: description %s, brief reason %s, offending %s\n",
-	    safe_object_text(description), safe_object_text(brief_reason), safe_object_text(offending_nodes));
+	say("hakios: cameracaptured: TIMEOUT ENTRY: self %lx sel %lx description %lx arg3 %lx arg4 %lx from %lx\n",
+	    (unsigned long)self, (unsigned long)sel, (unsigned long)description, (unsigned long)arg3, (unsigned long)arg4,
+	    (unsigned long)from);
+	say("hakios: cameracaptured:   description %s\n", safe_object_text(description));
+	say("hakios: cameracaptured:   arg3 %s\n", safe_object_text(arg3));
+	frame_count = backtrace(frames, 16);
+	say("hakios: cameracaptured:   backtrace (%d):\n", frame_count);
+	for (int i = 0; i < frame_count; i++) {
+		say("hakios: cameracaptured:     %d %lx\n", i, (unsigned long)(uintptr_t)frames[i]);
+	}
 }
 
 static uint32_t
@@ -4246,10 +4261,17 @@ graph_stop(id self, SEL sel, id *error)
 	return made;
 }
 
+static bool
+answers(id object, const char *name)
+{
+	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), sel_registerName(name));
+}
+
 static void
 dump_graph_nodes(id graph)
 {
 	static const char *const lists[] = { "_sourceNodes", "_sinkNodes" };
+	id dot = answers(graph, "dotString") ? ((id (*)(id, SEL))objc_msgSend)(graph, sel_registerName("dotString")) : NULL;
 
 	for (unsigned i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
 		id array = attribute_of(graph, lists[i]);
@@ -4259,8 +4281,14 @@ dump_graph_nodes(id graph)
 		for (long j = 0; j < count && j < 20; j++) {
 			id node = ((id (*)(id, SEL, long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), j);
 
-			say("hakios: cameracaptured:   %s %s\n", object_getClassName(node), object_text(attribute_of(node, "name")));
+			say("hakios: cameracaptured:   %s %s: live %d, prepared %d, configuration %lld\n", object_getClassName(node),
+			    object_text(attribute_of(node, "name")), answers(node, "isLive") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isLive")) : -1,
+			    answers(node, "isPrepared") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isPrepared")) : -1,
+			    answers(node, "configurationID") ? (long long)((long long (*)(id, SEL))objc_msgSend)(node, sel_registerName("configurationID")) : -1LL);
 		}
+	}
+	if (dot != NULL) {
+		say("hakios: cameracaptured: graph dotString: %.900s\n", object_text(dot));
 	}
 }
 
