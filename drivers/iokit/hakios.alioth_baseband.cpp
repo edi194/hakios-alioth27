@@ -1321,6 +1321,37 @@ static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
   BB_LOG("WDS msg %u 0x%x len %u tlvs=[%s]\n", sdu[0], msg, n, desc);
 }
 
+/* Survey only: Get Profile List (0x2a), Get Profile Settings (0x2b) and Get Bind
+ * Subscription (0xb0) are logged, requests and answers, and nothing is changed. A 0x2b
+ * answer can be ~750 bytes, so only TLV types and lengths are printed (short values too);
+ * the frame buffer is 64 KB, the message is never copied. */
+static void bb_wds_survey(uint32_t cid, const uint8_t *sdu, uint32_t n)
+{
+  if (!cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
+  const uint32_t msg = cbd_rd16(sdu + 3);
+  if (msg != 0x002au && msg != 0x002bu && msg != 0x00b0u) return;
+  static uint32_t said;
+  if (said++ >= 24) return;
+  char desc[192];
+  uint32_t used = 0, end = 7u + cbd_rd16(sdu + 5);
+  desc[0] = 0;
+  for (uint32_t at = 7u; at + 3u <= end && used + 16u < sizeof desc;) {
+    const uint32_t t = sdu[at], l = cbd_rd16(sdu + at + 1);
+    if (at + 3u + l > end) break;
+    const uint8_t *v = sdu + at + 3u;
+    if (l > 0u && l <= 4u) {
+      used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x=", used ? " " : "", t);
+      for (uint32_t k = 0; k < l && used + 3u < sizeof desc; k++)
+        used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%02x", v[k]);
+    } else {
+      used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x:%u", used ? " " : "", t, l);
+    }
+    at += 3u + l;
+  }
+  BB_LOG("WDS survey %s 0x%x txn %u cid %u len %u err 0x%x tlvs=[%s]\n", sdu[0] == 0u ? "req" : "rsp", msg,
+         cbd_rd16(sdu + 1), cid, n, sdu[0] == 2u ? cbd_error(sdu, n) : 0u, desc);
+}
+
 // The X55's WDS indications, header and TLV types only (0x8c Extended IP Config arrives right after a Stop).
 static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
 {
@@ -1374,6 +1405,20 @@ bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
   req[5] = (uint8_t)(w - 7u); req[6] = 0;
   if (bb_queue_tx(local_port, node, port, req, w))
     mdm_milestone("WDS bind mux 1 sent (0x%x)", txn);
+  else
+    sent = false;
+  /* Bind Subscription 1 (primary, the SIM1 line) after the mux bind: the X55's EFS data
+   * subscription can still name the inactive second SIM, and CommCenter's Start then ends
+   * with CM_ACL_FAILURE. Get Bind Subscription (0x00b0) is logged by the survey to confirm 1. */
+  const uint16_t subtxn = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)subtxn; req[2] = (uint8_t)(subtxn >> 8);
+  req[3] = 0xaf; req[4] = 0x00;
+  w = 7;
+  req[w++] = 0x01; req[w++] = 4; req[w++] = 0; req[w++] = 1; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w))
+    mdm_milestone("WDS bind subscription 1 sent (0x%x)", subtxn);
   else
     sent = false;
   memset(req, 0, sizeof req);
@@ -1590,6 +1635,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       }
     }
     if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, n);
+    if (r.service == CBD_SVC_WDS) bb_wds_survey(r.cid, sdu, n);
     if (r.service == BB_SVC_WDA) bb_wda_request(sdu, n);
     bb_sim_request(r, sdu);
     // A bind naming only a mux (v23: WDS 0xa2 and QOS 0x2b, answered QMI_ERR_INVALID_ARG 0x30) gets the X55's data port.
@@ -3541,7 +3587,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
   if (r.kind == CBQ_TO_HOST && r.channel < CBQ_CHANNELS && sdu[0] == CBQ_QMI_RESPONSE) {
     struct ubp_entry e;
     const uint32_t txn = cbd_rd16(sdu + 1), message = cbd_rd16(sdu + 3);
-    if (r.service == CBD_SVC_WDS && message == 0x00afu && txn == 0xfeafu) {
+    if (r.service == CBD_SVC_WDS && message == 0x00afu && (txn & 0xff00u) == 0xfe00u) {
       static uint32_t bound_logs;
       if (bound_logs++ < 24)
         BB_LOG("WDS auto bind sub %u port 0x%x cid %u err 0x%x\n", bb_last_host_sub, dst_port, r.cid,
@@ -3588,6 +3634,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     if (r.service == CBD_SVC_WDS) {
       bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
       if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
+      bb_wds_survey(r.cid, sdu, size);        // 0x2a/0x2b profile survey, 0xb0 bind subscription
       bb_wds_tlv_log(r.service, sdu, size);   // the answer's TLVs too (error, call end reason)
       if (sdu[0] == CBQ_QMI_RESPONSE && cbd_sdu_ok(sdu, size)) {
         const uint32_t m = cbd_rd16(sdu + 3), e = cbd_error(sdu, size);
