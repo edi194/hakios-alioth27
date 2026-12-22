@@ -1379,7 +1379,7 @@ bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
   req[w++] = 0x01; req[w++] = 1; req[w++] = 0; req[w++] = (uint8_t)bb_wds_setfam_value;
   req[5] = (uint8_t)(w - 7u); req[6] = 0;
   if (bb_queue_tx(local_port, node, port, req, w))
-    mdm_milestone("WDS set IP family 4 sent (0x%x)", bb_wds_prep_txn);
+    mdm_milestone("WDS set IP family %u sent (0x%x)", bb_wds_setfam_value, bb_wds_prep_txn);
   else
     sent = false;
   bb_wds_prep_txn++;
