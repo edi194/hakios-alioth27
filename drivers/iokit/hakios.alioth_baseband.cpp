@@ -1323,6 +1323,8 @@ static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network with
 static bool bb_wds_prepare_on;
 static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS];
 static uint16_t bb_wds_prep_txn = 0xfe01;
+static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;   // the X55's error to 0x00a2 / 0x004d (kept, not in the ring)
+static uint32_t bb_wds_prep_ok;
 
 static bool
 bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
@@ -1685,9 +1687,9 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         bb_wds_start_req[6] = (uint8_t)((w - 7u) >> 8);
         sdu = bb_wds_start_req;
         n = w;
-        mdm_milestone("WDS 0x20 rewritten: %u bytes, profile %u, family %u, strip %u, prepared %u", w - 7u,
+        mdm_milestone("WDS 0x20 rewritten: %u bytes, profile %u, family %u, strip %u, prepared %u bind_err %d setfam_err %d", w - 7u,
           bb_wds_start_profile, bb_wds_start_family, bb_wds_start_strip ? 1u : 0u,
-          slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u);
+          slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u, bb_wds_bind_err, bb_wds_setfam_err);
       }
     }
     // A Stop Network is being processed by the X55: its Apple-private status notifications (0x55xx) are
@@ -3517,6 +3519,11 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
       bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
       if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
       bb_wds_tlv_log(r.service, sdu, size);   // the answer's TLVs too (error, call end reason)
+      if (sdu[0] == CBQ_QMI_RESPONSE && cbd_sdu_ok(sdu, size)) {
+        const uint32_t m = cbd_rd16(sdu + 3), e = cbd_error(sdu, size);
+        if (m == 0x00a2u) bb_wds_bind_err = (int32_t)e;
+        if (m == 0x004du) bb_wds_setfam_err = (int32_t)e;
+      }
     }
     if (r.service == BB_SVC_WDA) {
       bb_wda_answer(sdu, size);
