@@ -58,6 +58,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -85,6 +86,7 @@ static unsigned (*original_sink_slot)(id, SEL);
 static id wired_preview_pipeline;
 static bool wired_remote_preview;      /* the client's preview is remote: the payload has no ImageQueue */
 static void try_timeout_hooks(id graph);
+static uint64_t now_ms(void);
 static id wired_capture_session;       /* the FigCaptureSession under the BWFigCaptureSession */
 
 /* a CMCapture string by name (its data symbol holds the CFString) */
@@ -4102,6 +4104,17 @@ graph_wait_hook(id self, SEL sel)
 
 static bool timeout_hooked, attr_hooked, wait_hooked;
 
+/* the session's still image coordinator preparing a photograph: the first step of the request */
+typedef void (*will_prepare_fn)(id, SEL, id, id, BOOL);
+static will_prepare_fn original_will_prepare;
+static void
+will_prepare_hook(id self, SEL sel, id coordinator, id settings, BOOL client_initiated)
+{
+	say("hakios: cameracaptured: still image: -stillImageCoordinator:willPrepareStillImageCaptureWithSettings: coordinator %s, settings %s, client initiated %d\n",
+	    object_text(coordinator), object_text(settings), (int)client_initiated);
+	original_will_prepare(self, sel, coordinator, settings, client_initiated);
+}
+
 /*
  * The timeout method is not in BWGraph's method list, so it is hooked where it is: its entry,
  * after the null-self guard, is three instructions (pacibsp, the frame, a pair saved). They are
@@ -4167,6 +4180,39 @@ timeout_entry(id self, SEL sel, id description, id arg3, id arg4)
 	    (unsigned long)from);
 	say("hakios: cameracaptured:   description %s\n", safe_object_text(description));
 	say("hakios: cameracaptured:   arg3 %s\n", safe_object_text(arg3));
+	if (readable((uintptr_t)arg3) && readable((uintptr_t)arg3 + 56)) {
+		const uint64_t *words = (const uint64_t *)arg3;
+
+		say("hakios: cameracaptured:   arg3's 64 bytes: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
+		    (unsigned long long)words[0], (unsigned long long)words[1], (unsigned long long)words[2],
+		    (unsigned long long)words[3], (unsigned long long)words[4], (unsigned long long)words[5],
+		    (unsigned long long)words[6], (unsigned long long)words[7]);
+	}
+	{
+		static bool tried;
+		uintptr_t slide = cache_slide();
+
+		if (!tried && slide != 0 && self != NULL) {
+			typedef id (*collect_fn)(id, SEL, BOOL);
+			collect_fn collect = (collect_fn)(slide + 0x1b109db98UL);
+			id nodes = collect(self, sel_registerName("_collectOffendingNodesAfterGraphTimeoutWithStopping:"), YES);
+
+			tried = true;
+			say("hakios: cameracaptured:   collected %s\n", safe_object_text(nodes));
+			if (nodes != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(nodes, sel_registerName("respondsToSelector:"),
+			    sel_registerName("count"))) {
+				long count = ((long (*)(id, SEL))objc_msgSend)(nodes, sel_registerName("count"));
+
+				say("hakios: cameracaptured:   collected count %ld\n", count);
+				for (long j = 0; j < count && j < 10; j++) {
+					id node = ((id (*)(id, SEL, long))objc_msgSend)(nodes, sel_registerName("objectAtIndex:"), j);
+
+					say("hakios: cameracaptured:     %ld %s %s\n", j, object_getClassName(node),
+					    object_text(attribute_of(node, "name")));
+				}
+			}
+		}
+	}
 	frame_count = backtrace(frames, 16);
 	say("hakios: cameracaptured:   backtrace (%d):\n", frame_count);
 	for (int i = 0; i < frame_count; i++) {
@@ -4267,6 +4313,52 @@ answers(id object, const char *name)
 	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), sel_registerName(name));
 }
 
+/* the node's own ivars whose names tell a state, read by their type (objects by object_getIvar) */
+static void
+dump_node_ivars(id node, const char *label)
+{
+	Class cls = object_getClass(node);
+	unsigned count = 0;
+	Ivar *ivars = class_copyIvarList(cls, &count);
+	unsigned said = 0;
+
+	say("hakios: cameracaptured:   %s ivars (%u):\n", label, count);
+	for (unsigned i = 0; i < count && said < 24; i++) {
+		const char *name = ivar_getName(ivars[i]);
+		const char *type = ivar_getTypeEncoding(ivars[i]);
+		ptrdiff_t off = ivar_getOffset(ivars[i]);
+
+		if (name == NULL || type == NULL ||
+		    (strstr(name, "ive") == NULL && strstr(name, "repared") == NULL && strstr(name, "onfig") == NULL &&
+		    strstr(name, "tate") == NULL && strstr(name, "tart") == NULL && strstr(name, "equest") == NULL)) {
+			continue;
+		}
+		said++;
+		if (type[0] == '@') {
+			id value = object_getIvar(node, ivars[i]);
+
+			say("hakios: cameracaptured:     %s %s = %s %s\n", name, type,
+			    value != NULL ? object_getClassName(value) : "nil", object_text(value));
+		} else if (type[0] == 'q' || type[0] == 'Q') {
+			long long value = 0;
+
+			memcpy(&value, (char *)node + off, sizeof(value));
+			say("hakios: cameracaptured:     %s %s = %lld\n", name, type, value);
+		} else if (type[0] == 'i' || type[0] == 'I') {
+			int value = 0;
+
+			memcpy(&value, (char *)node + off, sizeof(value));
+			say("hakios: cameracaptured:     %s %s = %d\n", name, type, value);
+		} else if (type[0] == 'c' || type[0] == 'C' || type[0] == 'B') {
+			unsigned char value = 0;
+
+			memcpy(&value, (char *)node + off, sizeof(value));
+			say("hakios: cameracaptured:     %s %s = %u\n", name, type, value);
+		}
+	}
+	free(ivars);
+}
+
 static void
 dump_graph_nodes(id graph)
 {
@@ -4281,31 +4373,45 @@ dump_graph_nodes(id graph)
 		for (long j = 0; j < count && j < 20; j++) {
 			id node = ((id (*)(id, SEL, long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), j);
 
-			say("hakios: cameracaptured:   %s %s: live %d, prepared %d, configuration %lld\n", object_getClassName(node),
+			say("hakios: cameracaptured:   %s %s: isLive %d, isPrepared %d, configurationID %lld\n", object_getClassName(node),
 			    object_text(attribute_of(node, "name")), answers(node, "isLive") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isLive")) : -1,
 			    answers(node, "isPrepared") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isPrepared")) : -1,
 			    answers(node, "configurationID") ? (long long)((long long (*)(id, SEL))objc_msgSend)(node, sel_registerName("configurationID")) : -1LL);
+			dump_node_ivars(node, object_getClassName(node));
 		}
 	}
-	if (dot != NULL) {
-		say("hakios: cameracaptured: graph dotString: %.900s\n", object_text(dot));
-	}
+	say("hakios: cameracaptured: graph dotString: %s\n", dot != NULL ? object_text(dot) : "nil");
 }
 
 static void (*original_wait_public)(id, SEL);
 static void
+say_caller(const char *what)
+{
+	void *frames[16];
+	int count = backtrace(frames, 16);
+
+	say("hakios: cameracaptured: %s caller (%d frames):\n", what, count);
+	for (int i = 0; i < count; i++) {
+		say("hakios: cameracaptured:   %d %lx\n", i, (unsigned long)(uintptr_t)frames[i]);
+	}
+}
+
+static void
 graph_wait_public(id self, SEL sel)
 {
 	static unsigned told;
+	uint64_t began = now_ms();
 
 	if (told++ < 5) {
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete begins, timeout %d s\n",
 		    (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
 		dump_graph_nodes(self);
+		say_caller("waitForStartOrCommitToComplete");
 	}
 	original_wait_public(self, sel);
 	if (told <= 5) {
-		say("hakios: cameracaptured: waitForStartOrCommitToComplete ends\n");
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete ends after %llu ms\n",
+		    (unsigned long long)(now_ms() - began));
 	}
 }
 
@@ -4314,14 +4420,18 @@ static void
 graph_wait_stopping(id self, SEL sel, BOOL stopping)
 {
 	static unsigned told;
+	uint64_t began = now_ms();
 
 	if (told++ < 5) {
-		say("hakios: cameracaptured: waitForStartOrCommitToComplete (will be stopped immediately %d) begins\n", (int)stopping);
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete (will be stopped immediately %d) begins, timeout %d s\n",
+		    (int)stopping, (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
 		dump_graph_nodes(self);
+		say_caller("waitForStartOrCommitToComplete (stopping)");
 	}
 	original_wait_stopping(self, sel, stopping);
 	if (told <= 5) {
-		say("hakios: cameracaptured: waitForStartOrCommitToComplete (stopping) ends\n");
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete (stopping) ends after %llu ms\n",
+		    (unsigned long long)(now_ms() - began));
 	}
 }
 
@@ -4580,6 +4690,15 @@ runtime_probe(unsigned scan)
 	}
 }
 
+static uint64_t
+now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
 static bool
 cmcapture_loaded(void)
 {
@@ -4695,6 +4814,10 @@ late_hooks(void)
 	}
 	if (installed >= count) {
 		done = true;
+	}
+	if (original_will_prepare == NULL) {
+		replace("BWFigCaptureSession", "stillImageCoordinator:willPrepareStillImageCaptureWithSettings:clientInitiated:",
+		    "v@:@@B", (IMP)will_prepare_hook, (IMP *)&original_will_prepare);
 	}
 	if (hook_generic()) {
 		generic_done = true;
