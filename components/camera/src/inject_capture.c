@@ -4113,6 +4113,37 @@ static bool timeout_hooked, attr_hooked, wait_hooked;
  * original is not called (it would keep the block for ever).
  */
 struct block_layout { void *isa; int flags; int reserved; void (*invoke)(void *); };
+extern void *_Block_copy(const void *);
+extern void _Block_release(const void *);
+
+struct block_call { void *block; };
+static void
+block_call_run(void *context)
+{
+	struct block_call *call = context;
+	void (*invoke)(void *) = ((struct block_layout *)call->block)->invoke;
+
+	say("hakios: cameracaptured:   the copied block %p (invoke %p) is called now\n", call->block, (void *)invoke);
+	invoke(call->block);
+	_Block_release(call->block);
+	free(call);
+}
+
+static void
+call_block_later(id block)
+{
+	struct block_call *call = malloc(sizeof(*call));
+
+	if (call == NULL) {
+		return;
+	}
+	call->block = _Block_copy(block);
+	if (call->block == NULL) {
+		free(call);
+		return;
+	}
+	dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), call, block_call_run);
+}
 static id blocks_done[16];
 static unsigned blocks_done_count;
 
@@ -4148,12 +4179,8 @@ notify_hook(id self, SEL sel, long long configuration, id block)
 	    configuration, object_getClassName(self), (int)is_qt, live_id, block != NULL ? "set" : "nil");
 	if (is_qt) {
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
-			void (*invoke)(void *) = ((struct block_layout *)block)->invoke;
-
 			blocks_done[blocks_done_count++] = block;
-			say("hakios: cameracaptured:   calling block %p (invoke %p)\n", block, (void *)invoke);
-			invoke(block);
-			say("hakios: cameracaptured:   the block called at once (the start group left)\n");
+			call_block_later(block);
 		}
 		return;
 	}
@@ -4180,12 +4207,8 @@ notify_state_hook(id self, SEL sel, id block)
 	    (int)is_qt, block != NULL ? "set" : "nil");
 	if (is_qt) {
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
-			void (*invoke)(void *) = ((struct block_layout *)block)->invoke;
-
 			blocks_done[blocks_done_count++] = block;
-			say("hakios: cameracaptured:   calling block %p (invoke %p)\n", block, (void *)invoke);
-			invoke(block);
-			say("hakios: cameracaptured:   the block called at once (the group left)\n");
+			call_block_later(block);
 		}
 		return;
 	}
