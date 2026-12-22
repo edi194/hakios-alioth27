@@ -2199,6 +2199,25 @@ static resolve_format_fn original_format_by_resolving;
 /* the output's format, while its connection resolves: for requirements with no dimensions at all */
 static id resolving_output_format;
 
+/* the pixel formats a format can be forced with (a lossless or private one upsets CMCapture: "Unknown pixel
+ * format (l64r)") */
+static bool
+safe_pixel_format(unsigned format)
+{
+	switch (format) {
+	case 0x34323066: case 0x34323076:     /* 420f, 420v */
+	case 0x78343230: case 0x78663230:     /* x420, xf20 */
+	case 0x78343232: case 0x70343232:     /* x422, p422 */
+	case 0x42475241:                     /* BGRA */
+	case 0x4c303130: case 0x4c303136:     /* L010, L016 */
+	case 0x70343230: case 0x70663230:     /* p420, pf20 */
+	case 0x79757666: case 0x79757673:     /* yuvf, yuvs */
+		return true;
+	default:
+		return false;
+	}
+}
+
 /* a class in the object's chain */
 static bool
 is_class_named(id object, const char *wanted)
@@ -2577,6 +2596,13 @@ resolve_connection(id self, SEL selector)
 		}
 		if (output_format != NULL && !is_class_named(output_format, "BWVideoFormat")) {
 			say("hakios: cameracaptured: nothing to force: %s is no video format\n", object_text(output_format));
+			output_format = NULL;
+		}
+		if (output_format != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(output_format,
+		    sel_registerName("respondsToSelector:"), sel_registerName("pixelFormat")) &&
+		    !safe_pixel_format((unsigned)((unsigned (*)(id, SEL))objc_msgSend)(output_format, sel_registerName("pixelFormat")))) {
+			say("hakios: cameracaptured: nothing to force: the format's pixel format %s is not one to give\n",
+			    fourcc((unsigned)((unsigned (*)(id, SEL))objc_msgSend)(output_format, sel_registerName("pixelFormat"))));
 			output_format = NULL;
 		}
 		if (output_format != NULL && input != NULL) {

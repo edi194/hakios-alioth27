@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 typedef struct { double x, y, w, h; } rect;
@@ -162,7 +163,10 @@ error_text(id error)
 
 static Class preview_class;
 static id preview_layer_seen;
+static id camtest_session, camtest_photo_output, camtest_device;
+static bool camtest, camtest_scheduled;
 static void dump_preview_tree(void *context);
+static void camtest_schedule(void);
 
 static bool
 usable(rect r)
@@ -355,6 +359,10 @@ add_input(id self, SEL sel, id input)
 {
 	original_add_input(self, sel, input);
 	say("hakios: Camera: -addInput: %s\n", object_getClassName(input));
+	if (camtest_device == nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(input, sel_registerName("respondsToSelector:"),
+	    sel_registerName("device"))) {
+		camtest_device = ((id (*)(id, SEL))objc_msgSend)(input, sel_registerName("device"));
+	}
 	say_session_connections("after addInput", self);
 }
 
@@ -468,6 +476,7 @@ set_session(id self, SEL sel, id session)
 {
 	static bool told;
 
+	camtest_session = session;
 	say("hakios: Camera: preview layer %s -setSession: %s\n", object_getClassName(self), object_getClassName(session));
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), sel_registerName("sinkID"))) {
 		say("hakios: Camera:   its sink ID: %s\n", desc_of(((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("sinkID"))));
@@ -716,6 +725,9 @@ add_output(id self, SEL sel, id output)
 	}
 	say("hakios: Camera: -addOutput: %s\n", object_getClassName(output));
 	original_add_output(self, sel, output);
+	if (strcmp(object_getClassName(output), "AVCapturePhotoOutput") == 0) {
+		camtest_photo_output = output;
+	}
 }
 
 static void
@@ -789,7 +801,17 @@ static void (*original_handle_notification)(id, SEL, id, id);
 static void
 handle_notification(id self, SEL sel, id name, id payload)
 {
-	say("hakios: Camera: AVCaptureSession notification %s payload %s\n", text_of(name), desc_of(payload));
+	{
+		char event[96] = "(none)";
+
+		if (name != NULL) {
+			strlcpy(event, text_of(name), sizeof(event));
+		}
+		say("hakios: Camera: AVCaptureSession notification %s payload %s\n", event, desc_of(payload));
+		if (camtest && strcmp(event, "DidStartRunning") == 0) {
+			camtest_schedule();
+		}
+	}
 	if (payload != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(payload, sel_registerName("respondsToSelector:"),
 	    sel_registerName("allKeys"))) {
 		id keys = ((id (*)(id, SEL))objc_msgSend)(payload, sel_registerName("allKeys"));
@@ -824,6 +846,105 @@ post_runtime_error(id self, SEL sel, id error)
 {
 	say("hakios: Camera: AVCaptureSession -_postRuntimeError: %s\n", error_text(error));
 	original_post_runtime_error(self, sel, error);
+}
+
+/* camtest=1 (boot-arg): the payload runs its own sequence: a photograph, then the zoom back to 1x */
+static bool
+boot_arg(const char *wanted)
+{
+	char args[1200];
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	args[size] = '\0';
+	return strstr(args, wanted) != NULL;
+}
+
+static void
+photo_processed(id self, SEL sel, id output, id photo, id error)
+{
+	(void)self; (void)sel; (void)output;
+	say("hakios: Camera: camtest: photograph processed %s, error %s\n", desc_of(photo), desc_of(error));
+}
+
+static void
+photo_finished(id self, SEL sel, id output, id settings, id error)
+{
+	(void)self; (void)sel; (void)output;
+	say("hakios: Camera: camtest: capture finished %s, error %s\n", desc_of(settings), desc_of(error));
+}
+
+static id
+photo_delegate(void)
+{
+	static id delegate;
+
+	if (delegate == nil) {
+		Class cls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosPhotoDelegate", 0);
+
+		if (cls != Nil) {
+			class_addMethod(cls, sel_registerName("photoOutput:didFinishProcessingPhoto:error:"), (IMP)photo_processed,
+			    "v@:@@@");
+			class_addMethod(cls, sel_registerName("captureOutput:didFinishCaptureForResolvedSettings:error:"),
+			    (IMP)photo_finished, "v@:@@@");
+			class_addMethod(cls, sel_registerName("photoOutput:didFinishCaptureForResolvedSettings:error:"),
+			    (IMP)photo_finished, "v@:@@@");
+			objc_registerClassPair(cls);
+			delegate = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
+		}
+	}
+	return delegate;
+}
+
+static void
+camtest_take_photo(void *context)
+{
+	id delegate = photo_delegate(), settings;
+	(void)context;
+	if (camtest_photo_output == nil || delegate == nil) {
+		say("hakios: Camera: camtest: no photo output (%s) or delegate\n", desc_of(camtest_photo_output));
+		return;
+	}
+	settings = ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("AVCapturePhotoSettings"),
+	    sel_registerName("photoSettings"));
+	say("hakios: Camera: camtest: capturePhotoWithSettings: %s delegate %s\n", desc_of(settings), desc_of(delegate));
+	((void (*)(id, SEL, id, id))objc_msgSend)(camtest_photo_output, sel_registerName("capturePhotoWithSettings:delegate:"),
+	    settings, delegate);
+}
+
+static void
+camtest_zoom_one(void *context)
+{
+	(void)context;
+	if (camtest_device == nil) {
+		say("hakios: Camera: camtest: no device to zoom\n");
+		return;
+	}
+	say("hakios: Camera: camtest: zoom to 1.0 (now %.2f)\n", (double)((float (*)(id, SEL))objc_msgSend)(camtest_device,
+	    sel_registerName("videoZoomFactor")));
+	if (((BOOL (*)(id, SEL, id *))objc_msgSend)(camtest_device, sel_registerName("lockForConfiguration:"), NULL)) {
+		((void (*)(id, SEL, double))objc_msgSend)(camtest_device, sel_registerName("setVideoZoomFactor:"), 1.0);
+		((void (*)(id, SEL))objc_msgSend)(camtest_device, sel_registerName("unlockForConfiguration"));
+		say("hakios: Camera: camtest: zoom is %.2f\n", (double)((float (*)(id, SEL))objc_msgSend)(camtest_device,
+		    sel_registerName("videoZoomFactor")));
+	} else {
+		say("hakios: Camera: camtest: the device would not lock\n");
+	}
+}
+
+static void
+camtest_schedule(void)
+{
+	if (!camtest || camtest_scheduled) {
+		return;
+	}
+	camtest_scheduled = true;
+	say("hakios: Camera: camtest: the sequence begins in 2 s (session %s, photo output %s, device %s)\n",
+	    desc_of(camtest_session), desc_of(camtest_photo_output), desc_of(camtest_device));
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
 }
 
 static bool session_hooks;
@@ -960,6 +1081,7 @@ camera_app_init(void)
 	const char *name = getprogname();
 
 	say("hakios: Camera: the library is in: pid %d, progname %s\n", getpid(), name != NULL ? name : "(null)");
+	camtest = boot_arg("camtest=1");
 	if (name == NULL || strcmp(name, "Camera") != 0) {
 		return;
 	}
