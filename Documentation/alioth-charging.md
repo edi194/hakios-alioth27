@@ -160,3 +160,15 @@ of the payloads already built (chgprobe=2 or 3), not a new driver.
 
 If fast charging from HakiOS is wanted later, it is a charger takeover, as above.
 
+## The phases as built
+
+| Phase | Boot argument | What it does | Writes |
+| --- | --- | --- | --- |
+| 0 | `chgprobe=1` / `2` / `3` | the read-only look; 2 repeats it every 5 s; 3 adds the PD PHY and the rest of Type-C | none |
+| 1 | `chgprobe=3 chgapsd=1` | the look, then one write: CMD_APSD's rerun bit (0x1341 bit 0), with the APSD figures before and after | one byte, 0x1341 |
+| 2 (not built) | -- | ICL override for a DCP source (0x1342 bit 0, 0x1365 bit 4, 0x1370) | only after phase 1 shows a DCP |
+
+Phase 1's question: does the port's classification change (SDP, CDP or DCP) when the detection
+is run again, and does a DCP bring the input current limit up (ICL max 30, 1.5 A at 50 mA a
+step)?  The figures to compare are in the log as "APSD before" and "APSD after".
+
