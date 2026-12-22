@@ -186,7 +186,7 @@ struct bb_pdp_if {
 }
 
 static IOLock *bb_lock, *bb_pdp_lock;
-static thread_call_t bb_complete_call, bb_reset_msg_call;
+static thread_call_t bb_complete_call, bb_reset_msg_call, bb_ready_call;
 static struct cbq_bridge bb_qmux;
 static struct cbs_device bb_sahara;
 static struct cbc_state bb_control;
@@ -2772,8 +2772,9 @@ public:
         BB_LOG("AppleBaseband selector %u (reset or power) recorded; the X55 is NOT running; full bring-up %s; %u QMI clients of ABM pooled, %u data calls stopped, %u restarts so far\n",
                selector, restart ? "requested" : bringing ? "already in progress" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
                freed, stopped, umi_modem_restarts());
-      mdm_milestone("ABM selector %u: %s", selector,
-        restart ? "restart" : bringing ? "bring-up in progress" : transport ? "refused" : "impossible");
+      mdm_milestone("ABM selector %u: %s (X55 %s, %u clients pooled, %u calls stopped)", selector,
+        restart ? "restart" : bringing ? "bring-up in progress" : transport ? "refused" : "impossible",
+        transport == 1 ? "running" : "not running", freed, stopped);
     }
     IOLockUnlock(bb_lock);
     if (reset_event) {
@@ -3388,6 +3389,15 @@ umi_bb_bootstage(int32_t stage)
 }
 
 static void
+bb_ready_msg_fire(thread_call_param_t, thread_call_param_t)
+{
+  if (umi_modem_state() != 1) return;
+  bb_announce_ready();
+  BB_LOG("AppleBaseband: ready state re-announced after the ABM reset; its clients may come back\n");
+  mdm_milestone("ABM reset: baseband ready re-announced");
+}
+
+static void
 bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
 {
   if (!bb_nub_service) return;
@@ -3397,6 +3407,13 @@ bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
   (void)bb_nub_service->messageClients(0xE3FF8000u, nullptr, 0);
   BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent (%s)\n", bb_reset_reason);
   mdm_milestone("reset event 0xE3FF8000 (%s)", bb_reset_reason);
+  // The X55 keeps running through an ABM reset, so umi_bb_modem_ready (which normally announces
+  // Booted/IsReady) never comes: without this, ABM's clients stayed at 0 for the rest of the test.
+  if (bb_ready_call && umi_modem_state() == 1 && !thread_call_isactive(bb_ready_call)) {
+    uint64_t deadline;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(bb_ready_call, deadline);
+  }
 }
 
 static void
@@ -3607,6 +3624,7 @@ extern "C" void umi_bb_publish(void)
   bb_pdp_lock = IOLockAlloc();
   bb_complete_call = thread_call_allocate(bb_complete, nullptr);
   bb_reset_msg_call = thread_call_allocate(bb_reset_msg_fire, nullptr);
+  bb_ready_call = thread_call_allocate(bb_ready_msg_fire, nullptr);
   if (!bb_lock || !bb_pdp_lock || !bb_complete_call) {
     BB_LOG("no memory for the bridge: nothing published\n");
     return;
