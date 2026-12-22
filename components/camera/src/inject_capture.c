@@ -4104,6 +4104,75 @@ graph_wait_hook(id self, SEL sel)
 
 static bool timeout_hooked, attr_hooked, wait_hooked;
 
+/*
+ * The start group is entered for every sink and left by the block
+ * notifyWhenConfigurationID:becomesLive: keeps until the sink is live. The QuickTime
+ * movie sink never becomes live (its chain stops above it), so for it the block is
+ * called at once -- once per block, a dispatch_group_leave twice would crash -- and the
+ * original is not called (it would keep the block for ever).
+ */
+struct block_layout { void *isa; int flags; int reserved; void (*invoke)(void *); };
+static id blocks_done[16];
+static unsigned blocks_done_count;
+
+static bool
+block_was_done(id block)
+{
+	for (unsigned i = 0; i < blocks_done_count; i++) {
+		if (blocks_done[i] == block) {
+			return true;
+		}
+	}
+	return false;
+}
+
+typedef void (*notify_fn)(id, SEL, long long, id);
+static notify_fn original_notify;
+static void
+notify_hook(id self, SEL sel, long long configuration, id block)
+{
+	Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
+	BOOL is_qt = qt != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), qt);
+
+	say("hakios: cameracaptured: notifyWhenConfigurationID:%lld becomesLive: %s, block %s\n", configuration,
+	    object_getClassName(self), block != NULL ? "set" : "nil");
+	if (is_qt) {
+		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
+			blocks_done[blocks_done_count++] = block;
+			((struct block_layout *)block)->invoke(block);
+			say("hakios: cameracaptured:   the block called at once (the start group left)\n");
+		}
+		return;
+	}
+	if (original_notify != NULL) {
+		original_notify(self, sel, configuration, block);
+	}
+}
+
+typedef int (*int_getter_fn)(id, SEL);
+static int_getter_fn original_source_state;
+static int
+source_state(id self, SEL sel)
+{
+	int state = original_source_state(self, sel);
+	static unsigned told;
+
+	if (told++ < 20) {
+		say("hakios: cameracaptured: %s -sourceStartState = %d\n", object_getClassName(self), state);
+	}
+	return state;
+}
+
+typedef void (*bool_setter_fn)(id, SEL, BOOL);
+static bool_setter_fn original_transition_state;
+static void
+transition_state(id self, SEL sel, BOOL stopping)
+{
+	say("hakios: cameracaptured: %s -transitionStateForMakeOutputsLiveWithWillBeStoppedImmediately:%d\n",
+	    object_getClassName(self), (int)stopping);
+	original_transition_state(self, sel, stopping);
+}
+
 /* the movie sink's inputs, as they are: what it has connected and what it does not */
 static void
 dump_inputs(id node, const char *label)
@@ -4501,15 +4570,6 @@ graph_wait_stopping(id self, SEL sel, BOOL stopping)
 		    (int)stopping, (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
 		dump_graph_nodes(self);
 		say_caller("waitForStartOrCommitToComplete (stopping)");
-	}
-	{
-		static unsigned skipped;
-
-		if (stopping && skipped < 2 && boot_arg("camnowait=1")) {
-			skipped++;
-			say("hakios: cameracaptured: not waiting for the graph's start or commit (camnowait=1): the caller goes on\n");
-			return;
-		}
 	}
 	original_wait_stopping(self, sel, stopping);
 	if (told <= 5) {
@@ -4949,6 +5009,29 @@ late_hooks(void)
 	if (original_source_prepare == NULL) {
 		replace_any("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)source_prepare,
 		    (IMP *)&original_source_prepare);
+	}
+	if (original_notify == NULL) {
+		Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
+		Class base = objc_getClass("BWSinkNode");
+		Method qt_m = qt != NULL ? class_getInstanceMethod(qt, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
+		Method base_m = base != NULL ? class_getInstanceMethod(base, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
+
+		if (qt_m != NULL && base_m != NULL && method_getImplementation(qt_m) != method_getImplementation(base_m)) {
+			original_notify = NULL;
+			method_setImplementation(qt_m, (IMP)notify_hook);
+			say("hakios: cameracaptured: -[BWQuickTimeMovieFileSinkNode notifyWhenConfigurationID:becomesLive:] hooked, type %s\n",
+			    method_getTypeEncoding(qt_m));
+		} else if (replace_any("BWSinkNode", "notifyWhenConfigurationID:becomesLive:", (IMP)notify_hook,
+		    (IMP *)&original_notify)) {
+			/* (the hook tells QuickTime from the rest by isKindOfClass:) */
+		}
+	}
+	if (original_source_state == NULL) {
+		replace_any("BWSourceNode", "sourceStartState", (IMP)source_state, (IMP *)&original_source_state);
+	}
+	if (original_transition_state == NULL) {
+		replace_any("BWSourceNode", "transitionStateForMakeOutputsLiveWithWillBeStoppedImmediately:",
+		    (IMP)transition_state, (IMP *)&original_transition_state);
 	}
 	if (hook_generic()) {
 		generic_done = true;
