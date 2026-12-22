@@ -898,11 +898,32 @@ photo_delegate(void)
 	return delegate;
 }
 
+static id
+camtest_output_of_class(const char *wanted)
+{
+	id outputs = camtest_session != NULL ? ((id (*)(id, SEL))objc_msgSend)(camtest_session, sel_registerName("outputs")) : nil;
+	long count = outputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(outputs, sel_registerName("count")) : 0;
+
+	for (long i = 0; i < count; i++) {
+		id output = ((id (*)(id, SEL, long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), i);
+
+		for (Class c = object_getClass(output); c != Nil; c = class_getSuperclass(c)) {
+			if (strcmp(class_getName(c), wanted) == 0) {
+				return output;
+			}
+		}
+	}
+	return nil;
+}
+
 static void
 camtest_take_photo(void *context)
 {
 	id delegate = photo_delegate(), settings;
 	(void)context;
+	if (camtest_photo_output == nil) {
+		camtest_photo_output = camtest_output_of_class("AVCapturePhotoOutput");
+	}
 	if (camtest_photo_output == nil || delegate == nil) {
 		say("hakios: Camera: camtest: no photo output (%s) or delegate\n", desc_of(camtest_photo_output));
 		return;
@@ -922,16 +943,74 @@ camtest_zoom_one(void *context)
 		say("hakios: Camera: camtest: no device to zoom\n");
 		return;
 	}
-	say("hakios: Camera: camtest: zoom to 1.0 (now %.2f)\n", (double)((float (*)(id, SEL))objc_msgSend)(camtest_device,
-	    sel_registerName("videoZoomFactor")));
+	/* (CGFloat is a double here, not a float: the float read was no number at all) */
+	say("hakios: Camera: camtest: zoom now %.2f (%.2f to %.2f)\n", ((double (*)(id, SEL))objc_msgSend)(camtest_device,
+	    sel_registerName("videoZoomFactor")), ((double (*)(id, SEL))objc_msgSend)(camtest_device,
+	    sel_registerName("minAvailableVideoZoomFactor")), ((double (*)(id, SEL))objc_msgSend)(camtest_device,
+	    sel_registerName("maxAvailableVideoZoomFactor")));
 	if (((BOOL (*)(id, SEL, id *))objc_msgSend)(camtest_device, sel_registerName("lockForConfiguration:"), NULL)) {
-		((void (*)(id, SEL, double))objc_msgSend)(camtest_device, sel_registerName("setVideoZoomFactor:"), 1.0);
+		((void (*)(id, SEL, double))objc_msgSend)(camtest_device, sel_registerName("setVideoZoomFactor:"), 2.0);
 		((void (*)(id, SEL))objc_msgSend)(camtest_device, sel_registerName("unlockForConfiguration"));
-		say("hakios: Camera: camtest: zoom is %.2f\n", (double)((float (*)(id, SEL))objc_msgSend)(camtest_device,
+		say("hakios: Camera: camtest: zoom asked 2.0, it is %.2f\n", ((double (*)(id, SEL))objc_msgSend)(camtest_device,
 		    sel_registerName("videoZoomFactor")));
+		if (((BOOL (*)(id, SEL, id *))objc_msgSend)(camtest_device, sel_registerName("lockForConfiguration:"), NULL)) {
+			((void (*)(id, SEL, double))objc_msgSend)(camtest_device, sel_registerName("setVideoZoomFactor:"), 1.0);
+			((void (*)(id, SEL))objc_msgSend)(camtest_device, sel_registerName("unlockForConfiguration"));
+			say("hakios: Camera: camtest: zoom asked 1.0, it is %.2f\n",
+			    ((double (*)(id, SEL))objc_msgSend)(camtest_device, sel_registerName("videoZoomFactor")));
+		}
 	} else {
 		say("hakios: Camera: camtest: the device would not lock\n");
 	}
+}
+
+static void
+camtest_switch_front(void *context)
+{
+	id devices, front = nil, inputs, new_input = nil, error = nil;
+	long count;
+	(void)context;
+	if (camtest_session == nil) {
+		say("hakios: Camera: camtest: no session to switch\n");
+		return;
+	}
+	devices = ((id (*)(Class, SEL, id))objc_msgSend)(objc_getClass("AVCaptureDevice"),
+	    sel_registerName("devicesWithMediaType:"), ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
+	    sel_registerName("stringWithUTF8String:"), "vide"));
+	count = devices != NULL ? ((long (*)(id, SEL))objc_msgSend)(devices, sel_registerName("count")) : 0;
+	for (long i = 0; i < count && front == nil; i++) {
+		id device = ((id (*)(id, SEL, long))objc_msgSend)(devices, sel_registerName("objectAtIndex:"), i);
+
+		if (((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")) == 2) {
+			front = device;
+		}
+	}
+	say("hakios: Camera: camtest: the front device %s\n", desc_of(front));
+	if (front == nil) {
+		return;
+	}
+	new_input = ((id (*)(id, SEL, id, id *))objc_msgSend)(((id (*)(id, SEL))objc_msgSend)(objc_getClass("AVCaptureDeviceInput"),
+	    sel_registerName("alloc")), sel_registerName("initWithDevice:error:"), front, &error);
+	say("hakios: Camera: camtest: the front input %s, error %s\n", desc_of(new_input), desc_of(error));
+	if (new_input == nil) {
+		return;
+	}
+	((void (*)(id, SEL))objc_msgSend)(camtest_session, sel_registerName("beginConfiguration"));
+	inputs = ((id (*)(id, SEL))objc_msgSend)(camtest_session, sel_registerName("inputs"));
+	count = inputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) : 0;
+	for (long i = 0; i < count; i++) {
+		((void (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("removeInput:"),
+		    ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), i));
+	}
+	if (((BOOL (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("canAddInput:"), new_input)) {
+		((void (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("addInput:"), new_input);
+		camtest_device = front;
+		say("hakios: Camera: camtest: the front input added\n");
+	} else {
+		say("hakios: Camera: camtest: the session will not take the front input\n");
+	}
+	((void (*)(id, SEL))objc_msgSend)(camtest_session, sel_registerName("commitConfiguration"));
+	say("hakios: Camera: camtest: the configuration committed\n");
 }
 
 static void
@@ -945,6 +1024,7 @@ camtest_schedule(void)
 	    desc_of(camtest_session), desc_of(camtest_photo_output), desc_of(camtest_device));
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
 }
 
 static bool session_hooks;
