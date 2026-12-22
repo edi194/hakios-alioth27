@@ -4104,6 +4104,80 @@ graph_wait_hook(id self, SEL sel)
 
 static bool timeout_hooked, attr_hooked, wait_hooked;
 
+/* the movie sink's inputs, as they are: what it has connected and what it does not */
+static void
+dump_inputs(id node, const char *label)
+{
+	id inputs = attribute_of(node, "inputs");
+	long count = inputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) : -1;
+
+	say("hakios: cameracaptured: %s inputs: %ld\n", label, count);
+	for (long j = 0; j < count && j < 12; j++) {
+		id input = ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), j);
+
+		say("hakios: cameracaptured:   %ld %s %s\n", j, object_getClassName(input), object_text(input));
+	}
+}
+
+/* the movie sink says it has a non-live configuration for ever: say NO, the photograph does not need it */
+typedef BOOL (*bool_method_fn)(id, SEL);
+static bool_method_fn original_qt_has_nonlive;
+static BOOL
+qt_has_nonlive(id self, SEL sel)
+{
+	BOOL was = original_qt_has_nonlive(self, sel);
+	static unsigned told;
+
+	if (told++ < 8) {
+		say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -hasNonLiveConfigurationChanges = %d -> NO\n", (int)was);
+		dump_inputs(self, "BWQuickTimeMovieFileSinkNode");
+	}
+	return NO;
+}
+
+typedef void (*live_method_fn)(id, SEL);
+static live_method_fn original_qt_prepare, original_source_make_live, original_source_prepare;
+static void
+qt_prepare(id self, SEL sel)
+{
+	static unsigned told;
+
+	if (told++ < 4) {
+		say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -prepareForCurrentConfigurationToBecomeLive: begins\n");
+		dump_inputs(self, "BWQuickTimeMovieFileSinkNode");
+	}
+	original_qt_prepare(self, sel);
+	if (told <= 4) {
+		say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -prepareForCurrentConfigurationToBecomeLive: ends\n");
+	}
+}
+
+static void
+source_make_live(id self, SEL sel)
+{
+	say("hakios: cameracaptured: %s -makeCurrentConfigurationLive: begins\n", object_getClassName(self));
+	original_source_make_live(self, sel);
+	say("hakios: cameracaptured: %s -makeCurrentConfigurationLive: ends\n", object_getClassName(self));
+}
+
+static void
+source_prepare(id self, SEL sel)
+{
+	say("hakios: cameracaptured: %s -prepareForCurrentConfigurationToBecomeLive: begins\n", object_getClassName(self));
+	original_source_prepare(self, sel);
+	say("hakios: cameracaptured: %s -prepareForCurrentConfigurationToBecomeLive: ends\n", object_getClassName(self));
+}
+
+typedef void (*did_become_live_fn)(id, SEL, long long, id, id);
+static did_become_live_fn original_qt_did_become_live;
+static void
+qt_did_become_live(id self, SEL sel, long long configuration, id format, id input)
+{
+	say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -configurationWithID:%lld updatedFormat:%s didBecomeLiveForInput:%s\n",
+	    configuration, object_text(format), object_text(input));
+	original_qt_did_become_live(self, sel, configuration, format, input);
+}
+
 /* the session's still image coordinator preparing a photograph: the first step of the request */
 typedef void (*will_prepare_fn)(id, SEL, id, id, BOOL);
 static will_prepare_fn original_will_prepare;
@@ -4839,6 +4913,26 @@ late_hooks(void)
 	if (original_will_prepare == NULL) {
 		replace("BWFigCaptureSession", "stillImageCoordinator:willPrepareStillImageCaptureWithSettings:clientInitiated:",
 		    "v@:@@B", (IMP)will_prepare_hook, (IMP *)&original_will_prepare);
+	}
+	if (original_qt_has_nonlive == NULL) {
+		replace("BWQuickTimeMovieFileSinkNode", "hasNonLiveConfigurationChanges", "B@:", (IMP)qt_has_nonlive,
+		    (IMP *)&original_qt_has_nonlive);
+	}
+	if (original_qt_prepare == NULL) {
+		replace("BWQuickTimeMovieFileSinkNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)qt_prepare,
+		    (IMP *)&original_qt_prepare);
+	}
+	if (original_qt_did_become_live == NULL) {
+		replace("BWQuickTimeMovieFileSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:", "v@:q@@",
+		    (IMP)qt_did_become_live, (IMP *)&original_qt_did_become_live);
+	}
+	if (original_source_make_live == NULL) {
+		replace("BWMultiStreamCameraSourceNode", "makeCurrentConfigurationLive", "v@:", (IMP)source_make_live,
+		    (IMP *)&original_source_make_live);
+	}
+	if (original_source_prepare == NULL) {
+		replace("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)source_prepare,
+		    (IMP *)&original_source_prepare);
 	}
 	if (hook_generic()) {
 		generic_done = true;
