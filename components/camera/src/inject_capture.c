@@ -4502,6 +4502,15 @@ graph_wait_stopping(id self, SEL sel, BOOL stopping)
 		dump_graph_nodes(self);
 		say_caller("waitForStartOrCommitToComplete (stopping)");
 	}
+	{
+		static unsigned skipped;
+
+		if (stopping && skipped < 2 && boot_arg("camnowait=1")) {
+			skipped++;
+			say("hakios: cameracaptured: not waiting for the graph's start or commit (camnowait=1): the caller goes on\n");
+			return;
+		}
+	}
 	original_wait_stopping(self, sel, stopping);
 	if (told <= 5) {
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete (stopping) ends after %llu ms\n",
@@ -4693,6 +4702,8 @@ static const char *const live_parts[] = { "prepareForCurrentConfigurationToBecom
 	"hasNonLiveConfigurationChanges", "configurationWithID", "didBecomeLive" };
 static const char *const graph_parts[] = { "startDeferredSourceNodesIfNeeded", "cancelDeferredSourceNodeStart",
 	"waitForNonDeferredSourceNodesToStart" };
+static const char *const graph_state_parts[] = { "start", "Start", "live", "Live", "config", "Config", "node", "Node",
+	"prepared", "Prepared", "transition", "Transition", "wait", "Wait" };
 #define PARTS(x) x, sizeof(x) / sizeof(x[0])
 static const struct generic_class generic_classes[] = {
 	{ "BWFigCaptureSession", PARTS(still_parts) },
@@ -4702,6 +4713,11 @@ static const struct generic_class generic_classes[] = {
 	{ "BWFigVideoCaptureDevice", PARTS(still_parts) },
 	{ "FigCaptureSession", PARTS(session_parts) },
 	{ "BWGraph", PARTS(graph_parts) },
+	{ "BWGraph", PARTS(graph_state_parts) },
+	{ "BWVideoOrientationMetadataNode", PARTS(live_parts) },
+	{ "BWFileCoordinatorNode", PARTS(live_parts) },
+	{ "BWIrisStagingNode", PARTS(live_parts) },
+	{ "BWFanOutNode", PARTS(live_parts) },
 	{ "BWNode", PARTS(live_parts) },
 	{ "BWNodeInput", PARTS(live_parts) },
 	{ "BWNodeOutput", PARTS(live_parts) },
@@ -4915,23 +4931,23 @@ late_hooks(void)
 		    "v@:@@B", (IMP)will_prepare_hook, (IMP *)&original_will_prepare);
 	}
 	if (original_qt_has_nonlive == NULL) {
-		replace("BWQuickTimeMovieFileSinkNode", "hasNonLiveConfigurationChanges", "B@:", (IMP)qt_has_nonlive,
+		replace_any("BWQuickTimeMovieFileSinkNode", "hasNonLiveConfigurationChanges", (IMP)qt_has_nonlive,
 		    (IMP *)&original_qt_has_nonlive);
 	}
 	if (original_qt_prepare == NULL) {
-		replace("BWQuickTimeMovieFileSinkNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)qt_prepare,
+		replace_any("BWQuickTimeMovieFileSinkNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)qt_prepare,
 		    (IMP *)&original_qt_prepare);
 	}
 	if (original_qt_did_become_live == NULL) {
-		replace("BWQuickTimeMovieFileSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:", "v@:q@@",
+		replace_any("BWQuickTimeMovieFileSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:",
 		    (IMP)qt_did_become_live, (IMP *)&original_qt_did_become_live);
 	}
 	if (original_source_make_live == NULL) {
-		replace("BWMultiStreamCameraSourceNode", "makeCurrentConfigurationLive", "v@:", (IMP)source_make_live,
+		replace_any("BWMultiStreamCameraSourceNode", "makeCurrentConfigurationLive", (IMP)source_make_live,
 		    (IMP *)&original_source_make_live);
 	}
 	if (original_source_prepare == NULL) {
-		replace("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)source_prepare,
+		replace_any("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)source_prepare,
 		    (IMP *)&original_source_prepare);
 	}
 	if (hook_generic()) {
