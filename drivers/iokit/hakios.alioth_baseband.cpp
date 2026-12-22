@@ -1665,7 +1665,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       // wds_start_profile=N: Start Network's TLV 0x31 (the profile index) is rewritten to N. With 0xc7
       // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
       if ((bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
-           bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
+           bb_wds_start_insert || bb_wds_start_apn[0] || bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
         const uint32_t end = 7u + cbd_rd16(sdu + 5);
         uint32_t w = 7;
         bool family_seen = false;
@@ -3193,7 +3193,9 @@ extern "C" void umi_bb_publish(void)
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
   (void)PE_parse_boot_argn("wds_start_profile", &bb_wds_start_profile, sizeof bb_wds_start_profile);
   (void)PE_parse_boot_argn("wds_start_family", &bb_wds_start_family, sizeof bb_wds_start_family);
-  (void)PE_parse_boot_argn("wds_start_apn", bb_wds_start_apn, sizeof bb_wds_start_apn);
+  if (PE_parse_boot_argn("wds_start_apn", bb_wds_start_apn, sizeof bb_wds_start_apn)) {
+    BB_LOG("wds_start_apn '%s'\n", bb_wds_start_apn);
+  }
   (void)PE_parse_boot_argn("wds_start_insert_family", &bb_wds_start_insert_family, sizeof bb_wds_start_insert_family);
   uint32_t start_insert = 0;
   bb_wds_start_insert = PE_parse_boot_argn("wds_start_insert", &start_insert, sizeof start_insert) && start_insert != 0;
