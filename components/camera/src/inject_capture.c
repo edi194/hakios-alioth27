@@ -422,6 +422,25 @@ replace_class_now(const char *class_name, const char *selector, const char *type
 	return true;
 }
 
+/* a method hooked whatever its type says (the ABI is known from the disassembly) */
+static bool
+replace_any(const char *class_name, const char *selector, IMP with, IMP *original)
+{
+	Class cls = objc_getClass(class_name);
+	Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (m == NULL) {
+		say("hakios: cameracaptured: no -[%s %s] to hook\n", class_name, selector);
+		return false;
+	}
+	if (original != NULL) {
+		*original = method_getImplementation(m);
+	}
+	method_setImplementation(m, with);
+	say("hakios: cameracaptured: -[%s %s] hooked, type %s\n", class_name, selector, method_getTypeEncoding(m));
+	return true;
+}
+
 static void
 flashlight_init(void)
 {
@@ -3574,10 +3593,9 @@ camera_init(void)
 	{
 		IMP was;
 
-		if (replace("BWFigCaptureSession", "imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess:",
-		    "v@:^{}B", (IMP)enqueue_attempt, &was)) {
+		if (replace_any("BWFigCaptureSession", "imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess:",
+		    (IMP)enqueue_attempt, &was)) {
 			original_enqueue_attempt = (enqueue_fn)was;
-			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess: hooked\n");
 		}
 		if (replace("BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrame:atHostTime:", "v@:@q",
 		    (IMP)first_frame, &was)) {
