@@ -79,6 +79,7 @@ static void (*original_set_image_queue_sent)(id, SEL, BOOL);
 static long long raw_integer(id object, const char *name, int size);
 static unsigned (*original_sink_slot)(id, SEL);
 static id wired_preview_pipeline;
+static bool wired_remote_preview;      /* the client's preview is remote: the payload has no ImageQueue */
 static id wired_capture_session;       /* the FigCaptureSession under the BWFigCaptureSession */
 
 /* a CMCapture string by name (its data symbol holds the CFString) */
@@ -139,7 +140,17 @@ stash_image_queue_payload(id pipeline, id sink)
 		const void *keys[] = { section_key, queue_key, slot_key, width_key, height_key, rotation_key };
 		const void *values[] = { sink_id, queue, slot_number, width_number, height_number, rotation_number };
 
-		payload = CFDictionaryCreate(NULL, keys, values, 6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		if (wired_remote_preview) {
+			/* (the remote client is given the queue otherwise -- the remote queue receiver -- so it is left out) */
+			const void *remote_keys[] = { section_key, slot_key, width_key, height_key, rotation_key };
+			const void *remote_values[] = { sink_id, slot_number, width_number, height_number, rotation_number };
+
+			payload = CFDictionaryCreate(NULL, remote_keys, remote_values, 5, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+		} else {
+			payload = CFDictionaryCreate(NULL, keys, values, 6, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+		}
 	}
 	CFRelease(slot_number); CFRelease(width_number); CFRelease(height_number); CFRelease(rotation_number);
 	if (payload != NULL) {
@@ -3784,6 +3795,17 @@ wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id conf
 	    ((BOOL (*)(id, SEL))objc_msgSend)(graph, sel_registerName("isRunning"));
 
 	wired_preview_pipeline = pipeline;
+	{
+		for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+			Ivar ivar = class_getInstanceVariable(c, "_remoteVideoPreview");
+
+			if (ivar != NULL) {
+				wired_remote_preview = *(signed char *)((char *)configuration + ivar_getOffset(ivar)) != 0;
+				break;
+			}
+		}
+		say("hakios: cameracaptured: the client's remote video preview: %d\n", (int)wired_remote_preview);
+	}
 	say("hakios: cameracaptured: to wire now: sink %s, source preview %s, input %s, graph running %d\n", object_text(sink),
 	    object_text(source_preview), object_text(input), (int)running);
 	if (graph == NULL || sink == NULL || running) {
