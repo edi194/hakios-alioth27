@@ -1938,6 +1938,13 @@ static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
 static void stream_stop_locked(CMBaseObjectRef o);
 
+/* how long a wait took: the graph's start times out when a stop or a join does not come back */
+static uint64_t
+now_ms(void)
+{
+	return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+}
+
 static OSStatus
 stream_begin(CMBaseObjectRef o, bool graph)
 {
@@ -1975,14 +1982,28 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
 
 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
+			uint64_t began = now_ms();
+			uint64_t took;
+
 			say("stream: the %s's frames stop for the %s's", other->camera->name, s->camera->name);
 			stream_stop_locked(all_streams[i]);
+			took = now_ms() - began;
+			if (took > 50) {
+				say("stream: the other stream's stop took %llu ms", (unsigned long long)took);
+			}
 		}
 	}
 	if (s->worker_started) {
 		/* (a worker that ended by itself: taken back before the next is made) */
+		uint64_t began = now_ms();
+		uint64_t took;
+
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
+		took = now_ms() - began;
+		if (took > 50) {
+			say("stream: the ended worker joined in %llu ms", (unsigned long long)took);
+		}
 	}
 	__atomic_store_n(&s->running, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&s->worker_done, false, __ATOMIC_RELEASE);
@@ -2024,8 +2045,13 @@ stream_stop_locked(CMBaseObjectRef o)
 	pthread_mutex_unlock(&s->lock);
 	__atomic_store_n(&s->running, false, __ATOMIC_RELEASE);
 	if (s->worker_started) {
+		uint64_t began = now_ms();
+		uint64_t took;
+
 		pthread_join(s->worker, NULL);
 		s->worker_started = false;
+		took = now_ms() - began;
+		say("stream: the worker stopped in %llu ms", (unsigned long long)took);
 	}
 }
 
