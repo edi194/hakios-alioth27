@@ -625,8 +625,16 @@ enqueue_attempt(id self, SEL sel, id sink, void *sample, BOOL success)
 {
 	static unsigned told;
 
+	static unsigned successes, failures;
+
+	if (success) {
+		successes++;
+	} else {
+		failures++;
+	}
 	if (told++ < 10) {
-		say("hakios: cameracaptured: the image queue enqueue: success %d\n", (int)success);
+		say("hakios: cameracaptured: the image queue enqueue: success %d (%u yes, %u no)\n", (int)success, successes,
+		    failures);
 	}
 	original_enqueue_attempt(self, sel, sink, sample, success);
 }
@@ -3567,7 +3575,7 @@ camera_init(void)
 		IMP was;
 
 		if (replace("BWFigCaptureSession", "imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess:",
-		    "v@:^{}@B", (IMP)enqueue_attempt, &was)) {
+		    "v@:^{}B", (IMP)enqueue_attempt, &was)) {
 			original_enqueue_attempt = (enqueue_fn)was;
 			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess: hooked\n");
 		}
