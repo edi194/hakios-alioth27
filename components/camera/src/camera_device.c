@@ -151,6 +151,8 @@ static const char *const md_names[MD_KEYS] = {
 static CFStringRef md_key[MD_KEYS];
 static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
 
+static bool plausible_block(const void *pointer);
+
 static bool
 find_functions(void)
 {
@@ -911,10 +913,21 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
 
 				if (out->handler != NULL) {
-					_Block_release(out->handler);
+					if (plausible_block(out->handler)) {
+						_Block_release(out->handler);
+					} else {
+						say("stream: output %s handler %p is not a pointer: dropped", output_names[k], out->handler);
+					}
 				}
 				/* (a block of the graph's may be a stack block: CFRetain would not keep it) */
-				out->handler = h != NULL ? (void *)_Block_copy(h) : NULL;
+				if (h != NULL && plausible_block(h)) {
+					out->handler = (void *)_Block_copy(h);
+				} else {
+					out->handler = NULL;
+					if (h != NULL) {
+						say("stream: output %s handler %p is not a pointer: taken as none", output_names[k], h);
+					}
+				}
 				say("stream: output %s handler %s", output_names[k], out->handler != NULL ? "set" : "none");
 			}
 		}
@@ -1971,6 +1984,15 @@ static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
 extern void *_Block_copy(const void *);
 extern void _Block_release(const void *);
 
+/* a block pointer this can be: in the process's address space, and aligned (a small number is not) */
+static bool
+plausible_block(const void *pointer)
+{
+	uintptr_t at = (uintptr_t)pointer;
+
+	return at >= 0x100000000ULL && (at & 7) == 0;
+}
+
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
 static void stream_stop_locked(CMBaseObjectRef o);
 
@@ -2187,7 +2209,10 @@ stream_finalize(CMBaseObjectRef o)
 			CFRelease(s->out[i].config);
 		}
 		if (s->out[i].handler) {
-			_Block_release(s->out[i].handler);
+			if (plausible_block(s->out[i].handler)) {
+				_Block_release(s->out[i].handler);
+			}
+			s->out[i].handler = NULL;
 		}
 	}
 	if (s->formats) {
