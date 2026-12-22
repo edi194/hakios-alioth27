@@ -885,6 +885,9 @@ photo_delegate(void)
 		Class cls = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosPhotoDelegate", 0);
 
 		if (cls != Nil) {
+			/* (the selectors AVFoundation asks for: captureOutput:, not photoOutput:) */
+			class_addMethod(cls, sel_registerName("captureOutput:didFinishProcessingPhoto:error:"), (IMP)photo_processed,
+			    "v@:@@@");
 			class_addMethod(cls, sel_registerName("photoOutput:didFinishProcessingPhoto:error:"), (IMP)photo_processed,
 			    "v@:@@@");
 			class_addMethod(cls, sel_registerName("captureOutput:didFinishCaptureForResolvedSettings:error:"),
