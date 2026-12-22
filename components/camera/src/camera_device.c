@@ -1366,7 +1366,16 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		out->held[out->held_next] = pb;
 		out->held_next = (out->held_next + 1) % HELD;
 	} else {
-		CVPixelBufferRelease(pb);
+		/*
+		 * The photograph's buffer is kept after the handler: the still image pipeline goes on
+		 * with it (the encoder, the sink) after the block returns, and a released buffer goes
+		 * back to the pool and is written over. One kept per photograph (a leak, for the test).
+		 */
+		static unsigned kept;
+
+		if (kept++ < 4) {
+			say("StillImage: the buffer %p kept after the handler", pb);
+		}
 	}
 	if (out->delivered++ == 0) {
 		say("%s: the first picture given (%ux%u %c%c%c%c)", out->name, width, height, pf >> 24, pf >> 16 & 255,
