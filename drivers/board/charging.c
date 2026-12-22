@@ -344,20 +344,13 @@ apsd_rerun(void)
 		return;
 	}
 	say("charging: APSD rerun: written; the done bit watched for 2500 ms\n");
-	{
-		int last = -1;
-
-		for (slept = 0; slept < 2500; slept += 100) {
-			sleep_ms(100);
-			status = smb5_value(usbin, 0x07);
-			if (status != last) {
-				say("charging: APSD rerun: after %u ms, status 0x%x\n", slept + 100, status);
-				last = status;
-			}
-			if (status >= 0 && (status & 1)) {
-				slept += 100;
-				break;
-			}
+	/* slept in 250 ms steps, no read in between that could hold anything: ten reads at most */
+	for (slept = 0; slept < 2500; slept += 250) {
+		sleep_ms(250);
+		status = smb5_value(usbin, 0x07);
+		if (status >= 0 && (status & 1)) {
+			slept += 250;
+			break;
 		}
 	}
 	say("charging: APSD rerun: the done bit %s after %u ms (status %#x)\n",
