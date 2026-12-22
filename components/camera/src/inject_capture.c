@@ -2092,6 +2092,39 @@ set_upstream(id self, SEL sel, id output)
 	original_set_upstream(self, sel, output);
 }
 
+/*
+ * A class that has this selector of its own (the runtime class list is walked): the method
+ * wanted may be in an image loaded after this library's first look (CMCaptureCore and others).
+ */
+static Class
+class_with_selector(const char *name)
+{
+	int count = objc_getClassList(NULL, 0);
+	Class found = Nil;
+
+	if (count > 0) {
+		Class *classes = malloc(sizeof(Class) * (unsigned)count);
+
+		if (classes != NULL) {
+			count = objc_getClassList(classes, count);
+			for (int i = 0; i < count && found == Nil; i++) {
+				unsigned methods_count = 0;
+				Method *methods = class_copyMethodList(classes[i], &methods_count);
+
+				for (unsigned j = 0; j < methods_count; j++) {
+					if (strcmp(sel_getName(method_getName(methods[j])), name) == 0) {
+						found = classes[i];
+						break;
+					}
+				}
+				free(methods);
+			}
+			free(classes);
+		}
+	}
+	return found;
+}
+
 /* the still image request's steps: where it stops is the question (the sink is given nothing) */
 struct still_step { const char *name; IMP original; };
 static struct still_step still_steps[8];
@@ -3556,25 +3589,6 @@ camera_init(void)
 		}
 	}
 	{
-		Class cls = objc_getClass("BWStillImageCoordinatorNode");
-		static const char *const steps[] = { "_beginCapture", "_beginInitiatingCapture", "_beginPreparingCapture",
-			"_beginResolvingCapture", "_capturedAllFrames", "_attemptToCompleteRequest" };
-
-		for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]) && still_step_count < 8; i++) {
-			Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(steps[i])) : NULL;
-
-			if (m != NULL && types_are(m, "v@:")) {
-				still_steps[still_step_count].name = sel_getName(method_getName(m));
-				still_steps[still_step_count].original = method_setImplementation(m, (IMP)still_step_hook);
-				still_step_count++;
-				say("hakios: cameracaptured: BWStillImageCoordinatorNode -%s watched\n", steps[i]);
-			} else {
-				say("hakios: cameracaptured: BWStillImageCoordinatorNode -%s not watched (%s)\n", steps[i],
-				    m != NULL ? method_getTypeEncoding(m) : "no such method");
-			}
-		}
-	}
-	{
 		Class cls = objc_getClass("BWImageQueueSinkNode");
 
 		if (cls != NULL) {
@@ -3945,6 +3959,49 @@ preview_path(void)
 	}
 }
 
+/* the methods whose class was not there at the first look: tried again as images come */
+static void
+late_hooks(void)
+{
+	static const char *const steps[] = { "_beginCapture", "_beginInitiatingCapture", "_beginPreparingCapture",
+		"_beginResolvingCapture", "_capturedAllFrames", "_attemptToCompleteRequest" };
+	static bool timeout_done, steps_done;
+
+	if (!timeout_done) {
+		Class cls = class_with_selector("_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:");
+
+		if (cls != Nil) {
+			IMP was = NULL;
+
+			if (replace_any(class_getName(cls),
+			    "_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:", (IMP)graph_timeout, &was)) {
+				original_timeout = (timeout_fn)was;
+				timeout_done = true;
+			}
+		}
+	}
+	if (!steps_done) {
+		bool all = true;
+
+		for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]) && still_step_count < 8; i++) {
+			Class cls = class_with_selector(steps[i]);
+			Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(steps[i])) : NULL;
+
+			if (m != NULL && types_are(m, "v@:")) {
+				still_steps[still_step_count].name = sel_getName(method_getName(m));
+				still_steps[still_step_count].original = method_setImplementation(m, (IMP)still_step_hook);
+				still_step_count++;
+				say("hakios: cameracaptured: %s -%s watched\n", class_getName(cls), steps[i]);
+			} else {
+				all = false;
+			}
+		}
+		if (all && still_step_count != 0) {
+			steps_done = true;
+		}
+	}
+}
+
 /* CMCapture may come after this library: the methods are replaced once its classes are there */
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t slide)
@@ -3952,6 +4009,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 	static bool done;
 
 	state_manager_probe();
+	late_hooks();
 	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
 		return;
 	}
