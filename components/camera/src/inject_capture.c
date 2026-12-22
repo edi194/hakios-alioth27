@@ -2579,6 +2579,33 @@ dump_connection(id connection)
 	}
 }
 
+/* a boot argument (camstill=0 turns this library's still image interventions off, an experiment) */
+static bool
+boot_arg(const char *wanted)
+{
+	char args[1024];
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	args[size] = '\0';
+	return strstr(args, wanted) != NULL;
+}
+
+static bool
+camstill(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = boot_arg("camstill=0") ? 0 : 1;
+		say("hakios: cameracaptured: the still image interventions are %s%s\n", on ? "on" : "off",
+		    on ? "" : " (camstill=0)");
+	}
+	return on != 0;
+}
+
 /*
  * The output of the connection whose format will not resolve is a passthrough
  * output without a format (v56: passthrough 1, driving input 0, resolved format
@@ -2590,6 +2617,10 @@ dump_connection(id connection)
 static BOOL
 resolve_connection(id self, SEL selector)
 {
+	if (!camstill()) {
+		/* (the experiment: the graph resolves the connection by itself, nothing forced) */
+		return original_resolve_connection(self, selector);
+	}
 	id output = attribute_of(self, "output");
 	id input = attribute_of(self, "input");
 	id configuration = attribute_of(output, "primaryMediaConfiguration");
@@ -4020,6 +4051,43 @@ static const char *const late_substate =
 static const char *const late_capture_now = "_captureStillImageNowWithSettings:assetBundle:";
 static const char *const late_update_state = "_updateStateUsingVideoSampleBuffer:fromCaptureStream:";
 
+/* what the runtime has, when the scan finds nothing: the classes by name, and their methods of interest */
+static void
+runtime_probe(unsigned scan)
+{
+	static const char *const wanted[] = { "BWStillImageCoordinatorNode", "BWFigVideoCaptureDevice", "BWGraph",
+		"FigCaptureSession" };
+	static const char *const parts[] = { "begin", "Begin", "Capture", "capture", "Still", "still", "substate",
+		"timedOut", "updateState", "prepare", "Prepare" };
+	int count = objc_getClassList(NULL, 0);
+
+	say("hakios: cameracaptured: runtime at scan %u: %d class(es)\n", scan, count);
+	for (unsigned i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+		Class cls = objc_getClass(wanted[i]);
+		unsigned methods_count = 0;
+		Method *methods;
+
+		if (cls == NULL) {
+			say("hakios: cameracaptured:   %s: not loaded\n", wanted[i]);
+			continue;
+		}
+		methods = class_copyMethodList(cls, &methods_count);
+		say("hakios: cameracaptured:   %s (%s), %u method(s) of its own\n", wanted[i], class_getName(cls), methods_count);
+		for (unsigned j = 0; j < methods_count; j++) {
+			const char *name = sel_getName(method_getName(methods[j]));
+			bool interesting = false;
+
+			for (unsigned k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) {
+				interesting = interesting || strstr(name, parts[k]) != NULL;
+			}
+			if (interesting) {
+				say("hakios: cameracaptured:     -%s type %s\n", name, method_getTypeEncoding(methods[j]));
+			}
+		}
+		free(methods);
+	}
+}
+
 static bool
 cmcapture_loaded(void)
 {
@@ -4061,6 +4129,9 @@ late_hooks(void)
 	got = classes_with_selectors(names, found, count);
 	if (scans == 1 || scans % 8 == 0) {
 		say("hakios: cameracaptured: late scan %u: %u of %u methods found\n", scans, got, count);
+	}
+	if (scans == 1 || scans == 8 || scans == 16 || scans == 32) {
+		runtime_probe(scans);
 	}
 
 	if (!timeout_done && found[0] != Nil) {
