@@ -1420,7 +1420,6 @@ static bool bb_wds_pacing(uint32_t slot)
   return slot < CBQ_MAX_CLIENTS && bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] < 500u;
 }
 static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
-static uint8_t bb_wds_reg_wait[CBQ_MAX_CLIENTS];         // Internet Starts deferred for NAS (capped)
 static uint16_t bb_wds_2d_txn[CBQ_MAX_CLIENTS];           // the bridge's own Get Current Settings
 static uint32_t bb_wds_2d_at[CBQ_MAX_CLIENTS];
 static uint8_t bb_wds_2d_said[CBQ_MAX_CLIENTS];
@@ -1806,7 +1805,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_a2_ok[ws] = bb_wds_4d_ok[ws] = bb_wds_af_stage[ws] = bb_wds_survey_sent[ws] = 0;
       bb_wds_4d_tries[ws] = 0;
       bb_wds_last_profile[ws] = 0;
-      bb_wds_reg_wait[ws] = 0;
       bb_wds_2d_txn[ws] = 0; bb_wds_2d_at[ws] = 0; bb_wds_2d_said[ws] = 0;
       bb_wds_survey_at[ws] = 0; bb_wds_survey_seen[ws] = bb_wds_survey_stale[ws] = 0;
       for (uint32_t k = 0; k < 2; k++) bb_wds_survey_txn[ws][k] = 0;
@@ -2081,15 +2079,6 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       }
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
       bb_wds_last_profile[slot] = profile_id;
-      // The v72 Internet Start at 21.6 s got 6/55 (PDN already present) long before attach.
-      // Wait for NAS registration and PS attach, capped so a missing indication cannot block it.
-      if (internet && (nas_obs.serving_reg != 1 || nas_obs.serving_ps_attach == 0) && bb_wds_reg_wait[slot] < 30u) {
-        bb_wds_reg_wait[slot]++;
-        mdm_milestone("WDS Internet start waits for NAS: reg %d PS attach %d (wait %u)", nas_obs.serving_reg,
-                      nas_obs.serving_ps_attach, bb_wds_reg_wait[slot]);
-        bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), CBP_START, 0x0fu, "WDS NAS not ready");
-        break;
-      }
       if (internet && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
         bb_wds_send_setfam(r.local_port, r.node, r.port, slot);
       const uint32_t held_before = bb_wds_held_count;
