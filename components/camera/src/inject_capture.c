@@ -80,6 +80,7 @@ static long long raw_integer(id object, const char *name, int size);
 static unsigned (*original_sink_slot)(id, SEL);
 static id wired_preview_pipeline;
 static bool wired_remote_preview;      /* the client's preview is remote: the payload has no ImageQueue */
+static void try_timeout_hooks(id graph);
 static id wired_capture_session;       /* the FigCaptureSession under the BWFigCaptureSession */
 
 /* a CMCapture string by name (its data symbol holds the CFString) */
@@ -2294,6 +2295,7 @@ graph_commit_configuration(id self, SEL selector, long long configuration, id *e
 {
 	BOOL committed;
 
+	try_timeout_hooks(self);
 	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error:, before\n", configuration);
 	committed = original_commit(self, selector, configuration, error);
 	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error: %d, error %s\n", configuration,
@@ -4094,6 +4096,63 @@ graph_wait_hook(id self, SEL sel)
 	say("hakios: cameracaptured: the graph's start or commit is complete\n");
 }
 
+static bool timeout_hooked, attr_hooked, wait_hooked;
+
+/*
+ * At the commit that may trap: the graph's own class is named and its methods listed once, and the
+ * timeout chain is hooked by name if it is there now (the class's category may come later than
+ * the scans; the crash is in it, so it is there by this commit).
+ */
+static void
+try_timeout_hooks(id graph)
+{
+	static bool dumped;
+	Class cls = graph != NULL ? object_getClass(graph) : objc_getClass("BWGraph");
+
+	if (cls == Nil) {
+		return;
+	}
+	if (!dumped) {
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(cls, &count);
+		Class super = class_getSuperclass(cls);
+
+		dumped = true;
+		say("hakios: cameracaptured: the graph is a %s (%u method(s)), its superclass %s\n", class_getName(cls), count,
+		    super != NULL ? class_getName(super) : "none");
+		for (unsigned i = 0; i < count; i++) {
+			say("hakios: cameracaptured:   -%s type %s\n", sel_getName(method_getName(methods[i])),
+			    method_getTypeEncoding(methods[i]));
+		}
+		free(methods);
+	}
+	if (!timeout_hooked) {
+		IMP was = NULL;
+
+		if (replace_any(class_getName(cls),
+		    "_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:", (IMP)graph_timeout, &was)) {
+			original_timeout = (timeout_fn)was;
+			timeout_hooked = true;
+		}
+	}
+	if (!attr_hooked) {
+		IMP was = NULL;
+
+		if (replace_any(class_getName(cls), "_attributeGraphTimeoutWithStopping:", (IMP)attr_timeout_hook, &was)) {
+			original_attr_timeout = (attr_timeout_fn)was;
+			attr_hooked = true;
+		}
+	}
+	if (!wait_hooked) {
+		IMP was = NULL;
+
+		if (replace_any(class_getName(cls), "_waitForStartOrCommitToComplete", (IMP)graph_wait_hook, &was)) {
+			original_graph_wait = (graph_wait_fn)was;
+			wait_hooked = true;
+		}
+	}
+}
+
 /* where the still image request stops: the methods the runtime dump showed (v108) */
 enum { LATE_INT, LATE_VOID, LATE_CAPTURE3 };
 static const struct { const char *name; int kind; } late_extra[] = {
@@ -4312,8 +4371,6 @@ late_hooks(void)
 		say("hakios: cameracaptured: late scan %u: %u of %u methods found\n", scans, got, count);
 	}
 	if (scans == 1 || scans == 8 || scans == 16 || scans == 32) {
-		static bool timeout_hooked, attr_hooked, wait_hooked;
-
 		runtime_probe(scans);
 		if (!timeout_hooked) {
 			IMP was = NULL;
