@@ -4326,6 +4326,17 @@ safe_object_text(void *pointer)
 	return hex;
 }
 
+/* the private wait, entered by an inline patch: it is void, and nothing after it is done here */
+static void
+wait_bypass_entry(id self, SEL sel)
+{
+	static unsigned told;
+
+	if (told++ < 4) {
+		say("hakios: cameracaptured: _waitForStartOrCommitToComplete bypassed (inline patch)\n");
+	}
+}
+
 static void
 timeout_entry(id self, SEL sel, id description, id arg3, id arg4)
 {
@@ -4444,6 +4455,56 @@ patch_timeout_entry(void)
 	say("hakios: cameracaptured: the timeout entry patched to %p (from %p)\n", (void *)target, (void *)at);
 }
 
+/* the same for _waitForStartOrCommitToComplete: its first three instructions go, a branch to the bypass comes */
+static void
+patch_wait_entry(void)
+{
+	static bool tried;
+	uintptr_t slide = cache_slide(), at, target, page;
+	uint32_t *words, patch[3];
+	int64_t delta;
+	kern_return_t kr;
+
+	if (tried) {
+		return;
+	}
+	tried = true;
+	if (slide == 0) {
+		say("hakios: cameracaptured: no slide: the wait entry is left alone\n");
+		return;
+	}
+	at = slide + 0x1b0bfae50UL;
+	target = (uintptr_t)ptrauth_strip((void *)wait_bypass_entry, ptrauth_key_function_pointer);
+	words = (uint32_t *)at;
+	if (words[0] != 0xd503237fu || words[1] != 0xd10483ffu || words[2] != 0xa90d67fau) {
+		say("hakios: cameracaptured: the wait entry is not the expected code (%08x %08x %08x): left alone\n",
+		    words[0], words[1], words[2]);
+		return;
+	}
+	delta = (int64_t)(target & ~(uintptr_t)0xfff) - (int64_t)(at & ~(uintptr_t)0xfff);
+	if (delta > (int64_t)(0xfffffULL << 12) || delta < -(int64_t)(0x100000ULL << 12)) {
+		say("hakios: cameracaptured: the wait entry is out of reach (%p from %p): left alone\n", (void *)target,
+		    (void *)at);
+		return;
+	}
+	patch[0] = arm64_adrp(16, at, target);
+	patch[1] = arm64_add_imm(16, 16, (unsigned)(target & 0xfff));
+	patch[2] = 0xd61f0200u;
+	page = at & ~(uintptr_t)(vm_page_size - 1);
+	kr = vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		say("hakios: cameracaptured: the wait entry's page cannot be written (%d): left alone\n", kr);
+		return;
+	}
+	words[0] = patch[0];
+	words[1] = patch[1];
+	words[2] = patch[2];
+	vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)at, 12);
+	say("hakios: cameracaptured: the wait entry patched to %p (from %p)\n", (void *)target, (void *)at);
+}
+
 /* the graph's public transitions, for the order of the stop at a photograph */
 typedef BOOL (*graph_run_fn)(id, SEL, id *);
 static graph_run_fn original_graph_start, original_graph_stop;
@@ -4533,7 +4594,8 @@ dump_graph_nodes(id graph)
 		for (long j = 0; j < count && j < 20; j++) {
 			id node = ((id (*)(id, SEL, long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), j);
 
-			say("hakios: cameracaptured:   %s %s: isLive %d, isPrepared %d, configurationID %lld\n", object_getClassName(node),
+			say("hakios: cameracaptured:   %s [%s] %s: isLive %d, isPrepared %d, configurationID %lld\n", object_getClassName(node),
+			    class_getImageName(object_getClass(node)) != NULL ? class_getImageName(object_getClass(node)) : "?",
 			    object_text(attribute_of(node, "name")), answers(node, "isLive") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isLive")) : -1,
 			    answers(node, "isPrepared") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isPrepared")) : -1,
 			    answers(node, "configurationID") ? (long long)((long long (*)(id, SEL))objc_msgSend)(node, sel_registerName("configurationID")) : -1LL);
@@ -4583,6 +4645,8 @@ graph_wait_public(id self, SEL sel)
 	static unsigned told;
 	uint64_t began = now_ms();
 
+	patch_wait_entry();
+
 	if (told++ < 5) {
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete begins, timeout %d s\n",
 		    (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
@@ -4604,6 +4668,8 @@ graph_wait_stopping(id self, SEL sel, BOOL stopping)
 {
 	static unsigned told;
 	uint64_t began = now_ms();
+
+	patch_wait_entry();
 
 	if (told++ < 5) {
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete (will be stopped immediately %d) begins, timeout %d s\n",
@@ -4682,6 +4748,7 @@ try_timeout_hooks(id graph)
 		}
 	}
 	patch_timeout_entry();
+	patch_wait_entry();
 	if (original_wait_public == NULL) {
 		replace("BWGraph", "waitForStartOrCommitToComplete", "v@:", (IMP)graph_wait_public, (IMP *)&original_wait_public);
 	}
@@ -4957,8 +5024,9 @@ install_notify_hooks(void)
 			notify_owners[notify_owner_count].cls = classes[i];
 			notify_owners[notify_owner_count].original = was;
 			notify_owner_count++;
-			say("hakios: cameracaptured: %s -notifyWhenConfigurationID:becomesLive: hooked, type %s\n",
-			    class_getName(classes[i]), method_getTypeEncoding(methods[j]));
+			say("hakios: cameracaptured: %s [%s] -notifyWhenConfigurationID:becomesLive: hooked, type %s (owners %u)\n",
+			    class_getName(classes[i]), class_getImageName(classes[i]) != NULL ? class_getImageName(classes[i]) : "?",
+			    method_getTypeEncoding(methods[j]), notify_owner_count);
 		}
 		free(methods);
 	}
