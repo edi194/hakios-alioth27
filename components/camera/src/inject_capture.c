@@ -4073,17 +4073,175 @@ preview_path(void)
 	}
 }
 
+/* the graph's timeout chain: the wait, the timeout, and the offending nodes it names */
+typedef void (*attr_timeout_fn)(id, SEL, BOOL);
+static attr_timeout_fn original_attr_timeout;
+static void
+attr_timeout_hook(id self, SEL sel, BOOL stopping)
+{
+	say("hakios: cameracaptured: the graph's attribute timeout begins (stopping %d)\n", (int)stopping);
+	original_attr_timeout(self, sel, stopping);
+	say("hakios: cameracaptured: the graph's attribute timeout ends\n");
+}
+
+typedef void (*graph_wait_fn)(id, SEL);
+static graph_wait_fn original_graph_wait;
+static void
+graph_wait_hook(id self, SEL sel)
+{
+	say("hakios: cameracaptured: waiting for the graph's start or commit to complete\n");
+	original_graph_wait(self, sel);
+	say("hakios: cameracaptured: the graph's start or commit is complete\n");
+}
+
 /* where the still image request stops: the methods the runtime dump showed (v108) */
-enum { LATE_INT, LATE_VOID, LATE_PREPARE, LATE_CAPTURE3 };
+enum { LATE_INT, LATE_VOID, LATE_CAPTURE3 };
 static const struct { const char *name; int kind; } late_extra[] = {
 	{ "initiateStillImageCaptureNowWithSettings:", LATE_INT },
 	{ "prepareStillImageCaptureNowWithSettings:", LATE_INT },
 	{ "captureStillImageNowWithSettings:", LATE_INT },
 	{ "captureStreamWillBeginStillImageCapture:", LATE_VOID },
 	{ "captureStreamDidCompleteStillImageCapture:", LATE_VOID },
-	{ "prepareToCaptureStillImageNowWithSettings:completionHandler:", LATE_PREPARE },
 	{ "captureStillImageNowWithSettings:captureSettings:assetBundle:", LATE_CAPTURE3 },
 };
+
+/* methods watched by one hook: the arguments are forwarded as they came, and the class named at install */
+struct raw_watch { const char *name; IMP original; bool first_object; unsigned told; };
+static struct raw_watch raw_watches[64];
+static unsigned raw_watch_count;
+
+static bool
+known_hooked(const char *name)
+{
+	for (unsigned i = 0; i < still_step_count; i++) {
+		if (strcmp(still_steps[i].name, name) == 0) return true;
+	}
+	for (unsigned i = 0; i < int_step_count; i++) {
+		if (strcmp(int_steps[i].name, name) == 0) return true;
+	}
+	for (unsigned i = 0; i < raw_watch_count; i++) {
+		if (strcmp(raw_watches[i].name, name) == 0) return true;
+	}
+	return false;
+}
+
+static unsigned long
+raw_watch_hook(id self, SEL sel, unsigned long a, unsigned long b, unsigned long c, unsigned long d)
+{
+	const char *name = sel_getName(sel);
+
+	for (unsigned i = 0; i < raw_watch_count; i++) {
+		if (strcmp(raw_watches[i].name, name) == 0) {
+			unsigned long made = ((unsigned long (*)(id, SEL, unsigned long, unsigned long, unsigned long,
+			    unsigned long))raw_watches[i].original)(self, sel, a, b, c, d);
+
+			if (raw_watches[i].told++ < 20) {
+				if (raw_watches[i].first_object) {
+					say("hakios: cameracaptured: still image: -%s(%s) -> %lx\n", name, object_text((id)a), made);
+				} else {
+					say("hakios: cameracaptured: still image: -%s(0x%lx, 0x%lx, 0x%lx, 0x%lx) -> %lx\n", name,
+					    a, b, c, d, made);
+				}
+			}
+			return made;
+		}
+	}
+	return 0;
+}
+
+/* can the arguments be forwarded as they came: only integer and pointer ones, at most four */
+static bool
+watching_type(const char *t, bool *first_object)
+{
+	unsigned args = 0;
+	bool after = false;
+
+	*first_object = false;
+	if (t == NULL) {
+		return false;
+	}
+	for (const char *p = t; *p; ) {
+		char c;
+
+		if (*p == '"') {
+			p++;
+			while (*p != '\0' && *p != '"') p++;
+			if (*p != '\0') p++;
+			continue;
+		}
+		c = *p++;
+		if (c >= '0' && c <= '9') continue;
+		if (c == ':') { after = true; continue; }
+		if (c == '^' || c == 'r' || c == 'n' || c == 'N' || c == 'o' || c == 'O' || c == 'R' || c == 'V' || c == 'A') continue;
+		if (!after) continue;
+		if (c == '@' && *p == '?') { p++; args++; continue; }
+		if (c == 'f' || c == 'd' || c == 'D' || c == '{' || c == '(' || c == '[' || c == 'b' || c == 'j' || c == '!') {
+			return false;
+		}
+		args++;
+		if (args == 1 && c == '@') *first_object = true;
+		if (args > 4) return false;
+	}
+	return args <= 4;
+}
+
+/*
+ * The earlier steps of a photograph, hooked by what their names carry: the session's still image
+ * coordinator and source pipeline, the device's capture methods, and the capture session's own.
+ * One raw hook forwards the arguments (the type is checked for that), and each call says the
+ * selector and what came back, up to 20 times.
+ */
+struct generic_class { const char *name; const char *const *parts; unsigned count; };
+static const char *const still_parts[] = { "StillImage", "stillImage", "CapturePhoto", "capturePhoto",
+	"prepareForStill", "PrepareForStill" };
+static const char *const session_parts[] = { "CapturePhoto", "capturePhoto", "StillImage", "stillImage",
+	"commitInflight", "updateGraphConfiguration" };
+static const struct generic_class generic_classes[] = {
+	{ "BWFigCaptureSession", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
+	{ "FigCaptureCameraSourcePipeline", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
+	{ "BWMultiStreamCameraSourceNode", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
+	{ "BWFigVideoCaptureDevice", still_parts, sizeof(still_parts) / sizeof(still_parts[0]) },
+	{ "FigCaptureSession", session_parts, sizeof(session_parts) / sizeof(session_parts[0]) },
+};
+
+/* true when every class named is loaded (so the pass need not be made again) */
+static bool
+hook_generic(void)
+{
+	bool all = true;
+
+	for (unsigned g = 0; g < sizeof(generic_classes) / sizeof(generic_classes[0]); g++) {
+		Class cls = objc_getClass(generic_classes[g].name);
+		unsigned methods_count = 0;
+		Method *methods;
+
+		if (cls == NULL) {
+			all = false;
+			continue;
+		}
+		methods = class_copyMethodList(cls, &methods_count);
+		for (unsigned j = 0; j < methods_count && raw_watch_count < 64; j++) {
+			const char *name = sel_getName(method_getName(methods[j]));
+			bool want = false, first_object = false;
+
+			for (unsigned k = 0; k < generic_classes[g].count; k++) {
+				want = want || strstr(name, generic_classes[g].parts[k]) != NULL;
+			}
+			if (!want || known_hooked(name) || !watching_type(method_getTypeEncoding(methods[j]), &first_object)) {
+				continue;
+			}
+			raw_watches[raw_watch_count].name = name;
+			raw_watches[raw_watch_count].original = method_setImplementation(methods[j], (IMP)raw_watch_hook);
+			raw_watches[raw_watch_count].first_object = first_object;
+			raw_watches[raw_watch_count].told = 0;
+			raw_watch_count++;
+			say("hakios: cameracaptured: %s -%s watched, type %s\n", generic_classes[g].name, name,
+			    method_getTypeEncoding(methods[j]));
+		}
+		free(methods);
+	}
+	return all;
+}
 
 /* what the runtime has, when the scan finds nothing: the classes by name, and their methods of interest */
 static void
@@ -4135,14 +4293,14 @@ cmcapture_loaded(void)
 static void
 late_hooks(void)
 {
-	static bool done;
+	static bool done, generic_done;
 	static unsigned scans;
 	static bool said[sizeof(late_extra) / sizeof(late_extra[0])];
 	Class found[sizeof(late_extra) / sizeof(late_extra[0])] = { Nil };
 	const char *names[sizeof(late_extra) / sizeof(late_extra[0])];
 	unsigned count = sizeof(late_extra) / sizeof(late_extra[0]), got, installed = 0;
 
-	if (done || !cmcapture_loaded() || scans >= 32) {
+	if ((done && generic_done) || !cmcapture_loaded() || scans >= 32) {
 		return;
 	}
 	scans++;
@@ -4154,7 +4312,34 @@ late_hooks(void)
 		say("hakios: cameracaptured: late scan %u: %u of %u methods found\n", scans, got, count);
 	}
 	if (scans == 1 || scans == 8 || scans == 16 || scans == 32) {
+		static bool timeout_hooked, attr_hooked, wait_hooked;
+
 		runtime_probe(scans);
+		if (!timeout_hooked) {
+			IMP was = NULL;
+
+			if (replace_any("BWGraph",
+			    "_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:", (IMP)graph_timeout, &was)) {
+				original_timeout = (timeout_fn)was;
+				timeout_hooked = true;
+			}
+		}
+		if (!attr_hooked) {
+			IMP was = NULL;
+
+			if (replace_any("BWGraph", "_attributeGraphTimeoutWithStopping:", (IMP)attr_timeout_hook, &was)) {
+				original_attr_timeout = (attr_timeout_fn)was;
+				attr_hooked = true;
+			}
+		}
+		if (!wait_hooked) {
+			IMP was = NULL;
+
+			if (replace_any("BWGraph", "_waitForStartOrCommitToComplete", (IMP)graph_wait_hook, &was)) {
+				original_graph_wait = (graph_wait_fn)was;
+				wait_hooked = true;
+			}
+		}
 	}
 	for (unsigned i = 0; i < count; i++) {
 		Class cls = found[i];
@@ -4189,13 +4374,6 @@ late_hooks(void)
 			}
 			break;
 		}
-		case LATE_PREPARE:
-			hooked = original_prepare_still != NULL;
-			if (!hooked && types_are(m, "v@:@@")) {
-				original_prepare_still = (prepare_still_fn)method_setImplementation(m, (IMP)prepare_still_hook);
-				hooked = true;
-			}
-			break;
 		case LATE_CAPTURE3:
 			hooked = original_capture3 != NULL;
 			if (!hooked && types_are(m, "i@:@@@")) {
@@ -4219,6 +4397,9 @@ late_hooks(void)
 	}
 	if (installed >= count) {
 		done = true;
+	}
+	if (hook_generic()) {
+		generic_done = true;
 	}
 }
 
