@@ -1407,6 +1407,7 @@ static uint16_t bb_wds_survey_txn[CBQ_MAX_CLIENTS][2];        // 0xb0, 0x2a
 static uint8_t bb_wds_survey_sent[CBQ_MAX_CLIENTS];
 static uint16_t bb_wds_2b_txn[CBQ_MAX_CLIENTS][3];
 static uint32_t bb_wds_start_sent_at[CBQ_MAX_CLIENTS];   // last Start sent for this client (retry backoff)
+static uint32_t bb_wds_handle_at[CBQ_MAX_CLIENTS];       // when the X55 gave this client its handle
 static uint8_t bb_wds_4d_tries[CBQ_MAX_CLIENTS];         // Set IP Family 4 sent at Starts, capped
 static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
 static uint8_t bb_wds_reg_wait[CBQ_MAX_CLIENTS];         // Internet Starts deferred for NAS (capped)
@@ -1574,8 +1575,10 @@ bb_pdp_start_success(uint32_t slot, uint32_t cid, uint32_t handle)
   c.handle = handle;
   c.start_pending = 0;
   if (!c.family) c.family = 4;
+  bb_wds_handle_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
   BB_LOG("pdp: start success slot %u cid %u handle 0x%x: active %u -> 1 (mux %u family %u)\n", slot, cid, handle, was, c.mux, c.family);
-  mdm_milestone("pdp start success cid %u handle 0x%x mux %u family %u active 1", cid, handle, c.mux, c.family);
+  mdm_milestone("pdp start success cid %u handle 0x%x mux %u family %u active 1 port 0x%x", cid, handle, c.mux, c.family,
+                CBQ_PORT_BASE + slot);
 }
 
 /* The bridge's own Get Current Settings (0x2d) after a Start succeeded: v73 never got the X55's
@@ -1783,6 +1786,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_4d_tries[ws] = 0;
       bb_wds_last_profile[ws] = 0;
       bb_wds_reg_wait[ws] = 0;
+      bb_wds_handle_at[ws] = 0;
       bb_wds_2d_txn[ws] = 0; bb_wds_2d_at[ws] = 0; bb_wds_2d_said[ws] = 0;
       bb_wds_survey_at[ws] = 0; bb_wds_survey_seen[ws] = bb_wds_survey_stale[ws] = 0;
       for (uint32_t k = 0; k < 2; k++) bb_wds_survey_txn[ws][k] = 0;
@@ -2030,11 +2034,23 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 
       static uint32_t said;
       if (said++ < 16)
-        BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
-               bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
+        BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u port 0x%x\n", r.cid, cbd_rd16(sdu + 1),
+               bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu,
+               r.local_port);
       // The X55 answers 0xe (CALL_FAILED) and CommCenter retries every ~60 ms: answer the close
       // repeats here instead of sending them, so the modem sees at most two Starts a second.
       if (bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] < 500u) {
+        if (bb_wds_handle_at[slot] && bb_now_ms() - bb_wds_handle_at[slot] < 5000u && bb_pdp_clients[slot].handle) {
+          uint8_t hb[4], tlv[7];
+          cbd_wr32(hb, bb_pdp_clients[slot].handle);
+          const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+          const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, cbd_rd16(sdu + 1), CBP_START, r.service, r.cid, 0,
+                                                 tlv, tn, bb_out, sizeof bb_out);
+          if (m) bb_push(bb_qmux_channel(r.channel), bb_out, m);
+          mdm_milestone("WDS duplicate start cid %u txn %u answered with the existing handle 0x%x", r.cid,
+                        cbd_rd16(sdu + 1), bb_pdp_clients[slot].handle);
+          break;
+        }
         static uint32_t backed;
         if (backed++ < 16)
           BB_LOG("WDS start cid %u txn %u answered here: retry backoff\n", r.cid, cbd_rd16(sdu + 1));
