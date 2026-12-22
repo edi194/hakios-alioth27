@@ -211,3 +211,24 @@ Payload: `run27-speaker-savant-probe30.bin` sha256
 (kernel `b7f3983dc2ae12ca122249fb1da0a5a0c89641286c4cd1a75e4be1c7cadb6c6d`); root/ramdisk
 `/home/build/work/ios27/root26-darwin.apfs`; cmdline
 `adsp=1 sound=3 sound_secs=4 sound_sweep=2000 sound_below=160 cs35l41=1`.
+
+## sound=4: Darwin's playback through sound_test (2026-12-22)
+
+The `sound=4` payload has the small image built with `RC_JOBS=rc.jobs.speakers` and `sound_test`
+in `/hakios/bin` (built by `root26-darwin.sh` from `components/audio/sound_test.c`). The job
+plays a 1000/440 Hz tone, system sounds and a fanfare with gaps, so the watcher starts and stops
+the amplifiers between them, exercising the full Darwin path: mediaserverd -> HakiosAudio.driver
+-> `/dev/hakios-audio` -> the guard and feeder -> MI2S `0x1004` -> CS35L41.
+
+Cmdline: `... adsp=1 sound=4 sound_below=160 cs35l41=1`. What to read: `sound: level 4`, the
+CS35L41 prepare/start/stop lines, `sound_test: ... AudioQueueStart: 0`,
+`sound: Darwin plays: the amplifiers are started`, and any `THE AMPLIFIERS DID NOT START`,
+`protection DSP error`, `did not answer`; `sound_test: route:` says where Darwin thinks the
+sound goes.
+
+Built through the queue on 2026-12-22 (not tested on the phone yet):
+`run27-speaker-sound4-20261222.bin` sha256
+`0fea6440bb34e008486cc518d6b2532e2f0c5d2af42c5ecb64b75332b561731a` (60,021,912 B);
+root `/home/build/work/ios27-speaker30/root26-darwin.apfs` sha256
+`aaeffdbe1c5341d9e31faccf44a4203a4903eb621e0c4e384800209194a92a8c` (39,374,848 B);
+kernel probe30 `b7f3983dc2ae12ca122249fb1da0a5a0c89641286c4cd1a75e4be1c7cadb6c6d`.
