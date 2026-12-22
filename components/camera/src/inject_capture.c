@@ -4109,11 +4109,54 @@ static bool timeout_hooked, attr_hooked, wait_hooked;
  * description, the brief reason and the offending nodes, then returns to the call site as if the
  * timeout had returned (the graph goes on instead of trapping).
  */
+/* is there a readable page at this address (asked of the VM, never by reading it first)? */
+static bool
+readable(uintptr_t at)
+{
+	vm_address_t page = at & ~(uintptr_t)(vm_page_size - 1);
+	vm_size_t size = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+
+	if (vm_region_64(mach_task_self(), &page, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
+	    &object) != KERN_SUCCESS) {
+		return false;
+	}
+	return at >= page && at + sizeof(uintptr_t) <= page + size && (info.protection & VM_PROT_READ) != 0;
+}
+
+/*
+ * A description only when the pointer is surely an object's: its page is readable, and so is
+ * the page of the word its isa would be. Anything else is the address in hex -- the timeout's
+ * arguments are not all objects (v112: the last one was 1, and description on it took far 1).
+ */
+static const char *
+safe_object_text(void *pointer)
+{
+	static char buffers[4][32];
+	static unsigned n;
+	char *hex = buffers[n++ % 4];
+	uintptr_t at = (uintptr_t)pointer;
+
+	if (at >= 0x100000000ULL && readable(at) && readable(*(uintptr_t *)at)) {
+		return object_text((id)pointer);
+	}
+	snprintf(hex, 32, "%#lx", (unsigned long)at);
+	return hex;
+}
+
 static void
 timeout_entry(id self, SEL sel, id description, id brief_reason, id offending_nodes)
 {
-	say("hakios: cameracaptured: TIMEOUT ENTRY: operation %s, brief reason %s, offending %s\n",
-	    object_text(description), object_text(brief_reason), object_text(offending_nodes));
+	uintptr_t from = (uintptr_t)__builtin_return_address(0);
+
+	/* the raw registers first: nothing is read through them before this line */
+	say("hakios: cameracaptured: TIMEOUT ENTRY: self %lx sel %lx description %lx brief reason %lx offending %lx from %lx\n",
+	    (unsigned long)self, (unsigned long)sel, (unsigned long)description, (unsigned long)brief_reason,
+	    (unsigned long)offending_nodes, (unsigned long)from);
+	say("hakios: cameracaptured:   as text: description %s, brief reason %s, offending %s\n",
+	    safe_object_text(description), safe_object_text(brief_reason), safe_object_text(offending_nodes));
 }
 
 static uint32_t
