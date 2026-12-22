@@ -932,6 +932,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		s->stills_wanted++;
 		pthread_mutex_unlock(&s->lock);
 		say_once("stream: a photograph asked for", key, value);
+		say("stream: a photograph asked for (%u wanted, %llu given), StillImage output %s, handler %s, config %s", s->stills_wanted,
+		    (unsigned long long)s->stills_given, s->out[2].enabled ? "enabled" : "off",
+		    s->out[2].handler != NULL ? "set" : "none", s->out[2].config != NULL ? "set" : "none");
 		return 0;
 	}
 	if (key_is(key, "VideoOutputsColorInfo")) {
@@ -1193,6 +1196,21 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		pthread_mutex_unlock(lock);
 	} else {
 		pb = output_buffer(out);
+	}
+	if (pb == NULL && s->graph_running && out->handler != NULL && strcmp(out->name, "StillImage") == 0) {
+		/*
+		 * The photograph's output has no pool of the graph's (its configuration came empty, and
+		 * the graph never asked the stream for a picture before). A buffer of our own, of the
+		 * whole frame, is the experiment: the still image sink takes it or refuses it.
+		 */
+		static bool said;
+
+		if (CVPixelBufferCreate(NULL, f->width, f->height, PF_420F, NULL, &pb) == kCVReturnSuccess) {
+			if (!said) {
+				said = true;
+				say("StillImage: a buffer of our own, %ux%u 420f (no pool of the graph's)", f->width, f->height);
+			}
+		}
 	}
 	if (pb == NULL) {
 		return false;

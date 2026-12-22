@@ -3568,6 +3568,9 @@ camera_init(void)
 				still_steps[still_step_count].original = method_setImplementation(m, (IMP)still_step_hook);
 				still_step_count++;
 				say("hakios: cameracaptured: BWStillImageCoordinatorNode -%s watched\n", steps[i]);
+			} else {
+				say("hakios: cameracaptured: BWStillImageCoordinatorNode -%s not watched (%s)\n", steps[i],
+				    m != NULL ? method_getTypeEncoding(m) : "no such method");
 			}
 		}
 	}
