@@ -4134,8 +4134,14 @@ notify_hook(id self, SEL sel, long long configuration, id block)
 	Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
 	BOOL is_qt = qt != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), qt);
 
-	say("hakios: cameracaptured: notifyWhenConfigurationID:%lld becomesLive: %s, block %s\n", configuration,
-	    object_getClassName(self), block != NULL ? "set" : "nil");
+	Ivar live = class_getInstanceVariable(object_getClass(self), "_liveConfigurationID");
+	long long live_id = -1;
+
+	if (live != NULL) {
+		memcpy(&live_id, (char *)self + ivar_getOffset(live), sizeof(live_id));
+	}
+	say("hakios: cameracaptured: notifyWhenConfigurationID:%lld becomesLive: %s, quicktime %d, live ID %lld, block %s\n",
+	    configuration, object_getClassName(self), (int)is_qt, live_id, block != NULL ? "set" : "nil");
 	if (is_qt) {
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
 			blocks_done[blocks_done_count++] = block;
@@ -4157,7 +4163,7 @@ source_state(id self, SEL sel)
 	int state = original_source_state(self, sel);
 	static unsigned told;
 
-	if (told++ < 20) {
+	if (told++ < 8) {
 		say("hakios: cameracaptured: %s -sourceStartState = %d\n", object_getClassName(self), state);
 	}
 	return state;
@@ -4762,8 +4768,6 @@ static const char *const live_parts[] = { "prepareForCurrentConfigurationToBecom
 	"hasNonLiveConfigurationChanges", "configurationWithID", "didBecomeLive" };
 static const char *const graph_parts[] = { "startDeferredSourceNodesIfNeeded", "cancelDeferredSourceNodeStart",
 	"waitForNonDeferredSourceNodesToStart" };
-static const char *const graph_state_parts[] = { "start", "Start", "live", "Live", "config", "Config", "node", "Node",
-	"prepared", "Prepared", "transition", "Transition", "wait", "Wait" };
 #define PARTS(x) x, sizeof(x) / sizeof(x[0])
 static const struct generic_class generic_classes[] = {
 	{ "BWFigCaptureSession", PARTS(still_parts) },
@@ -4773,7 +4777,6 @@ static const struct generic_class generic_classes[] = {
 	{ "BWFigVideoCaptureDevice", PARTS(still_parts) },
 	{ "FigCaptureSession", PARTS(session_parts) },
 	{ "BWGraph", PARTS(graph_parts) },
-	{ "BWGraph", PARTS(graph_state_parts) },
 	{ "BWVideoOrientationMetadataNode", PARTS(live_parts) },
 	{ "BWFileCoordinatorNode", PARTS(live_parts) },
 	{ "BWIrisStagingNode", PARTS(live_parts) },
@@ -4870,6 +4873,59 @@ now_ms(void)
 	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
 }
 
+/* the still image methods hooked by name, as soon as their classes are there (called at every entry) */
+static void
+install_still_hooks(void)
+{
+	if (original_will_prepare == NULL) {
+		replace("BWFigCaptureSession", "stillImageCoordinator:willPrepareStillImageCaptureWithSettings:clientInitiated:",
+		    "v@:@@B", (IMP)will_prepare_hook, (IMP *)&original_will_prepare);
+	}
+	if (original_qt_has_nonlive == NULL) {
+		replace_any("BWQuickTimeMovieFileSinkNode", "hasNonLiveConfigurationChanges", (IMP)qt_has_nonlive,
+		    (IMP *)&original_qt_has_nonlive);
+	}
+	if (original_qt_prepare == NULL) {
+		replace_any("BWQuickTimeMovieFileSinkNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)qt_prepare,
+		    (IMP *)&original_qt_prepare);
+	}
+	if (original_qt_did_become_live == NULL) {
+		replace_any("BWQuickTimeMovieFileSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:",
+		    (IMP)qt_did_become_live, (IMP *)&original_qt_did_become_live);
+	}
+	if (original_source_make_live == NULL) {
+		replace_any("BWMultiStreamCameraSourceNode", "makeCurrentConfigurationLive", (IMP)source_make_live,
+		    (IMP *)&original_source_make_live);
+	}
+	if (original_source_prepare == NULL) {
+		replace_any("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)source_prepare,
+		    (IMP *)&original_source_prepare);
+	}
+	if (original_notify == NULL) {
+		Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
+		Class base = objc_getClass("BWSinkNode");
+		Method qt_m = qt != NULL ? class_getInstanceMethod(qt, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
+		Method base_m = base != NULL ? class_getInstanceMethod(base, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
+
+		if (qt_m != NULL && base_m != NULL && method_getImplementation(qt_m) != method_getImplementation(base_m)) {
+			original_notify = NULL;
+			method_setImplementation(qt_m, (IMP)notify_hook);
+			say("hakios: cameracaptured: -[BWQuickTimeMovieFileSinkNode notifyWhenConfigurationID:becomesLive:] hooked, type %s\n",
+			    method_getTypeEncoding(qt_m));
+		} else if (replace_any("BWSinkNode", "notifyWhenConfigurationID:becomesLive:", (IMP)notify_hook,
+		    (IMP *)&original_notify)) {
+			/* (the hook tells QuickTime from the rest by isKindOfClass:) */
+		}
+	}
+	if (original_source_state == NULL) {
+		replace_any("BWSourceNode", "sourceStartState", (IMP)source_state, (IMP *)&original_source_state);
+	}
+	if (original_transition_state == NULL) {
+		replace_any("BWSourceNode", "transitionStateForMakeOutputsLiveWithWillBeStoppedImmediately:",
+		    (IMP)transition_state, (IMP *)&original_transition_state);
+	}
+}
+
 static bool
 cmcapture_loaded(void)
 {
@@ -4890,7 +4946,11 @@ late_hooks(void)
 	const char *names[sizeof(late_extra) / sizeof(late_extra[0])];
 	unsigned count = sizeof(late_extra) / sizeof(late_extra[0]), got, installed = 0;
 
-	if ((done && generic_done) || !cmcapture_loaded() || scans >= 32) {
+	if (!cmcapture_loaded()) {
+		return;
+	}
+	install_still_hooks();
+	if ((done && generic_done) || scans >= 32) {
 		return;
 	}
 	scans++;
@@ -4986,53 +5046,7 @@ late_hooks(void)
 	if (installed >= count) {
 		done = true;
 	}
-	if (original_will_prepare == NULL) {
-		replace("BWFigCaptureSession", "stillImageCoordinator:willPrepareStillImageCaptureWithSettings:clientInitiated:",
-		    "v@:@@B", (IMP)will_prepare_hook, (IMP *)&original_will_prepare);
-	}
-	if (original_qt_has_nonlive == NULL) {
-		replace_any("BWQuickTimeMovieFileSinkNode", "hasNonLiveConfigurationChanges", (IMP)qt_has_nonlive,
-		    (IMP *)&original_qt_has_nonlive);
-	}
-	if (original_qt_prepare == NULL) {
-		replace_any("BWQuickTimeMovieFileSinkNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)qt_prepare,
-		    (IMP *)&original_qt_prepare);
-	}
-	if (original_qt_did_become_live == NULL) {
-		replace_any("BWQuickTimeMovieFileSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:",
-		    (IMP)qt_did_become_live, (IMP *)&original_qt_did_become_live);
-	}
-	if (original_source_make_live == NULL) {
-		replace_any("BWMultiStreamCameraSourceNode", "makeCurrentConfigurationLive", (IMP)source_make_live,
-		    (IMP *)&original_source_make_live);
-	}
-	if (original_source_prepare == NULL) {
-		replace_any("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)source_prepare,
-		    (IMP *)&original_source_prepare);
-	}
-	if (original_notify == NULL) {
-		Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
-		Class base = objc_getClass("BWSinkNode");
-		Method qt_m = qt != NULL ? class_getInstanceMethod(qt, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
-		Method base_m = base != NULL ? class_getInstanceMethod(base, sel_registerName("notifyWhenConfigurationID:becomesLive:")) : NULL;
-
-		if (qt_m != NULL && base_m != NULL && method_getImplementation(qt_m) != method_getImplementation(base_m)) {
-			original_notify = NULL;
-			method_setImplementation(qt_m, (IMP)notify_hook);
-			say("hakios: cameracaptured: -[BWQuickTimeMovieFileSinkNode notifyWhenConfigurationID:becomesLive:] hooked, type %s\n",
-			    method_getTypeEncoding(qt_m));
-		} else if (replace_any("BWSinkNode", "notifyWhenConfigurationID:becomesLive:", (IMP)notify_hook,
-		    (IMP *)&original_notify)) {
-			/* (the hook tells QuickTime from the rest by isKindOfClass:) */
-		}
-	}
-	if (original_source_state == NULL) {
-		replace_any("BWSourceNode", "sourceStartState", (IMP)source_state, (IMP *)&original_source_state);
-	}
-	if (original_transition_state == NULL) {
-		replace_any("BWSourceNode", "transitionStateForMakeOutputsLiveWithWillBeStoppedImmediately:",
-		    (IMP)transition_state, (IMP *)&original_transition_state);
-	}
+	install_still_hooks();
 	if (hook_generic()) {
 		generic_done = true;
 	}
