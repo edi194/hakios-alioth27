@@ -1363,7 +1363,7 @@ static void bb_wds_survey(uint32_t cid, const uint8_t *sdu, uint32_t n)
 }
 
 // The X55's WDS indications, header and TLV types only (0x8c Extended IP Config arrives right after a Stop).
-static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
+static void bb_wds_ind_log(uint32_t cid, uint32_t port, const uint8_t *sdu, uint32_t n)
 {
   static uint32_t logged;
   if (logged >= 24 || !cbd_sdu_ok(sdu, n)) return;
@@ -1384,7 +1384,7 @@ static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
     for (uint32_t i = 0; i < n && i < 24u; i++)
       hu += (uint32_t)snprintf(hex + hu, sizeof hex - hu, "%02x", sdu[i]);
     hex[hu] = 0;
-    mdm_milestone("WDS ind 0x22 len %u hex %s", n, hex);
+    mdm_milestone("WDS ind 0x22 cid %u port 0x%x len %u hex %s", cid, port, n, hex);
   }
 }
 
@@ -2051,6 +2051,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u port 0x%x\n", r.cid, cbd_rd16(sdu + 1),
                bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu,
                r.local_port);
+      static uint32_t said_ms;
+      if (said_ms++ < 10u)
+        mdm_milestone("WDS start req cid %u txn %u mux %u family %u profile %u port 0x%x", r.cid, cbd_rd16(sdu + 1),
+                      bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile_id, r.local_port);
       // The X55 answers 0xe (CALL_FAILED) and CommCenter retries every ~60 ms: answer the close
       // repeats here instead of sending them, so the modem sees at most two Starts a second.
       if (bb_wds_pacing(slot) && bb_wds_start_hold(r, sdu, n)) {
@@ -4053,7 +4057,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
           bb_wds_after_start(sslot);
         }
       }
-      if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
+      if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(r.cid, dst_port, sdu, size);
       bb_wds_survey(r.cid, sdu, size);        // 0x2a/0x2b profile survey, 0xb0 bind subscription
       bb_wds_tlv_log(r.service, sdu, size);   // the answer's TLVs too (error, call end reason)
       if (sdu[0] == CBQ_QMI_RESPONSE && cbd_sdu_ok(sdu, size)) {
