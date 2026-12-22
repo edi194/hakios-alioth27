@@ -4148,8 +4148,11 @@ notify_hook(id self, SEL sel, long long configuration, id block)
 	    configuration, object_getClassName(self), (int)is_qt, live_id, block != NULL ? "set" : "nil");
 	if (is_qt) {
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
+			void (*invoke)(void *) = ((struct block_layout *)block)->invoke;
+
 			blocks_done[blocks_done_count++] = block;
-			((struct block_layout *)block)->invoke(block);
+			say("hakios: cameracaptured:   calling block %p (invoke %p)\n", block, (void *)invoke);
+			invoke(block);
 			say("hakios: cameracaptured:   the block called at once (the start group left)\n");
 		}
 		return;
@@ -4177,8 +4180,11 @@ notify_state_hook(id self, SEL sel, id block)
 	    (int)is_qt, block != NULL ? "set" : "nil");
 	if (is_qt) {
 		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
+			void (*invoke)(void *) = ((struct block_layout *)block)->invoke;
+
 			blocks_done[blocks_done_count++] = block;
-			((struct block_layout *)block)->invoke(block);
+			say("hakios: cameracaptured:   calling block %p (invoke %p)\n", block, (void *)invoke);
+			invoke(block);
 			say("hakios: cameracaptured:   the block called at once (the group left)\n");
 		}
 		return;
@@ -4371,7 +4377,7 @@ wait_bypass_entry(id self, SEL sel)
 		say("hakios: cameracaptured: _waitForStartOrCommitToComplete bypassed (inline patch), %s %p\n", which, group);
 	}
 	if (group != NULL) {
-		dispatch_release(group);
+		/* (not released: the blocks that would leave it may run after this; a leaked group is safer) */
 		*(void **)((char *)self + (strcmp(which, "_startGroup") == 0 ? 0xb0 : 0xb8)) = NULL;
 	}
 }
@@ -4684,8 +4690,6 @@ graph_wait_public(id self, SEL sel)
 	static unsigned told;
 	uint64_t began = now_ms();
 
-	patch_wait_entry();
-
 	if (told++ < 5) {
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete begins, timeout %d s\n",
 		    (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
@@ -4707,8 +4711,6 @@ graph_wait_stopping(id self, SEL sel, BOOL stopping)
 {
 	static unsigned told;
 	uint64_t began = now_ms();
-
-	patch_wait_entry();
 
 	if (told++ < 5) {
 		say("hakios: cameracaptured: waitForStartOrCommitToComplete (will be stopped immediately %d) begins, timeout %d s\n",
@@ -4787,7 +4789,9 @@ try_timeout_hooks(id graph)
 		}
 	}
 	patch_timeout_entry();
-	patch_wait_entry();
+	if (boot_arg("camwaitpatch=1")) {
+		patch_wait_entry();
+	}
 	if (original_wait_public == NULL) {
 		replace("BWGraph", "waitForStartOrCommitToComplete", "v@:", (IMP)graph_wait_public, (IMP *)&original_wait_public);
 	}
