@@ -811,6 +811,24 @@ af_window(struct stream *s, CFTypeRef value)
 	s->af_window[3] = (float)(y0 + height);
 }
 
+/* a configuration update is merged: a zero width, height or pixel format does not erase what was there */
+static void
+merge_config(const void *key, const void *value, void *context)
+{
+	CFMutableDictionaryRef merged = (CFMutableDictionaryRef)context;
+
+	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		long long number = 0;
+
+		CFNumberGetValue(value, kCFNumberSInt64Type, &number);
+		if (number == 0 && (CFEqual(key, CFSTR("Width")) || CFEqual(key, CFSTR("Height")) ||
+		    CFEqual(key, CFSTR("PixelFormat")))) {
+			return;
+		}
+	}
+	CFDictionarySetValue(merged, key, value);
+}
+
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -895,11 +913,38 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			}
 			out = &s->out[k];
 			if (configs) {
+				CFMutableDictionaryRef merged = out->config != NULL ?
+				    CFDictionaryCreateMutableCopy(NULL, 0, out->config) :
+				    CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+				if (merged == NULL) {
+					merged = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+					    &kCFTypeDictionaryValueCallBacks);
+				}
+				if (merged != NULL && CFGetTypeID(values[i]) == CFDictionaryGetTypeID()) {
+					CFDictionaryApplyFunction(values[i], merge_config, merged);
+				}
+				if (merged != NULL) {
+					CFNumberRef pf = CFDictionaryGetValue(merged, CFSTR("PixelFormat"));
+					long long pp = 0;
+
+					if (pf != NULL) {
+						CFNumberGetValue(pf, kCFNumberSInt64Type, &pp);
+					}
+					if (pp == 0 && (CFDictionaryGetValue(merged, CFSTR("Width")) != NULL ||
+					    CFDictionaryGetValue(merged, CFSTR("Height")) != NULL)) {
+						CFNumberRef def = number_i(PF_420F);
+
+						CFDictionarySetValue(merged, CFSTR("PixelFormat"), def);
+						CFRelease(def);
+						say("stream: output %s has a size but no pixel format: 420f given", output_names[k]);
+					}
+				}
 				if (out->config != NULL) {
 					CFRelease(out->config);
 				}
 				let_go(out);
-				out->config = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ? CFRetain(values[i]) : NULL;
+				out->config = merged;
 				if (out->config != NULL) {
 					CFNumberRef w = CFDictionaryGetValue(out->config, CFSTR("Width"));
 					CFNumberRef h = CFDictionaryGetValue(out->config, CFSTR("Height"));
