@@ -2153,14 +2153,15 @@ static struct still_step still_steps[8];
 static unsigned still_step_count;
 
 static void
-still_step_hook(id self, SEL sel)
+still_step_hook(id self, SEL sel, id argument)
 {
 	const char *name = sel_getName(sel);
 
-	say("hakios: cameracaptured: still image: -%s\n", name);
+	say("hakios: cameracaptured: still image: -%s(%s)\n", name, object_text(argument));
 	for (unsigned i = 0; i < still_step_count; i++) {
 		if (strcmp(still_steps[i].name, name) == 0) {
-			((void (*)(id, SEL))still_steps[i].original)(self, sel);
+			/* (one argument, given back: the original's x2 must not be what say() left there) */
+			((void (*)(id, SEL, id))still_steps[i].original)(self, sel, argument);
 			return;
 		}
 	}
