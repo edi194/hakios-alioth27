@@ -728,6 +728,7 @@ add_output(id self, SEL sel, id output)
 	original_add_output(self, sel, output);
 	if (strcmp(object_getClassName(output), "AVCapturePhotoOutput") == 0) {
 		camtest_photo_output = output;
+		say("hakios: Camera: camtest: the photo output seen (%s)\n", desc_of(output));
 	}
 }
 
@@ -1088,11 +1089,10 @@ camtest_schedule(void)
 	if (!camtest || camtest_scheduled) {
 		return;
 	}
-	if (camtest_session == nil || camtest_photo_output == nil) {
-		/* (the session and its output are seen by hooks: wait for them, DidStartRunning or not) */
+	if (camtest_session == nil) {
+		/* (the session is seen by a hook: wait for it, DidStartRunning or not; the photo output is looked up at the shutter) */
 		if (tries++ < 40) {
-			say("hakios: Camera: camtest: not yet (session %s, photo output %s): again in 1 s\n",
-			    desc_of(camtest_session), desc_of(camtest_photo_output));
+			say("hakios: Camera: camtest: not yet (session %s): again in 1 s\n", desc_of(camtest_session));
 			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_schedule_later);
 		}
 		return;
