@@ -464,10 +464,9 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 		if ((error = ring_allocate(host, ring, event_elements[event_line(host, i)])) != 0) {
 			return error;
 		}
-		/* Software event rings are armed at M0; hardware event rings (IP_HW0) wait until IP_HW0 opens.
-		 * Linux starts every ring empty (rp = wp = base), so the device's first event lands at base. */
+		/* Software event rings are armed at M0; hardware event rings (IP_HW0) wait until IP_HW0 opens. */
 		if (i < sw_event_ring_count(host)) {
-			ring->rp = ring->wp = ring->dma.address;
+			ring->wp = ring->dma.address + ring_length(ring) - 16;
 			c[0] = 0;               /* no interrupt moderation */
 		} else {
 			ring->wp = ring->dma.address;
