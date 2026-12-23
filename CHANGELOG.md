@@ -102,6 +102,14 @@ tags yet, so the current work is one section.
   tracked), and the device is found by AVCaptureDeviceTypeBuiltInUltraWideCamera. A photograph
   from it is a 3280x2464 JPEG (error nil), with the back and front ones still working. The macro
   (S5K5E9) is next. Seen on alioth.
+- **The macro camera photographs too** (cam=5): a fourth stream, PortTypeBackTelephoto (device
+  type 3), the S5K5E9's 2592x1944 mode and the kernel's sensor 3, with a Back Telephoto Camera
+  plist entry and Photo preset made at build time. Camera.app finds it by
+  AVCaptureDeviceTypeBuiltInTelephotoCamera and a 2592x1944 JPEG comes out (error nil), beside the
+  back, front and ultra-wide ones. Seen on alioth.
+- **The preview monitor's timeout is cancelled at every image queue slot** and its fault log is
+  suppressed: it fired at the front's low frame rate and after preview restarts although frames
+  were coming.
 - **Bluetooth for Darwin** (`bt=2`, defconfig `phone_bt`): after the controller has answered, the kernel makes what
   Darwin 27's bluetoothd opens -- the IORegistry service `bluetooth` with the loader's address, `/dev/btwake` and its
   fellows, a Skywalk channel and the kernel control `com.apple.uart.sk.bluetooth` -- and carries whole H4 packets

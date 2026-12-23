@@ -422,42 +422,54 @@ image_queue_slot(id self, SEL sel)
 
 typedef struct { double width, height; } layer_size;
 static void (*original_did_update)(id, SEL, unsigned, id, double, layer_size);
-static bool preview_monitor_armed;     /* its timeout timer has been armed (again) since the last slot */
+static unsigned monitor_cancelled, monitor_armed_said, monitor_timeout_said;
 
 static void
 did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, layer_size size)
 {
 	say("hakios: Camera: preview layer %s didUpdate: slot %u, image queue %s (%p), rotation %.0f, size %gx%g\n",
 	    object_getClassName(self), slot, object_getClassName(image_queue), image_queue, rotation, size.width, size.height);
-	if (slot != 0 && preview_monitor_armed) {
-		/* the monitor's timeout arms from the layer and waits 9 s for a first displayed frame, at every restart */
+	if (slot != 0) {
+		/*
+		 * The monitor waits 9 s from its timer to the first displayed frame, and is armed again at every
+		 * restart: the frame is given to it at every slot, and the timer is cancelled too (a no-op when
+		 * it is not armed), so no arming can outlive the next slot.
+		 */
 		Class cls = object_getClass(self);
 		Method m = class_getInstanceMethod(cls, sel_registerName("_previewMonitorDidDisplayFirstPreviewFrame"));
 
-		preview_monitor_armed = false;
-		say("hakios: Camera: preview monitor method %s\n", m != NULL ? method_getTypeEncoding(m) : "none");
 		if (m != NULL) {
 			((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
-			say("hakios: Camera: the preview monitor told of the first displayed frame\n");
-		} else {
-			m = class_getInstanceMethod(cls, sel_registerName("_cancelPreviewMonitorTimeoutTimer"));
-			say("hakios: Camera: preview monitor cancel method %s\n", m != NULL ? method_getTypeEncoding(m) : "none");
-			if (m != NULL) {
-				((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
-				say("hakios: Camera: the preview monitor's timeout timer cancelled\n");
+		}
+		m = class_getInstanceMethod(cls, sel_registerName("_cancelPreviewMonitorTimeoutTimer"));
+		if (m != NULL) {
+			((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
+			if (monitor_cancelled++ < 6) {
+				say("hakios: Camera: the preview monitor's timer cancelled at slot %u\n", slot);
 			}
 		}
 	}
 	original_did_update(self, sel, slot, image_queue, rotation, size);
 }
 
-typedef void (*monitor_activate_fn)(id, SEL);
-static monitor_activate_fn original_monitor_activate;
+typedef void (*monitor_fn)(id, SEL);
+static monitor_fn original_monitor_activate, original_monitor_timeout;
 static void
 monitor_activate(id self, SEL sel)
 {
-	preview_monitor_armed = true;
+	if (monitor_armed_said++ < 10) {
+		say("hakios: Camera: preview monitor timer armed (%s)\n", object_getClassName(self));
+	}
 	original_monitor_activate(self, sel);
+}
+
+static void
+monitor_timeout(id self, SEL sel)
+{
+	if (monitor_timeout_said++ < 10) {
+		say("hakios: Camera: preview monitor timeout, suppressed (%s)\n", object_getClassName(self));
+	}
+	/* not the original: it only logs the fault, and the frames come */
 }
 
 /* the notification the preview layer is given: the image queue update arrives here or not at all */
@@ -656,10 +668,18 @@ hook_layout(void)
 		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_activatePreviewMonitorTimeoutTimer")) : NULL;
 		if (m != NULL && types_are(m, "v@:")) {
-			original_monitor_activate = (monitor_activate_fn)method_setImplementation(m, (IMP)monitor_activate);
+			original_monitor_activate = (monitor_fn)method_setImplementation(m, (IMP)monitor_activate);
 			say("hakios: %s -_activatePreviewMonitorTimeoutTimer hooked\n", class_getName(c));
 		} else {
 			say("hakios: no -_activatePreviewMonitorTimeoutTimer of type v@: (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_previewMonitorTimeout")) : NULL;
+		if (m != NULL && types_are(m, "v@:")) {
+			original_monitor_timeout = (monitor_fn)method_setImplementation(m, (IMP)monitor_timeout);
+			say("hakios: %s -_previewMonitorTimeout hooked (suppressed)\n", class_getName(c));
+		} else {
+			say("hakios: no -_previewMonitorTimeout of type v@: (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_handleNotification:payload:")) : NULL;

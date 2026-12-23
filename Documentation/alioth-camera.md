@@ -133,3 +133,20 @@ and the entries are in the build script (rc.jobs and the payload's command line 
 
 Still open: the macro (S5K5E9) the same way; the front camera's preview monitor timeout at its low
 frame rate; the second power-up of the front sensor in one run.
+
+## 2026-12-23: v167, the macro (S5K5E9) photographs too
+
+The macro is the device's fourth stream: PortTypeBackTelephoto (CMCapture's device type 3 is
+Tele), the kernel's sensor 3, one 4:3 mode (2592x1944), unique ID …:3. The plist gets a Back
+Telephoto Camera entry (it has none in the stock N104 plist) with Photo-S5K5E9 in
+FigCaptureStreamFormats and AVCaptureDeviceFormats and the Photo preset. Camera.app finds it by
+AVCaptureDeviceTypeBuiltInTelephotoCamera; a photograph from it is 2592x1944 (uid26, 3.5 MB,
+error nil), after the ultra-wide one, and the chain ends on the back camera.
+
+## 2026-12-23: v168, the preview monitor
+
+_previewMonitorTimeout is only a log, but it fired at the front and after preview restarts. The
+timer's arming (_activatePreviewMonitorTimeoutTimer) is logged; at every image queue slot the
+layer is given _previewMonitorDidDisplayFirstPreviewFrame and _cancelPreviewMonitorTimeoutTimer
+is called too, so no arming outlives the next slot; and _previewMonitorTimeout is hooked to say
+it and not log the fault.
