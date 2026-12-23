@@ -2198,6 +2198,12 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         mdm_milestone("WDS 0x20 rewritten: %u bytes, 31 %u 19 %u 14 %u, strip %u, prepared %u bind_err %d setfam_err %d cid %u", w - 7u,
           kept31 ? 1u : 0u, kept19 ? 1u : 0u, (kept14 || bb_wds_last_apn) ? 1u : 0u, bb_wds_start_strip ? 1u : 0u,
           slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u, bb_wds_bind_err, bb_wds_setfam_err, r.cid);
+        char sent_hex[3 * 16 + 1];
+        uint32_t sent_used = 0;
+        for (uint32_t i = 7u; i < w && i < 23u; i++)
+          sent_used += (uint32_t)snprintf(sent_hex + sent_used, sizeof sent_hex - sent_used, "%02x", bb_wds_start_req[i]);
+        sent_hex[sent_used] = 0;
+        mdm_milestone("WDS 0x20 sent cid %u tlvs %s", r.cid, sent_hex);
       } else {
         static uint32_t said_pass;
         if (said_pass++ < 16)
