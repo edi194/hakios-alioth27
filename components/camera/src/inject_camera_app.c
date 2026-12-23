@@ -167,6 +167,7 @@ static id camtest_session, camtest_photo_output, camtest_device;
 static bool camtest, camtest_scheduled;
 static void dump_preview_tree(void *context);
 static void camtest_schedule(void);
+static void camtest_schedule_later(void *context) { (void)context; camtest_schedule(); }
 
 static bool
 usable(rect r)
@@ -1082,7 +1083,18 @@ camtest_switch_back(void *context)
 static void
 camtest_schedule(void)
 {
+	static unsigned tries;
+
 	if (!camtest || camtest_scheduled) {
+		return;
+	}
+	if (camtest_session == nil || camtest_photo_output == nil) {
+		/* (the session and its output are seen by hooks: wait for them, DidStartRunning or not) */
+		if (tries++ < 40) {
+			say("hakios: Camera: camtest: not yet (session %s, photo output %s): again in 1 s\n",
+			    desc_of(camtest_session), desc_of(camtest_photo_output));
+			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_schedule_later);
+		}
 		return;
 	}
 	camtest_scheduled = true;
@@ -1248,4 +1260,8 @@ camera_app_init(void)
 	/* (this initializer may run before UIKit's and AVFoundation's: again once they are there) */
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, install_retry);
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, install_retry);
+	/* (the session may already be running, its DidStartRunning notification gone: try by ourselves) */
+	if (camtest) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_schedule_later);
+	}
 }
