@@ -653,6 +653,37 @@ unlock(void)
 		say("hakios: unlock: asked, answer %d\n", done);
 	}
 	if (!done) {
+		/* other doors the lock screen manager may have, tried only with the types they are known by */
+		static const struct { const char *name; const char *types; bool with_bool; } doors[] = {
+			{ "_setUILocked:", "v@:B", true },
+			{ "setUILocked:", "v@:B", true },
+			{ "attemptUnlockWithPasscode:", "v@:@", false },
+			{ "unlockWithCompletion:", "v@:@?", false },
+		};
+
+		for (unsigned i = 0; i < sizeof(doors) / sizeof(doors[0]); i++) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(doors[i].name));
+
+			if (m == NULL) {
+				continue;
+			}
+			if (strcmp(method_getTypeEncoding(m), doors[i].types) != 0) {
+				say("hakios: unlock: %s has type %s, left alone\n", doors[i].name, method_getTypeEncoding(m));
+				continue;
+			}
+			if (doors[i].with_bool) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(manager, method_getName(m), NO);
+			} else {
+				((void (*)(id, SEL, id))objc_msgSend)(manager, method_getName(m), NULL);
+			}
+			say("hakios: unlock: %s asked\n", doors[i].name);
+		}
+		done = !((BOOL (*)(id, SEL))objc_msgSend)(manager, locked);
+		if (done) {
+			say("hakios: unlock: unlocked by one of them\n");
+		}
+	}
+	if (!done) {
 		SEL answers = sel_registerName("respondsToSelector:"), get_vc = sel_registerName("lockScreenViewController");
 		SEL get_vc2 = sel_registerName("_lockScreenViewController");
 		id vc = nil;
