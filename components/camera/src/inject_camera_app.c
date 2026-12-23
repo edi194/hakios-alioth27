@@ -168,7 +168,10 @@ static bool camtest, camtest_scheduled;
 static int camtest_step;
 static unsigned camtest_generation, camtest_photo_generation;
 static bool camtest_photo_done;
+static bool camtest_running, camtest_config_live;
+static unsigned camtest_photo_attempts;
 static void camtest_next(void);
+static void camtest_retry_later(void *context);
 static void dump_preview_tree(void *context);
 static void camtest_schedule(void);
 static void camtest_schedule_later(void *context) { (void)context; camtest_schedule(); }
@@ -815,9 +818,15 @@ handle_notification(id self, SEL sel, id name, id payload)
 		}
 		say("hakios: Camera: AVCaptureSession notification %s payload %s\n", event, desc_of(payload));
 		if (camtest && strcmp(event, "DidStartRunning") == 0) {
+			camtest_running = true;
 			camtest_schedule();
 		}
+		if (camtest && strcmp(event, "ConfigurationDidBecomeLive") == 0) {
+			camtest_config_live = true;
+		}
 		if (camtest && strcmp(event, "DidStopRunning") == 0) {
+			camtest_running = false;
+			camtest_config_live = false;
 			/* (the sequence begins again when it runs again: the pending steps are no longer its) */
 			say("hakios: Camera: camtest: the session stopped: the sequence will begin again\n");
 			camtest_scheduled = false;
@@ -897,6 +906,16 @@ photo_finished(id self, SEL sel, id output, id settings, id error)
 	say("hakios: Camera: camtest: capture finished %s, error %s\n", desc_of(settings), desc_of(error));
 	if (camtest && camtest_scheduled && camtest_generation == camtest_photo_generation) {
 		camtest_photo_done = true;
+		if (error != nil && camtest_photo_attempts < 4) {
+			camtest_photo_attempts++;
+			camtest_step--;
+			say("hakios: Camera: camtest: step %d failed: %s; retry %u in 1 s (when live)\n", camtest_step + 1,
+			    desc_of(error), camtest_photo_attempts);
+			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
+			    (void *)(uintptr_t)++camtest_generation, camtest_retry_later);
+			return;
+		}
+		camtest_photo_attempts = 0;
 		camtest_generation++;
 		camtest_next();
 	}
@@ -1181,6 +1200,47 @@ camtest_next(void)
 	}
 }
 
+static bool
+camtest_live(void)
+{
+	return camtest_running && camtest_config_live;
+}
+
+static void
+camtest_wait_live(void *context)
+{
+	unsigned gen = (unsigned)(uintptr_t)context;
+
+	if (gen != camtest_generation || camtest_scheduled) {
+		return;
+	}
+	if (!camtest_live()) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), context, camtest_wait_live);
+		return;
+	}
+	camtest_scheduled = true;
+	camtest_step = 0;
+	camtest_photo_attempts = 0;
+	say("hakios: Camera: camtest: the session is live: the sequence begins in 3 s (device %s)\n", desc_of(camtest_device));
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(),
+	    (void *)(uintptr_t)gen, camtest_next_later);
+}
+
+static void
+camtest_retry_later(void *context)
+{
+	unsigned gen = (unsigned)(uintptr_t)context;
+
+	if (gen != camtest_generation || !camtest_scheduled) {
+		return;
+	}
+	if (!camtest_live()) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), context, camtest_retry_later);
+		return;
+	}
+	camtest_next();
+}
+
 static void
 camtest_schedule(void)
 {
@@ -1201,13 +1261,13 @@ camtest_schedule(void)
 		say("hakios: Camera: camtest: the session is on the front: back first (quietly)\n");
 		camtest_switch_device(1, true);
 	}
-	camtest_scheduled = true;
-	camtest_step = 0;
-	camtest_generation++;
-	say("hakios: Camera: camtest: the sequence begins in 8 s (session %s, photo output %s, device %s)\n",
-	    desc_of(camtest_session), desc_of(camtest_photo_output), desc_of(camtest_device));
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(),
-	    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+	{
+		unsigned gen = ++camtest_generation;
+
+		say("hakios: Camera: camtest: waiting for the session to be live (session %s, photo output %s, device %s)\n",
+		    desc_of(camtest_session), desc_of(camtest_photo_output), desc_of(camtest_device));
+		camtest_wait_live((void *)(uintptr_t)gen);
+	}
 }
 
 static bool session_hooks;
@@ -1345,6 +1405,16 @@ camera_app_init(void)
 
 	say("hakios: Camera: the library is in: pid %d, progname %s\n", getpid(), name != NULL ? name : "(null)");
 	camtest = boot_arg("camtest=1");
+	if (camtest) {
+		Class app_class = objc_getClass("UIApplication");
+		id app = app_class != NULL ? ((id (*)(Class, SEL))objc_msgSend)(app_class, sel_registerName("sharedApplication")) : nil;
+
+		if (app != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"),
+		    sel_registerName("setIdleTimerDisabled:"))) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(app, sel_registerName("setIdleTimerDisabled:"), YES);
+			say("hakios: Camera: camtest: the idle timer is off\n");
+		}
+	}
 	if (name == NULL || strcmp(name, "Camera") != 0) {
 		return;
 	}
