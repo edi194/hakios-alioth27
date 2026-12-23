@@ -3101,10 +3101,27 @@ sensor_table(const char *name)
 			out[n++] = (uint8_t)(e[i].data >> 8);
 		}
 		out[n++] = (uint8_t)e[i].data;
-		if (broken || !i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0)) {
-			say("camera: \"%s\" %u: %#x <- %#x not acknowledged\n", name, i, e[i].address, e[i].data);
+		bool wrote = !broken && i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0);
+		unsigned retries = 0;
+
+		/*
+		 * The init table is the sensor's firmware, a mailbox word by word (0x6f12 <- ...): a NACK
+		 * there is the mailbox not ready, and skipping the word leaves the firmware incomplete
+		 * (no CSI packets at all, v139). The write is tried again, and only a mailbox that never
+		 * takes it is given up.
+		 */
+		while (!wrote && !broken && retries < 200) {
+			spin_us(100);
+			retries++;
+			wrote = i2c_transfer(&cci_bus, sensor_address(), out, n, NULL, 0);
+		}
+		if (!wrote) {
+			say("camera: \"%s\" %u: %#x <- %#x not acknowledged (%u retries)\n", name, i, e[i].address, e[i].data, retries);
 			give_up("a sensor write nobody acknowledged");
 			return false;
+		}
+		if (retries != 0) {
+			say("camera: \"%s\" %u: %#x <- %#x after %u retries\n", name, i, e[i].address, e[i].data, retries);
 		}
 		if (e[i].delay_us != 0) {
 			spin_us(e[i].delay_us > 100000 ? 100000 : e[i].delay_us);
@@ -4710,6 +4727,7 @@ darwin_select(unsigned index, uint32_t mode_n)
 	}
 	if (mode_n >= ctab->modes) {
 		uint64_t best = 0;
+		bool found = false;
 
 		mode_n = 0;
 		for (uint32_t m = 0; m < ctab->modes; m++) {
@@ -4719,7 +4737,27 @@ darwin_select(unsigned index, uint32_t mode_n)
 			if (o->width * 3 == o->height * 4 && darwin_mode_fits(o) && pixels > best) {
 				best = pixels;
 				mode_n = m;
+				found = true;
 			}
+		}
+		if (!found) {
+			/*
+			 * No 4:3 mode fits (the front sensor's table is 1.336:1 and 16:9): the largest that
+			 * does fit, whatever its aspect, rather than mode 0, which may be past the limits.
+			 */
+			for (uint32_t m = 0; m < ctab->modes; m++) {
+				const struct ctab_mode *o = &ctab_modes[m];
+				uint64_t pixels = (uint64_t)o->width * o->height;
+
+				if (darwin_mode_fits(o) && pixels > best) {
+					best = pixels;
+					mode_n = m;
+					found = true;
+				}
+			}
+		}
+		if (!found) {
+			mode_n = 0;     /* (none fits: the first, whose refusal says why) */
 		}
 	}
 	if (!darwin_mode_fits(&ctab_modes[mode_n])) {

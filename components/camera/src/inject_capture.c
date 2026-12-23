@@ -38,21 +38,27 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
+#include <dispatch/dispatch.h>
 #include <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <ptrauth.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -69,6 +75,102 @@ static const char *
 error_text(id error);
 static void say_class_methods(Class cls, const char *label);
 static void say_ivars(id object, const char *label);
+static bool is_class_named(id object, const char *wanted);
+static void wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id configuration);
+static void *raw_pointer(id object, const char *name);
+static id attribute_of(id object, const char *name);
+static uintptr_t cache_slide(void);
+static void (*original_set_image_queue_sent)(id, SEL, BOOL);
+static long long raw_integer(id object, const char *name, int size);
+static unsigned (*original_sink_slot)(id, SEL);
+static id wired_preview_pipeline;
+static bool wired_remote_preview;      /* the client's preview is remote: the payload has no ImageQueue */
+static void try_timeout_hooks(id graph);
+static uint64_t now_ms(void);
+static void dump_graph_groups(id graph, const char *where);
+static id wired_capture_session;       /* the FigCaptureSession under the BWFigCaptureSession */
+
+/* a CMCapture string by name (its data symbol holds the CFString) */
+static CFStringRef
+cache_string(const char *name)
+{
+	char underscored[160];
+	void *symbol = dlsym(RTLD_DEFAULT, name);
+
+	if (symbol == NULL) {
+		snprintf(underscored, sizeof(underscored), "_%s", name);
+		symbol = dlsym(RTLD_DEFAULT, underscored);
+	}
+	return symbol != NULL ? *(CFStringRef *)symbol : NULL;
+}
+
+/*
+ * The image queue's payload, stashed where -_captureSession_commitInflightConfiguration
+ * sends it from: the six keys the normal payload has, with SectionID from the sink ID.
+ * The slot getter is called first: it makes the CAImageQueue (of the sink's dimensions).
+ */
+static void
+stash_image_queue_payload(id pipeline, id sink)
+{
+	CFStringRef section_key = cache_string("kFigCaptureSessionNotificationPayloadKey_SectionID");
+	CFStringRef queue_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueue");
+	CFStringRef slot_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueSlot");
+	CFStringRef width_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueWidth");
+	CFStringRef height_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_ImageQueueHeight");
+	CFStringRef rotation_key = cache_string("kFigCaptureSessionImageQueueUpdatedNotificationPayloadKey_RotationDegrees");
+	long long slot = original_sink_slot != NULL ? (long long)original_sink_slot(sink, sel_registerName("imageQueueSlot")) : -1;
+	void *queue = raw_pointer(sink, "_imageQueue");
+	long long width = raw_integer(sink, "_imageQueueWidth", 4);
+	long long height = raw_integer(sink, "_imageQueueHeight", 4);
+	long long rotation = raw_integer(pipeline, "_previewRotationDegrees", 4);
+	id sink_id = attribute_of(pipeline, "sinkID");
+	Ivar ivar = class_getInstanceVariable(object_getClass(pipeline),
+	    "_imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration");
+	CFNumberRef slot_number = NULL, width_number = NULL, height_number = NULL, rotation_number = NULL;
+	CFDictionaryRef payload = NULL;
+
+	if (section_key == NULL || queue_key == NULL || slot_key == NULL || width_key == NULL || height_key == NULL ||
+	    rotation_key == NULL) {
+		say("hakios: cameracaptured: the payload's keys are not all found (%d %d %d %d %d %d)\n", section_key != NULL,
+		    queue_key != NULL, slot_key != NULL, width_key != NULL, height_key != NULL, rotation_key != NULL);
+		return;
+	}
+	if (ivar == NULL || queue == NULL || sink_id == NULL) {
+		say("hakios: cameracaptured: no payload stashed: ivar %s, image queue %p, sink ID %s\n",
+		    ivar != NULL ? "found" : "absent", queue, object_text(sink_id));
+		return;
+	}
+	slot_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &slot);
+	width_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &width);
+	height_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
+	rotation_number = CFNumberCreate(NULL, kCFNumberSInt64Type, &rotation);
+	if (slot_number != NULL && width_number != NULL && height_number != NULL && rotation_number != NULL) {
+		const void *keys[] = { section_key, queue_key, slot_key, width_key, height_key, rotation_key };
+		const void *values[] = { sink_id, queue, slot_number, width_number, height_number, rotation_number };
+
+		if (wired_remote_preview) {
+			/* (the remote client is given the queue otherwise -- the remote queue receiver -- so it is left out) */
+			const void *remote_keys[] = { section_key, slot_key, width_key, height_key, rotation_key };
+			const void *remote_values[] = { sink_id, slot_number, width_number, height_number, rotation_number };
+
+			payload = CFDictionaryCreate(NULL, remote_keys, remote_values, 5, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+		} else {
+			payload = CFDictionaryCreate(NULL, keys, values, 6, &kCFTypeDictionaryKeyCallBacks,
+			    &kCFTypeDictionaryValueCallBacks);
+		}
+	}
+	CFRelease(slot_number); CFRelease(width_number); CFRelease(height_number); CFRelease(rotation_number);
+	if (payload != NULL) {
+		object_setIvar(pipeline, ivar, (id)payload);
+		say("hakios: cameracaptured: the payload stashed: %s\n", object_text(payload));
+	} else {
+		say("hakios: cameracaptured: the payload could not be made\n");
+	}
+}
+static void (*original_set_preview_running)(id, SEL, BOOL);
+static BOOL state_getter(id self, const char *name);
+static id preview_sink_id;     /* the preview sink pipeline's sink ID, from its init */
 static void preview_path(void);
 static uintptr_t cache_slide(void);
 
@@ -328,6 +430,25 @@ replace_class_now(const char *class_name, const char *selector, const char *type
 	return true;
 }
 
+/* a method hooked whatever its type says (the ABI is known from the disassembly) */
+static bool
+replace_any(const char *class_name, const char *selector, IMP with, IMP *original)
+{
+	Class cls = objc_getClass(class_name);
+	Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(selector)) : NULL;
+
+	if (m == NULL) {
+		say("hakios: cameracaptured: no -[%s %s] to hook\n", class_name, selector);
+		return false;
+	}
+	if (original != NULL) {
+		*original = method_getImplementation(m);
+	}
+	method_setImplementation(m, with);
+	say("hakios: cameracaptured: -[%s %s] hooked, type %s\n", class_name, selector, method_getTypeEncoding(m));
+	return true;
+}
+
 static void
 flashlight_init(void)
 {
@@ -522,6 +643,209 @@ fourcc(unsigned code)
 
 /* No sample buffer at all (the silent audio source's) is not passed on: nodes take it into arrays and abort */
 /* the preview's way out: the image queue sink takes the buffers the window server shows */
+/* the photograph's last node: the sink is given the still image buffers */
+typedef void (*still_render_fn)(id, SEL, void *, id);
+static still_render_fn original_still_render;
+
+static void
+still_render(id self, SEL sel, void *sample_buffer, id input)
+{
+	static unsigned told;
+
+	if (sample_buffer != NULL && told < 5) {
+		id image = (id)CMSampleBufferGetImageBuffer((CMSampleBufferRef)sample_buffer);
+
+		told++;
+		say("hakios: cameracaptured: the still image sink is given %zux%zu %s, input %s\n",
+		    image != NULL ? CVPixelBufferGetWidth((CVPixelBufferRef)image) : 0,
+		    image != NULL ? CVPixelBufferGetHeight((CVPixelBufferRef)image) : 0,
+		    image != NULL ? fourcc(CVPixelBufferGetPixelFormatType((CVPixelBufferRef)image)) : "no image",
+		    object_text(input));
+	}
+	original_still_render(self, sel, sample_buffer, input);
+}
+
+/* and the session hears of the enqueue and of the first frame shown */
+typedef void (*enqueue_fn)(id, SEL, id, void *, BOOL);
+static enqueue_fn original_enqueue_attempt;
+
+static void
+enqueue_attempt(id self, SEL sel, id sink, void *sample, BOOL success)
+{
+	static unsigned told;
+
+	static unsigned successes, failures;
+
+	if (success) {
+		successes++;
+	} else {
+		failures++;
+	}
+	if (told++ < 10) {
+		say("hakios: cameracaptured: the image queue enqueue: success %d (%u yes, %u no)\n", (int)success, successes,
+		    failures);
+	}
+	original_enqueue_attempt(self, sel, sink, sample, success);
+}
+
+typedef void (*first_frame_fn)(id, SEL, id, long long);
+typedef void (*first_frame_config_fn)(id, SEL, id, long long, long long);
+static first_frame_fn original_first_frame;
+static first_frame_config_fn original_first_frame_config;
+
+static void
+first_frame(id self, SEL sel, id sink, long long host_time)
+{
+	say("hakios: cameracaptured: the image queue's first frame displayed at %lld\n", host_time);
+	original_first_frame(self, sel, sink, host_time);
+}
+
+static void
+first_frame_config(id self, SEL sel, id sink, long long host_time, long long started)
+{
+	say("hakios: cameracaptured: the image queue's first frame for the configuration displayed at %lld (started %lld)\n",
+	    host_time, started);
+	original_first_frame_config(self, sel, sink, host_time, started);
+}
+
+typedef void (*first_frame_timeout_fn)(id, SEL, id, BOOL);
+static first_frame_timeout_fn original_first_frame_timeout;
+
+static void
+first_frame_timeout(id self, SEL sel, id sink, BOOL timed_out)
+{
+	say("hakios: cameracaptured: the image queue's first frame: timed out %d\n", (int)timed_out);
+	original_first_frame_timeout(self, sel, sink, timed_out);
+}
+
+static void (*original_sink_prepare)(id, SEL);
+static void (*original_sink_make_live)(id, SEL);
+static void (*original_sink_frame_sender)(id, SEL);
+static void *(*original_sink_image_queue)(id, SEL);
+static unsigned (*original_sink_slot)(id, SEL);
+
+/* an ivar's value read where it is (not through the runtime's object path) */
+static void *
+raw_pointer(id object, const char *name)
+{
+	for (Class c = object_getClass(object); c != Nil; c = class_getSuperclass(c)) {
+		Ivar ivar = class_getInstanceVariable(c, name);
+
+		if (ivar != NULL) {
+			return *(void **)((char *)object + ivar_getOffset(ivar));
+		}
+	}
+	return NULL;
+}
+
+static long long
+raw_integer(id object, const char *name, int size)
+{
+	for (Class c = object_getClass(object); c != Nil; c = class_getSuperclass(c)) {
+		Ivar ivar = class_getInstanceVariable(c, name);
+
+		if (ivar != NULL) {
+			char *at = (char *)object + ivar_getOffset(ivar);
+
+			return size == 1 ? *(signed char *)at : size == 4 ? *(int *)at : *(long long *)at;
+		}
+	}
+	return -1;
+}
+
+typedef void (*sink_config_fn)(id, SEL, long long, id, id);
+static sink_config_fn original_sink_config;
+
+static void
+sink_configuration(id self, SEL sel, long long configuration, id format, id input)
+{
+	say("hakios: cameracaptured: the image queue sink's configuration %lld became live for %s, format %s\n",
+	    configuration, object_text(input), object_text(format));
+	original_sink_config(self, sel, configuration, format, input);
+	/*
+	 * The image queue exists by now (it is what makes the configuration live), and the
+	 * commit that made it sends the stashed payload just after this: stashed here, it goes.
+	 */
+	if (wired_preview_pipeline != NULL) {
+		say("hakios: cameracaptured:   the payload ivar after the live configuration: %s (sent %d)\n",
+		    object_text(attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")),
+		    (int)state_getter(wired_preview_pipeline, "imageQueueUpdatedNotificationSent"));
+		/*
+		 * The commit sent it before the application had attached its layer (v90: sent set 1,
+		 * and no ImageQueueUpdated in the application), so it is sent again now, with the
+		 * session's own post function (0x1b0ad30dc in the cache).
+		 */
+		if (wired_capture_session != NULL) {
+			CFStringRef notification = cache_string("kFigCaptureSessionVideoPreviewSinkNotification_ImageQueueUpdated");
+			id payload = attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration");
+
+			say("hakios: cameracaptured:   the notification %s, the payload %s\n", object_text((id)notification),
+			    object_text(payload));
+			if (notification != NULL && payload != NULL) {
+				uintptr_t slide = cache_slide();
+				void (*post)(id, id, id) = (void (*)(id, id, id))(0x1b0ad30dc + slide);
+
+				if (original_set_image_queue_sent != NULL) {
+					original_set_image_queue_sent(wired_preview_pipeline,
+					    sel_registerName("setImageQueueUpdatedNotificationSent:"), NO);
+				}
+				say("hakios: cameracaptured:   posting %p with session %s\n", post, object_text(wired_capture_session));
+				post(wired_capture_session, (id)notification, payload);
+				say("hakios: cameracaptured:   posted\n");
+				if (original_set_image_queue_sent != NULL) {
+					original_set_image_queue_sent(wired_preview_pipeline,
+					    sel_registerName("setImageQueueUpdatedNotificationSent:"), YES);
+				}
+			}
+		}
+	}
+}
+
+static void
+sink_prepare(id self, SEL sel)
+{
+	say("hakios: cameracaptured: the image queue sink prepares its configuration\n");
+	original_sink_prepare(self, sel);
+}
+
+static void
+sink_make_live(id self, SEL sel)
+{
+	say("hakios: cameracaptured: the image queue sink makes its configuration live\n");
+	original_sink_make_live(self, sel);
+}
+
+static void
+sink_frame_sender(id self, SEL sel)
+{
+	say("hakios: cameracaptured: the image queue sink makes its frame sender\n");
+	original_sink_frame_sender(self, sel);
+}
+
+static void *
+sink_image_queue(id self, SEL sel)
+{
+	void *queue = original_sink_image_queue(self, sel);
+	static unsigned told;
+
+	if (told++ < 8) {
+		say("hakios: cameracaptured: the image queue sink's image queue: %p\n", queue);
+	}
+	return queue;
+}
+
+static unsigned
+sink_slot(id self, SEL sel)
+{
+	unsigned slot = original_sink_slot(self, sel);
+	static unsigned told;
+
+	if (told++ < 8) {
+		say("hakios: cameracaptured: the image queue sink's slot: %u\n", slot);
+	}
+	return slot;
+}
+
 typedef void (*image_queue_render_fn)(id, SEL, void *, id);
 static image_queue_render_fn original_image_queue_render;
 
@@ -539,6 +863,48 @@ image_queue_render(id self, SEL selector, void *sample_buffer, id input)
 		told++;
 		say("hakios: cameracaptured: the image queue sink is given %zux%zu (image %s), input %s\n", width, height,
 		    image != NULL ? "yes" : "no", object_text(input));
+		if (told == 5) {
+			/* (the pointers where they are: the object path did not read them) */
+			say("hakios: cameracaptured:   its ivars now: imageQueue %p, frameSender %p, imageQueueContext %p, "
+			    "captureDevice %p, renderDelegate %p, previewTapDelegate %p, slot %lld, live configuration %lld, "
+			    "frames received %lld\n", raw_pointer(self, "_imageQueue"), raw_pointer(self, "_frameSender"),
+			    raw_pointer(self, "_imageQueueContext"), raw_pointer(self, "_captureDevice"),
+			    raw_pointer(self, "_renderDelegate"), raw_pointer(self, "_previewTapDelegate"),
+			    raw_integer(self, "_imageQueueSlot", 4), raw_integer(self, "_liveConfigurationID", 8),
+			    raw_integer(self, "_numFramesReceivedForCurrentConfiguration", 4));
+			if (original_sink_slot != NULL) {
+				say("hakios: cameracaptured:   its imageQueueSlot getter: %u\n", original_sink_slot(self, sel_registerName("imageQueueSlot")));
+			}
+			/* the session running: the post again, once (the one at became live was not seen by the application) */
+			{
+				static bool posted_again;
+				id payload = wired_preview_pipeline != NULL ?
+				    attribute_of(wired_preview_pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration") : NULL;
+
+				if (!posted_again && payload != NULL && wired_capture_session != NULL) {
+					CFStringRef notification = cache_string("kFigCaptureSessionVideoPreviewSinkNotification_ImageQueueUpdated");
+
+					posted_again = true;
+					if (notification != NULL) {
+						uintptr_t slide = cache_slide();
+						void (*post)(id, id, id) = (void (*)(id, id, id))(0x1b0ad30dc + slide);
+
+						if (original_set_image_queue_sent != NULL) {
+							original_set_image_queue_sent(wired_preview_pipeline,
+							    sel_registerName("setImageQueueUpdatedNotificationSent:"), NO);
+						}
+						say("hakios: cameracaptured:   posting again with the frames running: %p, %s, %s\n", post,
+						    object_text(wired_capture_session), object_text((id)notification));
+						post(wired_capture_session, (id)notification, payload);
+						say("hakios: cameracaptured:   posted again\n");
+						if (original_set_image_queue_sent != NULL) {
+							original_set_image_queue_sent(wired_preview_pipeline,
+							    sel_registerName("setImageQueueUpdatedNotificationSent:"), YES);
+						}
+					}
+				}
+			}
+		}
 	}
 	original_image_queue_render(self, selector, sample_buffer, input);
 }
@@ -1335,18 +1701,166 @@ alloc_instead(id self, SEL selector)
 /* the preview sink pipeline's init: the image queue sink node it is given (nil is the question) */
 typedef id (*preview_full_fn)(id, SEL, id, id, id, id, id, id, id, id, id, id, id, id, id);
 static preview_full_fn original_preview_full;
+static const char *preview_full_encoding;
 
 static id
 preview_full(id self, SEL sel, id configuration, id source_preview, id sensor_raw, id hue_map, id image_queue_sink,
     id graph, id name, id scheduler, id device, id tap, id zoom, id personal, id stills)
 {
-	say("hakios: cameracaptured: preview pipeline init: image queue sink node %s, source preview %s, stills %s\n",
-	    object_text(image_queue_sink), object_text(source_preview), object_text(stills));
+	/* who calls it, once or twice: the addresses without the cache's slide (to be matched on the host) */
+	{
+		static unsigned told;
+
+		if (told++ < 2) {
+			void *frames[24];
+			int count = backtrace(frames, 24);
+			uintptr_t slide = cache_slide();
+
+			say("hakios: cameracaptured: the preview pipeline init's backtrace (%d frame(s), slide %#lx):\n", count,
+			    (unsigned long)slide);
+			for (int i = 0; i < count; i++) {
+				say("hakios: cameracaptured:   #%d %#lx\n", i,
+				    (unsigned long)((((uintptr_t)frames[i]) & 0x0000ffffffffffffULL) - slide));
+			}
+		}
+	}
+	/*
+	 * The preview connection's output geometry: the movie pipeline's 1440x1080 came into
+	 * the resolution because the preview connection said nothing (Scion's note). The
+	 * source preview output's own format is written into it where it is 0.
+	 */
+	{
+		id connection = attribute_of(configuration, "videoPreviewSinkConnectionConfiguration");
+
+		if (connection == NULL) {
+			for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+				Ivar ivar = class_getInstanceVariable(c, "_videoPreviewSinkConnectionConfiguration");
+
+				if (ivar != NULL) {
+					connection = object_getIvar(configuration, ivar);
+					break;
+				}
+			}
+		}
+		if (connection != NULL) {
+			id source_format = attribute_of(source_preview, "format");
+			long width = 0, height = 0;
+			unsigned pixel = 0;
+			long was_width = 0, was_height = 0;
+			unsigned was_pixel = 0;
+			SEL width_sel = sel_registerName("outputWidth"), height_sel = sel_registerName("outputHeight");
+			SEL pixel_sel = sel_registerName("outputFormat");
+
+			if (source_format != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(source_format,
+			    sel_registerName("respondsToSelector:"), sel_registerName("width"))) {
+				width = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("width"));
+				height = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("height"));
+				pixel = (unsigned)((unsigned (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("pixelFormat"));
+			}
+			was_width = (long)((long (*)(id, SEL))objc_msgSend)(connection, width_sel);
+			was_height = (long)((long (*)(id, SEL))objc_msgSend)(connection, height_sel);
+			was_pixel = (unsigned)((unsigned (*)(id, SEL))objc_msgSend)(connection, pixel_sel);
+			say("hakios: cameracaptured: the preview connection: output %ldx%ld %s; the source preview's format %s\n",
+			    was_width, was_height, fourcc(was_pixel), object_text(source_format));
+			if (source_format != NULL && (was_width == 0 || was_height == 0 || was_pixel == 0)) {
+				((void (*)(id, SEL, long))objc_msgSend)(connection, sel_registerName("setOutputWidth:"), width);
+				((void (*)(id, SEL, long))objc_msgSend)(connection, sel_registerName("setOutputHeight:"), height);
+				((void (*)(id, SEL, unsigned))objc_msgSend)(connection, sel_registerName("setOutputFormat:"), pixel);
+				say("hakios: cameracaptured:   set to %ldx%ld %s\n", (long)((long (*)(id, SEL))objc_msgSend)(connection, width_sel),
+				    (long)((long (*)(id, SEL))objc_msgSend)(connection, height_sel),
+				    fourcc((unsigned)((unsigned (*)(id, SEL))objc_msgSend)(connection, pixel_sel)));
+			}
+		} else {
+			say("hakios: cameracaptured: no video preview connection configuration in %s\n", object_text(configuration));
+		}
+	}
+	if (image_queue_sink == nil) {
+		/*
+		 * None is given (v76: the fifth object is nil, from one field of the session object).
+		 * The configuration is said whole, and one is made here: the sink ID from it or from
+		 * the preview pipeline's own init, the audit token from it (or zeroes), the rest off.
+		 */
+		Class cls = objc_getClass("BWImageQueueSinkNode");
+		id sink_id = NULL;
+		void *token = NULL;
+		static unsigned char zero_token[32];
+
+		say_ivars(configuration, "the configuration");
+		/* (the ivars themselves: no getter answers for either) */
+		for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+			Ivar ivar = class_getInstanceVariable(c, "_sinkID");
+
+			if (ivar != NULL && sink_id == NULL) {
+				sink_id = object_getIvar(configuration, ivar);
+			}
+			ivar = class_getInstanceVariable(c, "_clientAuditToken");
+			if (ivar != NULL && token == NULL) {
+				token = (void *)((uint8_t *)configuration + ivar_getOffset(ivar));
+			}
+		}
+		if (sink_id == NULL) {
+			sink_id = preview_sink_id;
+		}
+		if (token == NULL) {
+			token = zero_token;
+		}
+		say("hakios: cameracaptured: sink ID %s, audit token %p\n", object_text(sink_id), token);
+		if (token != NULL) {
+			const unsigned *words = (const unsigned *)token;
+
+			say("hakios: cameracaptured:   audit token %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			    words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
+		}
+		say("hakios: cameracaptured: node class %s\n", cls != NULL ? class_getName(cls) : "none");
+		if (cls != NULL && sink_id != NULL) {
+			id node = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+
+			node = node != NULL ? ((id (*)(id, SEL, BOOL, BOOL, void *, id, BOOL, BOOL))objc_msgSend)(node,
+			    sel_registerName("initWithHFRSupport:ispJitterCompensationEnabled:clientAuditToken:sinkID:"
+			    "frameRateEnforcementEnabled:sharesBuffersWithPrimaryImageQueue:"), NO, NO, token, sink_id, NO, NO) : NULL;
+			say("hakios: cameracaptured: made image queue sink node %s\n", object_text(node));
+			if (device != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(node, sel_registerName("respondsToSelector:"),
+			    sel_registerName("setCaptureDevice:")) && raw_pointer(node, "_captureDevice") == NULL) {
+				((void (*)(id, SEL, id))objc_msgSend)(node, sel_registerName("setCaptureDevice:"), device);
+				say("hakios: cameracaptured:   its capture device set: %s\n", object_text(device));
+			}
+			say_ivars(node, "the image queue sink node");
+			if (node != NULL) {
+				image_queue_sink = node;
+			}
+		}
+	}
+	say("hakios: cameracaptured: preview pipeline init, %s: %s [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s] [%s]\n",
+	    preview_full_encoding != NULL ? preview_full_encoding : "(no encoding)",
+	    object_getClassName(configuration), object_getClassName(source_preview), object_getClassName(sensor_raw),
+	    object_getClassName(hue_map), object_getClassName(image_queue_sink), object_getClassName(graph),
+	    object_getClassName(name), object_getClassName(scheduler), object_getClassName(device),
+	    object_getClassName(tap), object_getClassName(zoom), object_getClassName(personal),
+	    object_getClassName(stills));
 	id made = original_preview_full(self, sel, configuration, source_preview, sensor_raw, hue_map, image_queue_sink,
 	    graph, name, scheduler, device, tap, zoom, personal, stills);
 
+	if (wired_capture_session == NULL) {
+		id candidates[] = { tap, zoom, personal };
+
+		for (unsigned i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && wired_capture_session == NULL; i++) {
+			if (candidates[i] == nil) {
+				continue;
+			}
+			for (Class c = object_getClass(candidates[i]); c != Nil; c = class_getSuperclass(c)) {
+				Ivar ivar = class_getInstanceVariable(c, "_captureSession");
+
+				if (ivar != NULL) {
+					wired_capture_session = object_getIvar(candidates[i], ivar);
+					break;
+				}
+			}
+		}
+		say("hakios: cameracaptured: the capture session under the arguments: %s\n", object_text(wired_capture_session));
+	}
 	say("hakios: cameracaptured:   made %s, its image queue sink node %s\n", object_text(made),
 	    object_text(attribute_of(made, "imageQueueSinkNode")));
+	wire_preview_sink_now(self, graph, source_preview, image_queue_sink, configuration);
 	return made;
 }
 
@@ -1360,6 +1874,10 @@ static id
 sink_pipeline_init(id self, SEL selector, id graph, id name, id sink)
 {
 	id made = original_sink_pipeline_init(self, selector, graph, name, sink);
+
+	if (is_class_named(self, "FigCaptureSessionPreviewSinkPipeline")) {
+		preview_sink_id = sink;
+	}
 
 	say("hakios: cameracaptured: -[FigCaptureSinkPipeline initWithGraph:%s name:%s sinkID:%s] = %s\n", object_text(graph),
 	    object_text(name), object_text(sink), object_text(made));
@@ -1376,6 +1894,9 @@ base_pipeline_init(id self, SEL selector, id graph, id name)
 	return made;
 }
 
+/* (the methods whose class was not there at the first look: tried again as the camera's graph is built) */
+static void late_hooks(void);
+
 /* every node the graph is given: the preview sink node is one of them, or it is not */
 typedef BOOL (*add_node_fn)(id, SEL, id, id *);
 static add_node_fn original_add_node;
@@ -1383,6 +1904,7 @@ static add_node_fn original_add_node;
 static BOOL
 add_node(id self, SEL selector, id node, id *error)
 {
+	late_hooks();
 	BOOL added = original_add_node(self, selector, node, error);
 	static unsigned told;
 
@@ -1582,6 +2104,113 @@ set_upstream(id self, SEL sel, id output)
 	original_set_upstream(self, sel, output);
 }
 
+/*
+ * The classes that have these selectors of their own, in one walk of the runtime class list: the
+ * methods wanted may be in an image loaded after this library's first look (CMCaptureCore and others).
+ * found[i] is the class of names[i] (Nil when nothing has it); the number found is returned.
+ */
+static unsigned
+classes_with_selectors(const char *const *names, Class *found, unsigned count)
+{
+	int total = objc_getClassList(NULL, 0);
+	unsigned got = 0;
+	bool *seen = calloc(count, sizeof(bool));
+
+	if (total <= 0 || seen == NULL) {
+		free(seen);
+		return 0;
+	}
+	Class *classes = malloc(sizeof(Class) * (unsigned)total);
+
+	if (classes != NULL) {
+		total = objc_getClassList(classes, total);
+		for (int i = 0; i < total && got < count; i++) {
+			unsigned methods_count = 0;
+			Method *methods = class_copyMethodList(classes[i], &methods_count);
+
+			for (unsigned j = 0; j < methods_count; j++) {
+				const char *name = sel_getName(method_getName(methods[j]));
+
+				for (unsigned k = 0; k < count; k++) {
+					if (!seen[k] && strcmp(name, names[k]) == 0) {
+						found[k] = classes[i];
+						seen[k] = true;
+						got++;
+					}
+				}
+			}
+			free(methods);
+		}
+		free(classes);
+	}
+	free(seen);
+	return got;
+}
+
+/* the still image request's steps: where it stops is the question (the sink is given nothing) */
+struct still_step { const char *name; IMP original; };
+static struct still_step still_steps[8];
+static unsigned still_step_count;
+
+static void
+still_step_hook(id self, SEL sel, id argument)
+{
+	const char *name = sel_getName(sel);
+
+	say("hakios: cameracaptured: still image: -%s(%s)\n", name, object_text(argument));
+	for (unsigned i = 0; i < still_step_count; i++) {
+		if (strcmp(still_steps[i].name, name) == 0) {
+			/* (one argument, given back: the original's x2 must not be what say() left there) */
+			((void (*)(id, SEL, id))still_steps[i].original)(self, sel, argument);
+			return;
+		}
+	}
+}
+
+/* the same for the request's methods that return a status */
+struct int_step { const char *name; IMP original; };
+static struct int_step int_steps[8];
+static unsigned int_step_count;
+
+static int
+int_step_hook(id self, SEL sel, id arg)
+{
+	const char *name = sel_getName(sel);
+	int made = 0;
+
+	for (unsigned i = 0; i < int_step_count; i++) {
+		if (strcmp(int_steps[i].name, name) == 0) {
+			made = ((int (*)(id, SEL, id))int_steps[i].original)(self, sel, arg);
+			break;
+		}
+	}
+	say("hakios: cameracaptured: still image: -%s(%s) -> %d\n", name, object_text(arg), made);
+	return made;
+}
+
+/* the device's prepare (the block it is given), and the capture that starts */
+typedef void (*prepare_still_fn)(id, SEL, id, id);
+static prepare_still_fn original_prepare_still;
+static void
+prepare_still_hook(id self, SEL sel, id settings, id handler)
+{
+	say("hakios: cameracaptured: still image: -prepareToCaptureStillImageNowWithSettings: (settings %s, handler %s)\n",
+	    object_text(settings), object_text(handler));
+	original_prepare_still(self, sel, settings, handler);
+}
+
+typedef int (*capture3_fn)(id, SEL, id, id, id);
+static capture3_fn original_capture3;
+static int
+capture3_hook(id self, SEL sel, id settings, id capture_settings, id bundle)
+{
+	int made = original_capture3(self, sel, settings, capture_settings, bundle);
+
+	say("hakios: cameracaptured: still image: -captureStillImageNowWithSettings:captureSettings:assetBundle: -> %d (settings %s)\n",
+	    made, object_text(settings));
+	return made;
+}
+
 /* the operation a graph waited too long for: it traps with this, and the names are in its arguments */
 typedef void (*timeout_fn)(id, SEL, id, id, id);
 static timeout_fn original_timeout;
@@ -1674,6 +2303,7 @@ graph_commit_configuration(id self, SEL selector, long long configuration, id *e
 {
 	BOOL committed;
 
+	try_timeout_hooks(self);
 	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error:, before\n", configuration);
 	committed = original_commit(self, selector, configuration, error);
 	say("hakios: cameracaptured: BWGraph -commitConfigurationWithID:%lld error: %d, error %s\n", configuration,
@@ -1688,6 +2318,25 @@ static resolve_format_fn original_format_by_resolving;
 
 /* the output's format, while its connection resolves: for requirements with no dimensions at all */
 static id resolving_output_format;
+
+/* the pixel formats a format can be forced with (a lossless or private one upsets CMCapture: "Unknown pixel
+ * format (l64r)") */
+static bool
+safe_pixel_format(unsigned format)
+{
+	switch (format) {
+	case 0x34323066: case 0x34323076:     /* 420f, 420v */
+	case 0x78343230: case 0x78663230:     /* x420, xf20 */
+	case 0x78343232: case 0x70343232:     /* x422, p422 */
+	case 0x42475241:                     /* BGRA */
+	case 0x4c303130: case 0x4c303136:     /* L010, L016 */
+	case 0x70343230: case 0x70663230:     /* p420, pf20 */
+	case 0x79757666: case 0x79757673:     /* yuvf, yuvs */
+		return true;
+	default:
+		return false;
+	}
+}
 
 /* a class in the object's chain */
 static bool
@@ -1946,6 +2595,48 @@ dump_connection(id connection)
 	}
 }
 
+/* a boot argument (camstill=0 turns this library's still image interventions off, an experiment) */
+static bool
+boot_arg(const char *wanted)
+{
+	char args[1024];
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	args[size] = '\0';
+	return strstr(args, wanted) != NULL;
+}
+
+static bool
+camstill(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		on = boot_arg("camstill=0") ? 0 : 1;
+		say("hakios: cameracaptured: the still image interventions are %s%s\n", on ? "on" : "off",
+		    on ? "" : " (camstill=0)");
+	}
+	return on != 0;
+}
+
+/* is this connection one of the still image pipeline's (its output or input named so)? */
+static bool
+still_connection(id output, id input)
+{
+	const char *names[4] = { object_text(attribute_of(output, "name")), object_text(attribute_of(input, "name")),
+		object_text(output), object_text(input) };
+
+	for (unsigned i = 0; i < 4; i++) {
+		if (names[i] != NULL && (strstr(names[i], "Still") != NULL || strstr(names[i], "still") != NULL)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
  * The output of the connection whose format will not resolve is a passthrough
  * output without a format (v56: passthrough 1, driving input 0, resolved format
@@ -1962,6 +2653,20 @@ resolve_connection(id self, SEL selector)
 	id configuration = attribute_of(output, "primaryMediaConfiguration");
 	int passthrough = -1;
 	BOOL resolved;
+
+	if (!camstill()) {
+		/* (the experiment: only the still image connections are left to the graph, nothing forced on them) */
+		bool still = still_connection(output, input);
+		static unsigned told;
+
+		if (told++ < 20) {
+			say("hakios: cameracaptured: camstill=0: %s -> %s: %s\n", object_text(output), object_text(input),
+			    still ? "still image, the graph resolves it" : "not still image, forced as before");
+		}
+		if (still) {
+			return original_resolve_connection(self, selector);
+		}
+	}
 
 	if (configuration != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(configuration,
 	    sel_registerName("respondsToSelector:"), sel_registerName("passthroughMode")) &&
@@ -2067,6 +2772,13 @@ resolve_connection(id self, SEL selector)
 		}
 		if (output_format != NULL && !is_class_named(output_format, "BWVideoFormat")) {
 			say("hakios: cameracaptured: nothing to force: %s is no video format\n", object_text(output_format));
+			output_format = NULL;
+		}
+		if (output_format != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(output_format,
+		    sel_registerName("respondsToSelector:"), sel_registerName("pixelFormat")) &&
+		    !safe_pixel_format((unsigned)((unsigned (*)(id, SEL))objc_msgSend)(output_format, sel_registerName("pixelFormat")))) {
+			say("hakios: cameracaptured: nothing to force: the format's pixel format %s is not one to give\n",
+			    fourcc((unsigned)((unsigned (*)(id, SEL))objc_msgSend)(output_format, sel_registerName("pixelFormat"))));
 			output_format = NULL;
 		}
 		if (output_format != NULL && input != NULL) {
@@ -2731,10 +3443,19 @@ static id
 attributes_port_type(id self, SEL selector)
 {
     int position = original_position != NULL ? original_position(self, sel_registerName("position")) : 0;
-    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : CFSTR("PortTypeBack");
+    int device_type = original_device_type != NULL ? original_device_type(self, sel_registerName("deviceType")) : 0;
+    id uid = attribute_of(self, "uniqueID");
+    const char *text = uid != NULL ? object_text(uid) : NULL;
+    /* 3 is Tele and 7 SuperWide in CMCapture's device types (BWStringFromCaptureDeviceType) */
+    bool tele = device_type == 3;
+    bool ultra = !tele && ((text != NULL && strstr(text, ":2") != NULL) || device_type == 7);
+    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : tele ? CFSTR("PortTypeBackTelephoto") :
+        ultra ? CFSTR("PortTypeBackSuperWide") : CFSTR("PortTypeBack");
+    const char *name = position == 2 ? "PortTypeFront" : tele ? "PortTypeBackTelephoto" :
+        ultra ? "PortTypeBackSuperWide" : "PortTypeBack";
 
-    say("hakios: cameracaptured: source attribute portType asked: position %d -> %s\n", position,
-        position == 2 ? "PortTypeFront" : "PortTypeBack");
+    say("hakios: cameracaptured: source attribute portType asked: position %d, deviceType %d, uniqueID %s -> %s\n", position,
+        device_type, text != NULL ? text : "?", name);
     return (id)type;
 }
 
@@ -3020,7 +3741,9 @@ camera_init(void)
 
 		if (m != NULL && types_are(m, "@@:@@@@@@@@@@@@@")) {
 			original_preview_full = (preview_full_fn)method_setImplementation(m, (IMP)preview_full);
-			say("hakios: cameracaptured: FigCapturePreviewSinkPipeline init (with image queue sink node) hooked\n");
+			preview_full_encoding = method_getTypeEncoding(m);
+			say("hakios: cameracaptured: FigCapturePreviewSinkPipeline init (with image queue sink node) hooked, type %s\n",
+			    preview_full_encoding);
 		} else {
 			say("hakios: cameracaptured: no FigCapturePreviewSinkPipeline init of 13 objects (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
@@ -3101,9 +3824,69 @@ camera_init(void)
 		}
 	}
 	{
+		IMP was;
+
+		if (replace_any("BWStillImageSampleBufferSinkNode", "renderSampleBuffer:forInput:", (IMP)still_render, &was)) {
+			original_still_render = (still_render_fn)was;
+		}
+	}
+	{
+		IMP was;
+
+		if (replace_any("BWFigCaptureSession", "imageQueueSinkNode:didAttemptToEnqueuePreviewSampleBuffer:withSuccess:",
+		    (IMP)enqueue_attempt, &was)) {
+			original_enqueue_attempt = (enqueue_fn)was;
+		}
+		if (replace("BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrame:atHostTime:", "v@:@q",
+		    (IMP)first_frame, &was)) {
+			original_first_frame = (first_frame_fn)was;
+			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNodeDidDisplayFirstFrame:atHostTime: hooked\n");
+		}
+		if (replace("BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrameForCurrentConfiguration:atHostTime:withPreviewStartedTime:",
+		    "v@:@qq", (IMP)first_frame_config, &was)) {
+			original_first_frame_config = (first_frame_config_fn)was;
+			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNodeDidDisplayFirstFrameForCurrentConfiguration:atHostTime:withPreviewStartedTime: hooked\n");
+		}
+		if (replace("BWFigCaptureSession", "imageQueueSinkNodeDidDisplayFirstFrame:timedOut:", "v@:@B",
+		    (IMP)first_frame_timeout, &was)) {
+			original_first_frame_timeout = (first_frame_timeout_fn)was;
+			say("hakios: cameracaptured: BWFigCaptureSession -imageQueueSinkNodeDidDisplayFirstFrame:timedOut: hooked\n");
+		}
+	}
+	{
 		Class cls = objc_getClass("BWImageQueueSinkNode");
 		IMP was;
 
+		if (cls != NULL) {
+			unsigned count = 0;
+			Method *methods = class_copyMethodList(cls, &count);
+
+			say("hakios: cameracaptured: BWImageQueueSinkNode, %u method(s):\n", count);
+			for (unsigned i = 0; i < count; i++) {
+				say("hakios: cameracaptured:   -%s type %s\n", sel_getName(method_getName(methods[i])),
+				    method_getTypeEncoding(methods[i]));
+			}
+			free(methods);
+		}
+		if (replace("BWImageQueueSinkNode", "prepareForCurrentConfigurationToBecomeLive", "v@:", (IMP)sink_prepare, &was)) {
+			original_sink_prepare = (void (*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "_makeCurrentConfigurationLive", "v@:", (IMP)sink_make_live, &was)) {
+			original_sink_make_live = (void (*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "_createFrameSender", "v@:", (IMP)sink_frame_sender, &was)) {
+			original_sink_frame_sender = (void (*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "imageQueue", "^v@:", (IMP)sink_image_queue, &was)) {
+			original_sink_image_queue = (void *(*)(id, SEL))was;
+		}
+		if (replace("BWImageQueueSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:", "v@:q@@",
+		    (IMP)sink_configuration, &was)) {
+			original_sink_config = (sink_config_fn)was;
+		}
+		if (replace("BWImageQueueSinkNode", "imageQueueSlot", "I@:", (IMP)sink_slot, &was)) {
+			original_sink_slot = (unsigned (*)(id, SEL))was;
+		}
 		if (replace("BWImageQueueSinkNode", "renderSampleBuffer:forInput:", "v@:^{}@", (IMP)image_queue_render, &was)) {
 			original_image_queue_render = (image_queue_render_fn)was;
 			say("hakios: cameracaptured: BWImageQueueSinkNode -renderSampleBuffer:forInput: hooked\n");
@@ -3309,6 +4092,1243 @@ preview_path(void)
 	}
 }
 
+/* the graph's timeout chain: the wait, the timeout, and the offending nodes it names */
+typedef void (*attr_timeout_fn)(id, SEL, BOOL);
+static attr_timeout_fn original_attr_timeout;
+static void
+attr_timeout_hook(id self, SEL sel, BOOL stopping)
+{
+	say("hakios: cameracaptured: the graph's attribute timeout begins (stopping %d)\n", (int)stopping);
+	original_attr_timeout(self, sel, stopping);
+	say("hakios: cameracaptured: the graph's attribute timeout ends\n");
+}
+
+typedef void (*graph_wait_fn)(id, SEL);
+static graph_wait_fn original_graph_wait;
+static void
+graph_wait_hook(id self, SEL sel)
+{
+	say("hakios: cameracaptured: waiting for the graph's start or commit to complete\n");
+	original_graph_wait(self, sel);
+	say("hakios: cameracaptured: the graph's start or commit is complete\n");
+}
+
+static bool timeout_hooked, attr_hooked, wait_hooked;
+
+/*
+ * The start group is entered for every sink and left by the block
+ * notifyWhenConfigurationID:becomesLive: keeps until the sink is live. The QuickTime
+ * movie sink never becomes live (its chain stops above it), so for it the block is
+ * called at once -- once per block, a dispatch_group_leave twice would crash -- and the
+ * original is not called (it would keep the block for ever).
+ */
+struct block_layout { void *isa; int flags; int reserved; void (*invoke)(void *); };
+extern void *_Block_copy(const void *);
+extern void _Block_release(const void *);
+
+struct block_call { void *block; const char *what; long long configuration; };
+static void
+block_call_run(void *context)
+{
+	struct block_call *call = context;
+	void (*invoke)(void *) = ((struct block_layout *)call->block)->invoke;
+
+	say("hakios: cameracaptured:   the copied block %p (invoke %p) is called now: %s, configuration %lld\n",
+	    call->block, (void *)invoke, call->what, call->configuration);
+	invoke(call->block);
+	_Block_release(call->block);
+	free(call);
+}
+
+/* a little later: the caller of the notify has returned, and the group is left off its stack */
+static void
+call_block_later(id block, const char *what, long long configuration)
+{
+	struct block_call *call = malloc(sizeof(*call));
+
+	if (call == NULL) {
+		return;
+	}
+	call->block = _Block_copy(block);
+	call->what = what;
+	call->configuration = configuration;
+	if (call->block == NULL) {
+		free(call);
+		return;
+	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
+	    call, block_call_run);
+}
+static id blocks_done[16];
+static unsigned blocks_done_count;
+
+static bool
+block_was_done(id block)
+{
+	for (unsigned i = 0; i < blocks_done_count; i++) {
+		if (blocks_done[i] == block) {
+			return true;
+		}
+	}
+	return false;
+}
+
+typedef void (*notify_fn)(id, SEL, long long, id);
+struct notify_owner { Class cls; SEL sel; IMP original; bool has_config; };
+static struct notify_owner notify_owners[24];
+static unsigned notify_owner_count;
+
+static void
+notify_hook(id self, SEL sel, long long configuration, id block)
+{
+	Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
+	BOOL is_qt = qt != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), qt);
+
+	Ivar live = class_getInstanceVariable(object_getClass(self), "_liveConfigurationID");
+	long long live_id = -1;
+
+	if (live != NULL) {
+		memcpy(&live_id, (char *)self + ivar_getOffset(live), sizeof(live_id));
+	}
+	say("hakios: cameracaptured: notifyWhenConfigurationID:%lld becomesLive: %s, quicktime %d, live ID %lld, block %s\n",
+	    configuration, object_getClassName(self), (int)is_qt, live_id, block != NULL ? "set" : "nil");
+	if (is_qt) {
+		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
+			blocks_done[blocks_done_count++] = block;
+			call_block_later(block, "becomesLive", configuration);
+		}
+		return;
+	}
+	for (Class c = object_getClass(self); c != Nil; c = class_getSuperclass(c)) {
+		for (unsigned i = 0; i < notify_owner_count; i++) {
+			if (notify_owners[i].cls == c && notify_owners[i].sel == sel && notify_owners[i].has_config) {
+				((notify_fn)notify_owners[i].original)(self, sel, configuration, block);
+				return;
+			}
+		}
+	}
+	say("hakios: cameracaptured: notifyWhenConfigurationID: no original for %s\n", object_getClassName(self));
+}
+
+/* notifyWhenActive: / notifyWhenIdle: take only the block */
+typedef void (*notify_state_fn)(id, SEL, id);
+static void
+notify_state_hook(id self, SEL sel, id block)
+{
+	Class qt = objc_getClass("BWQuickTimeMovieFileSinkNode");
+	BOOL is_qt = qt != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(self, sel_registerName("isKindOfClass:"), qt);
+
+	say("hakios: cameracaptured: -%s: %s, quicktime %d, block %s\n", sel_getName(sel), object_getClassName(self),
+	    (int)is_qt, block != NULL ? "set" : "nil");
+	if (is_qt) {
+		const char *name = sel_getName(sel);
+
+		if (strcmp(name, "notifyWhenIdle:") == 0) {
+			/* (the idle block is the graph's guarantee that the pipeline queues are drained: only registered) */
+			for (unsigned i = 0; i < notify_owner_count; i++) {
+				if (notify_owners[i].sel == sel && !notify_owners[i].has_config) {
+					((notify_state_fn)notify_owners[i].original)(self, sel, block);
+					break;
+				}
+			}
+			return;
+		}
+		if (block != NULL && !block_was_done(block) && blocks_done_count < 16) {
+			blocks_done[blocks_done_count++] = block;
+			call_block_later(block, name, 0);
+		}
+		return;
+	}
+	for (Class c = object_getClass(self); c != Nil; c = class_getSuperclass(c)) {
+		for (unsigned i = 0; i < notify_owner_count; i++) {
+			if (notify_owners[i].cls == c && notify_owners[i].sel == sel && !notify_owners[i].has_config) {
+				((notify_state_fn)notify_owners[i].original)(self, sel, block);
+				return;
+			}
+		}
+	}
+	say("hakios: cameracaptured: -%s: no original for %s\n", sel_getName(sel), object_getClassName(self));
+}
+
+typedef void (*mrc_render_fn)(id, SEL, void *, id);
+static mrc_render_fn original_mrc_render;
+static void
+mrc_render(id self, SEL sel, void *sample, id input)
+{
+	Ivar ivar = class_getInstanceVariable(object_getClass(self), "_sampleBufferProcessor");
+	id processor = ivar != NULL ? object_getIvar(self, ivar) : NULL;
+	static unsigned told;
+
+	if (ivar != NULL && processor == NULL) {
+		if (told++ < 8) {
+			say("hakios: cameracaptured: BWMRCNode has no sample buffer processor: the buffer is dropped\n");
+		}
+		return;
+	}
+	if (ivar == NULL && told++ < 1) {
+		say("hakios: cameracaptured: BWMRCNode has no _sampleBufferProcessor ivar: the guard cannot hold\n");
+	}
+	original_mrc_render(self, sel, sample, input);
+}
+
+typedef int (*int_getter_fn)(id, SEL);
+static int_getter_fn original_source_state;
+static int
+source_state(id self, SEL sel)
+{
+	int state = original_source_state(self, sel);
+	static unsigned told;
+
+	if (told++ < 8) {
+		say("hakios: cameracaptured: %s -sourceStartState = %d\n", object_getClassName(self), state);
+	}
+	return state;
+}
+
+typedef void (*bool_setter_fn)(id, SEL, BOOL);
+static bool_setter_fn original_transition_state;
+static void
+transition_state(id self, SEL sel, BOOL stopping)
+{
+	say("hakios: cameracaptured: %s -transitionStateForMakeOutputsLiveWithWillBeStoppedImmediately:%d\n",
+	    object_getClassName(self), (int)stopping);
+	original_transition_state(self, sel, stopping);
+}
+
+/* the movie sink's inputs, as they are: what it has connected and what it does not */
+static void
+dump_inputs(id node, const char *label)
+{
+	id inputs = attribute_of(node, "inputs");
+	long count = inputs != NULL ? ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) : -1;
+
+	say("hakios: cameracaptured: %s inputs: %ld\n", label, count);
+	for (long j = 0; j < count && j < 12; j++) {
+		id input = ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), j);
+
+		say("hakios: cameracaptured:   %ld %s %s\n", j, object_getClassName(input), object_text(input));
+	}
+}
+
+/* the movie sink says it has a non-live configuration for ever: say NO, the photograph does not need it */
+typedef BOOL (*bool_method_fn)(id, SEL);
+static bool_method_fn original_qt_has_nonlive;
+static BOOL
+qt_has_nonlive(id self, SEL sel)
+{
+	BOOL was = original_qt_has_nonlive(self, sel);
+	static unsigned told;
+
+	if (told++ < 8) {
+		say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -hasNonLiveConfigurationChanges = %d -> NO\n", (int)was);
+		dump_inputs(self, "BWQuickTimeMovieFileSinkNode");
+	}
+	return NO;
+}
+
+typedef void (*live_method_fn)(id, SEL);
+static live_method_fn original_qt_prepare, original_source_make_live, original_source_prepare;
+static void
+qt_prepare(id self, SEL sel)
+{
+	static unsigned told;
+
+	if (told++ < 4) {
+		say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -prepareForCurrentConfigurationToBecomeLive: begins\n");
+		dump_inputs(self, "BWQuickTimeMovieFileSinkNode");
+	}
+	original_qt_prepare(self, sel);
+	if (told <= 4) {
+		say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -prepareForCurrentConfigurationToBecomeLive: ends\n");
+	}
+}
+
+static void
+source_make_live(id self, SEL sel)
+{
+	say("hakios: cameracaptured: %s -makeCurrentConfigurationLive: begins\n", object_getClassName(self));
+	original_source_make_live(self, sel);
+	say("hakios: cameracaptured: %s -makeCurrentConfigurationLive: ends\n", object_getClassName(self));
+}
+
+static void
+source_prepare(id self, SEL sel)
+{
+	say("hakios: cameracaptured: %s -prepareForCurrentConfigurationToBecomeLive: begins\n", object_getClassName(self));
+	original_source_prepare(self, sel);
+	say("hakios: cameracaptured: %s -prepareForCurrentConfigurationToBecomeLive: ends\n", object_getClassName(self));
+}
+
+typedef void (*did_become_live_fn)(id, SEL, long long, id, id);
+static did_become_live_fn original_qt_did_become_live;
+static void
+qt_did_become_live(id self, SEL sel, long long configuration, id format, id input)
+{
+	say("hakios: cameracaptured: BWQuickTimeMovieFileSinkNode -configurationWithID:%lld updatedFormat:%s didBecomeLiveForInput:%s\n",
+	    configuration, object_text(format), object_text(input));
+	original_qt_did_become_live(self, sel, configuration, format, input);
+}
+
+/* the session's still image coordinator preparing a photograph: the first step of the request */
+typedef void (*will_prepare_fn)(id, SEL, id, id, BOOL);
+static will_prepare_fn original_will_prepare;
+static void
+will_prepare_hook(id self, SEL sel, id coordinator, id settings, BOOL client_initiated)
+{
+	say("hakios: cameracaptured: still image: -stillImageCoordinator:willPrepareStillImageCaptureWithSettings: coordinator %s, settings %s, client initiated %d\n",
+	    object_text(coordinator), object_text(settings), (int)client_initiated);
+	original_will_prepare(self, sel, coordinator, settings, client_initiated);
+}
+
+/*
+ * The timeout method is not in BWGraph's method list, so it is hooked where it is: its entry,
+ * after the null-self guard, is three instructions (pacibsp, the frame, a pair saved). They are
+ * replaced by a branch to timeout_entry (adrp/add/br, all within 4 GB), and the hook prints the
+ * description, the brief reason and the offending nodes, then returns to the call site as if the
+ * timeout had returned (the graph goes on instead of trapping).
+ */
+/* is there a readable page at this address (asked of the VM, never by reading it first)? */
+static bool
+readable(uintptr_t at)
+{
+	vm_address_t page = at & ~(uintptr_t)(vm_page_size - 1);
+	vm_size_t size = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+
+	if (vm_region_64(mach_task_self(), &page, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count,
+	    &object) != KERN_SUCCESS) {
+		return false;
+	}
+	return at >= page && at + sizeof(uintptr_t) <= page + size && (info.protection & VM_PROT_READ) != 0;
+}
+
+/*
+ * A description only when the pointer is surely an object's: its page is readable, and so is
+ * the page of the word its isa would be. Data pointers may be signed, so the pointer is tried
+ * as it is and stripped with the data keys. Anything else is the address in hex -- the timeout's
+ * arguments are not all objects (v112: one was 1, and description on it took far 1).
+ */
+static const char *
+safe_object_text(void *pointer)
+{
+	static char buffers[4][64];
+	static unsigned n;
+	char *hex = buffers[n++ % 4];
+	uintptr_t at = (uintptr_t)pointer;
+	uintptr_t tries[3] = { at, (uintptr_t)ptrauth_strip(pointer, ptrauth_key_asda),
+		(uintptr_t)ptrauth_strip(pointer, ptrauth_key_asia) };
+
+	for (unsigned i = 0; i < 3; i++) {
+		uintptr_t tried = tries[i];
+
+		if (tried >= 0x100000000ULL && readable(tried) && readable(*(uintptr_t *)tried)) {
+			return object_text((id)tried);
+		}
+	}
+	snprintf(hex, 64, "%#lx (page %s, isa page %s)", (unsigned long)at, readable(at) ? "readable" : "not",
+	    at >= 0x100000000ULL && readable(at) ? (readable(*(uintptr_t *)at) ? "readable" : "not") : "not asked");
+	return hex;
+}
+
+/* the private wait, entered by an inline patch: it is void, and nothing after it is done here */
+static void
+wait_bypass_entry(id self, SEL sel)
+{
+	static unsigned told;
+	dispatch_group_t group = self != NULL ? *(dispatch_group_t *)((char *)self + 0xb0) : NULL;
+	const char *which = "_startGroup";
+
+	if (group == NULL && self != NULL) {
+		group = *(dispatch_group_t *)((char *)self + 0xb8);
+		which = "_commitGroup";
+	}
+	if (told++ < 4) {
+		say("hakios: cameracaptured: _waitForStartOrCommitToComplete bypassed (inline patch), %s %p\n", which, group);
+	}
+	if (group != NULL) {
+		/* (not released: the blocks that would leave it may run after this; a leaked group is safer) */
+		*(void **)((char *)self + (strcmp(which, "_startGroup") == 0 ? 0xb0 : 0xb8)) = NULL;
+	}
+}
+
+static void
+timeout_entry(id self, SEL sel, id description, id arg3, id arg4)
+{
+	uintptr_t from = (uintptr_t)__builtin_return_address(0);
+	void *frames[16];
+	int frame_count;
+
+	/* the raw registers first: nothing is read through them before this line */
+	say("hakios: cameracaptured: TIMEOUT ENTRY: self %lx sel %lx description %lx arg3 %lx arg4 %lx from %lx\n",
+	    (unsigned long)self, (unsigned long)sel, (unsigned long)description, (unsigned long)arg3, (unsigned long)arg4,
+	    (unsigned long)from);
+	dump_graph_groups(self, "timeout entry");
+	say("hakios: cameracaptured:   description %s\n", safe_object_text(description));
+	say("hakios: cameracaptured:   arg3 %s\n", safe_object_text(arg3));
+	if (readable((uintptr_t)arg3) && readable((uintptr_t)arg3 + 56)) {
+		const uint64_t *words = (const uint64_t *)arg3;
+
+		say("hakios: cameracaptured:   arg3's 64 bytes: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
+		    (unsigned long long)words[0], (unsigned long long)words[1], (unsigned long long)words[2],
+		    (unsigned long long)words[3], (unsigned long long)words[4], (unsigned long long)words[5],
+		    (unsigned long long)words[6], (unsigned long long)words[7]);
+	}
+	{
+		static bool tried;
+		uintptr_t slide = cache_slide();
+
+		if (!tried && slide != 0 && self != NULL) {
+			typedef id (*collect_fn)(id, SEL, BOOL);
+			collect_fn collect = (collect_fn)(slide + 0x1b109db98UL);
+			id nodes = collect(self, sel_registerName("_collectOffendingNodesAfterGraphTimeoutWithStopping:"), YES);
+
+			tried = true;
+			say("hakios: cameracaptured:   collected %s\n", safe_object_text(nodes));
+			if (nodes != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(nodes, sel_registerName("respondsToSelector:"),
+			    sel_registerName("count"))) {
+				long count = ((long (*)(id, SEL))objc_msgSend)(nodes, sel_registerName("count"));
+
+				say("hakios: cameracaptured:   collected count %ld\n", count);
+				for (long j = 0; j < count && j < 10; j++) {
+					id node = ((id (*)(id, SEL, long))objc_msgSend)(nodes, sel_registerName("objectAtIndex:"), j);
+
+					say("hakios: cameracaptured:     %ld %s %s\n", j, object_getClassName(node),
+					    object_text(attribute_of(node, "name")));
+				}
+			}
+		}
+	}
+	frame_count = backtrace(frames, 16);
+	say("hakios: cameracaptured:   backtrace (%d):\n", frame_count);
+	for (int i = 0; i < frame_count; i++) {
+		say("hakios: cameracaptured:     %d %lx\n", i, (unsigned long)(uintptr_t)frames[i]);
+	}
+}
+
+static uint32_t
+arm64_adrp(unsigned rd, uintptr_t at, uintptr_t target)
+{
+	int64_t pages = ((int64_t)(target & ~(uintptr_t)0xfff) - (int64_t)(at & ~(uintptr_t)0xfff)) >> 12;
+	uint32_t imm = (uint32_t)(pages & 0x1fffff);
+
+	return 0x90000000u | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | rd;
+}
+
+static uint32_t
+arm64_add_imm(unsigned rd, unsigned rn, unsigned imm12)
+{
+	return 0x91000000u | ((imm12 & 0xfff) << 10) | (rn << 5) | rd;
+}
+
+static void
+patch_timeout_entry(void)
+{
+	static bool tried;
+	uintptr_t slide = cache_slide(), at, target, page;
+	uint32_t *words, patch[3];
+	int64_t delta;
+	kern_return_t kr;
+
+	if (tried) {
+		return;
+	}
+	tried = true;
+	if (slide == 0) {
+		say("hakios: cameracaptured: no slide: the timeout entry is left alone\n");
+		return;
+	}
+	at = slide + 0x1b0efaad4UL;
+	target = (uintptr_t)ptrauth_strip((void *)timeout_entry, ptrauth_key_function_pointer);
+	words = (uint32_t *)at;
+	if (words[0] != 0xd503237fu || words[1] != 0xd10243ffu || words[2] != 0xa90657f6u) {
+		say("hakios: cameracaptured: the timeout entry is not the expected code (%08x %08x %08x): left alone\n",
+		    words[0], words[1], words[2]);
+		return;
+	}
+	delta = (int64_t)(target & ~(uintptr_t)0xfff) - (int64_t)(at & ~(uintptr_t)0xfff);
+	if (delta > (int64_t)(0xfffffULL << 12) || delta < -(int64_t)(0x100000ULL << 12)) {
+		say("hakios: cameracaptured: the timeout entry is out of reach (%p from %p): left alone\n", (void *)target,
+		    (void *)at);
+		return;
+	}
+	patch[0] = arm64_adrp(16, at, target);
+	patch[1] = arm64_add_imm(16, 16, (unsigned)(target & 0xfff));
+	patch[2] = 0xd61f0200u;                  /* br x16 */
+	page = at & ~(uintptr_t)(vm_page_size - 1);
+	kr = vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		say("hakios: cameracaptured: the timeout entry's page cannot be written (%d): left alone\n", kr);
+		return;
+	}
+	words[0] = patch[0];
+	words[1] = patch[1];
+	words[2] = patch[2];
+	vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)at, 12);
+	say("hakios: cameracaptured: the timeout entry patched to %p (from %p)\n", (void *)target, (void *)at);
+}
+
+/* the same for _waitForStartOrCommitToComplete: its first three instructions go, a branch to the bypass comes */
+static void
+patch_wait_entry(void)
+{
+	static bool tried;
+	uintptr_t slide = cache_slide(), at, target, page;
+	uint32_t *words, patch[3];
+	int64_t delta;
+	kern_return_t kr;
+
+	if (tried) {
+		return;
+	}
+	tried = true;
+	if (slide == 0) {
+		say("hakios: cameracaptured: no slide: the wait entry is left alone\n");
+		return;
+	}
+	at = slide + 0x1b0bfae50UL;
+	target = (uintptr_t)ptrauth_strip((void *)wait_bypass_entry, ptrauth_key_function_pointer);
+	words = (uint32_t *)at;
+	if (words[0] != 0xd503237fu || words[1] != 0xd10483ffu || words[2] != 0xa90d67fau) {
+		say("hakios: cameracaptured: the wait entry is not the expected code (%08x %08x %08x): left alone\n",
+		    words[0], words[1], words[2]);
+		return;
+	}
+	delta = (int64_t)(target & ~(uintptr_t)0xfff) - (int64_t)(at & ~(uintptr_t)0xfff);
+	if (delta > (int64_t)(0xfffffULL << 12) || delta < -(int64_t)(0x100000ULL << 12)) {
+		say("hakios: cameracaptured: the wait entry is out of reach (%p from %p): left alone\n", (void *)target,
+		    (void *)at);
+		return;
+	}
+	patch[0] = arm64_adrp(16, at, target);
+	patch[1] = arm64_add_imm(16, 16, (unsigned)(target & 0xfff));
+	patch[2] = 0xd61f0200u;
+	page = at & ~(uintptr_t)(vm_page_size - 1);
+	kr = vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0,
+	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+	if (kr != KERN_SUCCESS) {
+		say("hakios: cameracaptured: the wait entry's page cannot be written (%d): left alone\n", kr);
+		return;
+	}
+	words[0] = patch[0];
+	words[1] = patch[1];
+	words[2] = patch[2];
+	vm_protect(mach_task_self(), (vm_address_t)page, vm_page_size, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	sys_icache_invalidate((void *)at, 12);
+	say("hakios: cameracaptured: the wait entry patched to %p (from %p)\n", (void *)target, (void *)at);
+}
+
+/* the graph's public transitions, for the order of the stop at a photograph */
+typedef BOOL (*graph_run_fn)(id, SEL, id *);
+static graph_run_fn original_graph_start, original_graph_stop;
+static BOOL
+graph_start(id self, SEL sel, id *error)
+{
+	BOOL made = original_graph_start(self, sel, error);
+
+	say("hakios: cameracaptured: BWGraph -start: %d, error %s\n", (int)made,
+	    error != NULL && *error != NULL ? error_text(*error) : "none");
+	return made;
+}
+static BOOL
+graph_stop(id self, SEL sel, id *error)
+{
+	say("hakios: cameracaptured: BWGraph -stop: begins\n");
+	BOOL made = original_graph_stop(self, sel, error);
+
+	say("hakios: cameracaptured: BWGraph -stop: %d, error %s\n", (int)made,
+	    error != NULL && *error != NULL ? error_text(*error) : "none");
+	return made;
+}
+
+static bool
+answers(id object, const char *name)
+{
+	return ((BOOL (*)(id, SEL, SEL))objc_msgSend)(object, sel_registerName("respondsToSelector:"), sel_registerName(name));
+}
+
+/* the node's own ivars whose names tell a state, read by their type (objects by object_getIvar) */
+static void
+dump_node_ivars(id node, const char *label)
+{
+	Class cls = object_getClass(node);
+	unsigned count = 0;
+	Ivar *ivars = class_copyIvarList(cls, &count);
+	unsigned said = 0;
+
+	say("hakios: cameracaptured:   %s ivars (%u):\n", label, count);
+	for (unsigned i = 0; i < count && said < 24; i++) {
+		const char *name = ivar_getName(ivars[i]);
+		const char *type = ivar_getTypeEncoding(ivars[i]);
+		ptrdiff_t off = ivar_getOffset(ivars[i]);
+
+		if (name == NULL || type == NULL ||
+		    (strstr(name, "ive") == NULL && strstr(name, "repared") == NULL && strstr(name, "onfig") == NULL &&
+		    strstr(name, "tate") == NULL && strstr(name, "tart") == NULL && strstr(name, "equest") == NULL)) {
+			continue;
+		}
+		said++;
+		if (type[0] == '@') {
+			id value = object_getIvar(node, ivars[i]);
+
+			say("hakios: cameracaptured:     %s %s = %s %s\n", name, type,
+			    value != NULL ? object_getClassName(value) : "nil", object_text(value));
+		} else if (type[0] == 'q' || type[0] == 'Q') {
+			long long value = 0;
+
+			memcpy(&value, (char *)node + off, sizeof(value));
+			say("hakios: cameracaptured:     %s %s = %lld\n", name, type, value);
+		} else if (type[0] == 'i' || type[0] == 'I') {
+			int value = 0;
+
+			memcpy(&value, (char *)node + off, sizeof(value));
+			say("hakios: cameracaptured:     %s %s = %d\n", name, type, value);
+		} else if (type[0] == 'c' || type[0] == 'C' || type[0] == 'B') {
+			unsigned char value = 0;
+
+			memcpy(&value, (char *)node + off, sizeof(value));
+			say("hakios: cameracaptured:     %s %s = %u\n", name, type, value);
+		}
+	}
+	free(ivars);
+}
+
+static void
+dump_graph_nodes(id graph)
+{
+	static const char *const lists[] = { "_sourceNodes", "_sinkNodes" };
+	id dot = answers(graph, "dotString") ? ((id (*)(id, SEL))objc_msgSend)(graph, sel_registerName("dotString")) : NULL;
+
+	for (unsigned i = 0; i < sizeof(lists) / sizeof(lists[0]); i++) {
+		id array = attribute_of(graph, lists[i]);
+		long count = array != NULL ? ((long (*)(id, SEL))objc_msgSend)(array, sel_registerName("count")) : -1;
+
+		say("hakios: cameracaptured: graph %s: %ld\n", lists[i], count);
+		for (long j = 0; j < count && j < 20; j++) {
+			id node = ((id (*)(id, SEL, long))objc_msgSend)(array, sel_registerName("objectAtIndex:"), j);
+
+			say("hakios: cameracaptured:   %s [%s] %s: isLive %d, isPrepared %d, configurationID %lld\n", object_getClassName(node),
+			    class_getImageName(object_getClass(node)) != NULL ? class_getImageName(object_getClass(node)) : "?",
+			    object_text(attribute_of(node, "name")), answers(node, "isLive") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isLive")) : -1,
+			    answers(node, "isPrepared") ? (int)(BOOL)((BOOL (*)(id, SEL))objc_msgSend)(node, sel_registerName("isPrepared")) : -1,
+			    answers(node, "configurationID") ? (long long)((long long (*)(id, SEL))objc_msgSend)(node, sel_registerName("configurationID")) : -1LL);
+			dump_node_ivars(node, object_getClassName(node));
+		}
+	}
+	say("hakios: cameracaptured: graph dotString: %s\n", dot != NULL ? object_text(dot) : "nil");
+}
+
+static void (*original_wait_public)(id, SEL);
+static void
+say_caller(const char *what)
+{
+	void *frames[16];
+	int count = backtrace(frames, 16);
+
+	say("hakios: cameracaptured: %s caller (%d frames):\n", what, count);
+	for (int i = 0; i < count; i++) {
+		say("hakios: cameracaptured:   %d %lx\n", i, (unsigned long)(uintptr_t)frames[i]);
+	}
+}
+
+static void
+dump_graph_groups(id graph, const char *where)
+{
+	static const struct { const char *name; ptrdiff_t fallback; } slots[] = {
+		{ "_inflightConfigurationID", 0x90 }, { "_sourceNodesStartGroup", 0x98 }, { "_startGroup", 0xb0 },
+		{ "_commitGroup", 0xb8 }, { "_graphStateTransitionTimeoutSeconds", 0x130 },
+	};
+	Class cls = object_getClass(graph);
+
+	say("hakios: cameracaptured: graph groups at %s:", where);
+	for (unsigned i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+		Ivar ivar = class_getInstanceVariable(cls, slots[i].name);
+		ptrdiff_t off = ivar != NULL ? ivar_getOffset(ivar) : slots[i].fallback;
+		uint64_t value = 0;
+
+		memcpy(&value, (char *)graph + off, sizeof(value));
+		say(" %s=%#llx", slots[i].name, (unsigned long long)value);
+	}
+	say("\n");
+}
+
+static void
+graph_wait_public(id self, SEL sel)
+{
+	static unsigned told;
+	uint64_t began = now_ms();
+
+	if (told++ < 5) {
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete begins, timeout %d s\n",
+		    (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
+		dump_graph_nodes(self);
+		dump_graph_groups(self, "wait begin");
+		say_caller("waitForStartOrCommitToComplete");
+	}
+	original_wait_public(self, sel);
+	if (told <= 5) {
+		dump_graph_groups(self, "wait end");
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete ends after %llu ms\n",
+		    (unsigned long long)(now_ms() - began));
+	}
+}
+
+static void (*original_wait_stopping)(id, SEL, BOOL);
+static void
+graph_wait_stopping(id self, SEL sel, BOOL stopping)
+{
+	static unsigned told;
+	uint64_t began = now_ms();
+
+	if (told++ < 5) {
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete (will be stopped immediately %d) begins, timeout %d s\n",
+		    (int)stopping, (int)(long)((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("graphStateTransitionTimeoutSeconds")));
+		dump_graph_nodes(self);
+		dump_graph_groups(self, "wait (stopping) begin");
+		say_caller("waitForStartOrCommitToComplete (stopping)");
+	}
+	{
+		static unsigned skipped;
+
+		if (stopping && skipped < 2 && boot_arg("camnowait=1")) {
+			skipped++;
+			say("hakios: cameracaptured: not waiting for the graph's start or commit (camnowait=1): the caller goes on\n");
+			return;
+		}
+	}
+	original_wait_stopping(self, sel, stopping);
+	if (told <= 5) {
+		say("hakios: cameracaptured: waitForStartOrCommitToComplete (stopping) ends after %llu ms\n",
+		    (unsigned long long)(now_ms() - began));
+	}
+}
+
+/*
+ * At the commit that may trap: the graph's own class is named and its methods listed once, and the
+ * timeout chain is hooked by name if it is there now (the class's category may come later than
+ * the scans; the crash is in it, so it is there by this commit).
+ */
+static void
+try_timeout_hooks(id graph)
+{
+	static bool dumped;
+	Class cls = graph != NULL ? object_getClass(graph) : objc_getClass("BWGraph");
+
+	if (cls == Nil) {
+		return;
+	}
+	if (!dumped) {
+		unsigned count = 0;
+		Method *methods = class_copyMethodList(cls, &count);
+		Class super = class_getSuperclass(cls);
+
+		dumped = true;
+		say("hakios: cameracaptured: the graph is a %s (%u method(s)), its superclass %s\n", class_getName(cls), count,
+		    super != NULL ? class_getName(super) : "none");
+		for (unsigned i = 0; i < count; i++) {
+			say("hakios: cameracaptured:   -%s type %s\n", sel_getName(method_getName(methods[i])),
+			    method_getTypeEncoding(methods[i]));
+		}
+		free(methods);
+	}
+	if (!timeout_hooked) {
+		IMP was = NULL;
+
+		if (replace_any(class_getName(cls),
+		    "_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:", (IMP)graph_timeout, &was)) {
+			original_timeout = (timeout_fn)was;
+			timeout_hooked = true;
+		}
+	}
+	if (!attr_hooked) {
+		IMP was = NULL;
+
+		if (replace_any(class_getName(cls), "_attributeGraphTimeoutWithStopping:", (IMP)attr_timeout_hook, &was)) {
+			original_attr_timeout = (attr_timeout_fn)was;
+			attr_hooked = true;
+		}
+	}
+	if (!wait_hooked) {
+		IMP was = NULL;
+
+		if (replace_any(class_getName(cls), "_waitForStartOrCommitToComplete", (IMP)graph_wait_hook, &was)) {
+			original_graph_wait = (graph_wait_fn)was;
+			wait_hooked = true;
+		}
+	}
+	patch_timeout_entry();
+	if (boot_arg("camwaitpatch=1")) {
+		patch_wait_entry();
+	}
+	if (original_wait_public == NULL) {
+		replace("BWGraph", "waitForStartOrCommitToComplete", "v@:", (IMP)graph_wait_public, (IMP *)&original_wait_public);
+	}
+	if (original_wait_stopping == NULL) {
+		replace("BWGraph", "waitForStartOrCommitToCompleteWithWillBeStoppedImmediately:", "v@:B",
+		    (IMP)graph_wait_stopping, (IMP *)&original_wait_stopping);
+	}
+	if (original_graph_start == NULL) {
+		replace("BWGraph", "start:", "B@:^@", (IMP)graph_start, (IMP *)&original_graph_start);
+	}
+	if (original_graph_stop == NULL) {
+		replace("BWGraph", "stop:", "B@:^@", (IMP)graph_stop, (IMP *)&original_graph_stop);
+	}
+}
+
+/* where the still image request stops: the methods the runtime dump showed (v108) */
+enum { LATE_INT, LATE_VOID, LATE_CAPTURE3 };
+static const struct { const char *name; int kind; } late_extra[] = {
+	{ "initiateStillImageCaptureNowWithSettings:", LATE_INT },
+	{ "prepareStillImageCaptureNowWithSettings:", LATE_INT },
+	{ "captureStillImageNowWithSettings:", LATE_INT },
+	{ "captureStreamWillBeginStillImageCapture:", LATE_VOID },
+	{ "captureStreamDidCompleteStillImageCapture:", LATE_VOID },
+	{ "captureStillImageNowWithSettings:captureSettings:assetBundle:", LATE_CAPTURE3 },
+};
+
+/* methods watched by one hook: the arguments are forwarded as they came, and the class named at install */
+struct raw_watch { const char *name; IMP original; bool first_object; unsigned told; };
+static struct raw_watch raw_watches[128];
+static unsigned raw_watch_count;
+
+static bool
+known_hooked(const char *name)
+{
+	for (unsigned i = 0; i < still_step_count; i++) {
+		if (strcmp(still_steps[i].name, name) == 0) return true;
+	}
+	for (unsigned i = 0; i < int_step_count; i++) {
+		if (strcmp(int_steps[i].name, name) == 0) return true;
+	}
+	for (unsigned i = 0; i < raw_watch_count; i++) {
+		if (strcmp(raw_watches[i].name, name) == 0) return true;
+	}
+	return false;
+}
+
+static unsigned long
+raw_watch_hook(id self, SEL sel, unsigned long a, unsigned long b, unsigned long c, unsigned long d)
+{
+	const char *name = sel_getName(sel);
+
+	for (unsigned i = 0; i < raw_watch_count; i++) {
+		if (strcmp(raw_watches[i].name, name) == 0) {
+			unsigned long made = ((unsigned long (*)(id, SEL, unsigned long, unsigned long, unsigned long,
+			    unsigned long))raw_watches[i].original)(self, sel, a, b, c, d);
+
+			if (strstr(name, "setStillImageSceneMonitoringFlashMode") != NULL && raw_watches[i].told < 4) {
+				void *frames[14];
+				int count = backtrace(frames, 14);
+
+				say("hakios: cameracaptured: still image: -%s caller (%d frames):\n", name, count);
+				for (int k = 0; k < count; k++) {
+					say("hakios: cameracaptured:   %d %lx\n", k, (unsigned long)(uintptr_t)frames[k]);
+				}
+			}
+			if (raw_watches[i].told++ < 20) {
+				if (raw_watches[i].first_object) {
+					say("hakios: cameracaptured: still image: -%s(%s) -> %lx\n", name, object_text((id)a), made);
+				} else {
+					say("hakios: cameracaptured: still image: -%s(0x%lx, 0x%lx, 0x%lx, 0x%lx) -> %lx\n", name,
+					    a, b, c, d, made);
+				}
+			}
+			return made;
+		}
+	}
+	return 0;
+}
+
+/* can the arguments be forwarded as they came: only integer and pointer ones, at most four */
+static bool
+watching_type(const char *t, bool *first_object)
+{
+	unsigned args = 0;
+	bool after = false;
+
+	*first_object = false;
+	if (t == NULL) {
+		return false;
+	}
+	for (const char *p = t; *p; ) {
+		char c;
+
+		if (*p == '"') {
+			p++;
+			while (*p != '\0' && *p != '"') p++;
+			if (*p != '\0') p++;
+			continue;
+		}
+		c = *p++;
+		if (c >= '0' && c <= '9') continue;
+		if (c == ':') { after = true; continue; }
+		if (c == '^' || c == 'r' || c == 'n' || c == 'N' || c == 'o' || c == 'O' || c == 'R' || c == 'V' || c == 'A') continue;
+		if (!after) continue;
+		if (c == '@' && *p == '?') { p++; args++; continue; }
+		if (c == 'f' || c == 'd' || c == 'D' || c == '{' || c == '(' || c == '[' || c == 'b' || c == 'j' || c == '!') {
+			return false;
+		}
+		args++;
+		if (args == 1 && c == '@') *first_object = true;
+		if (args > 4) return false;
+	}
+	return args <= 4;
+}
+
+/*
+ * The earlier steps of a photograph, hooked by what their names carry: the session's still image
+ * coordinator and source pipeline, the device's capture methods, and the capture session's own.
+ * One raw hook forwards the arguments (the type is checked for that), and each call says the
+ * selector and what came back, up to 20 times.
+ */
+struct generic_class { const char *name; const char *const *parts; unsigned count; };
+static const char *const still_parts[] = { "StillImage", "stillImage", "CapturePhoto", "capturePhoto",
+	"prepareForStill", "PrepareForStill" };
+static const char *const session_parts[] = { "CapturePhoto", "capturePhoto", "StillImage", "stillImage",
+	"commitInflight", "updateGraphConfiguration" };
+static const char *const live_parts[] = { "prepareForCurrentConfigurationToBecomeLive",
+	"hasNonLiveConfigurationChanges", "configurationWithID", "didBecomeLive" };
+static const char *const graph_parts[] = { "startDeferredSourceNodesIfNeeded", "cancelDeferredSourceNodeStart",
+	"waitForNonDeferredSourceNodesToStart", "DispatchGroup", "BecomesLive", "notify" };
+#define PARTS(x) x, sizeof(x) / sizeof(x[0])
+static const struct generic_class generic_classes[] = {
+	{ "BWFigCaptureSession", PARTS(still_parts) },
+	{ "FigCaptureCameraSourcePipeline", PARTS(still_parts) },
+	{ "BWMultiStreamCameraSourceNode", PARTS(still_parts) },
+	{ "BWMultiStreamCameraSourceNode", PARTS(live_parts) },
+	{ "BWFigVideoCaptureDevice", PARTS(still_parts) },
+	{ "FigCaptureSession", PARTS(session_parts) },
+	{ "BWGraph", PARTS(graph_parts) },
+	{ "BWVideoOrientationMetadataNode", PARTS(live_parts) },
+	{ "BWFileCoordinatorNode", PARTS(live_parts) },
+	{ "BWIrisStagingNode", PARTS(live_parts) },
+	{ "BWFanOutNode", PARTS(live_parts) },
+	{ "BWNode", PARTS(live_parts) },
+	{ "BWNodeInput", PARTS(live_parts) },
+	{ "BWNodeOutput", PARTS(live_parts) },
+	{ "BWQuickTimeMovieFileSinkNode", PARTS(live_parts) },
+	{ "BWStillImageSampleBufferSinkNode", PARTS(live_parts) },
+};
+
+/* true when every class named is loaded (so the pass need not be made again) */
+static bool
+hook_generic(void)
+{
+	bool all = true;
+
+	for (unsigned g = 0; g < sizeof(generic_classes) / sizeof(generic_classes[0]); g++) {
+		Class cls = objc_getClass(generic_classes[g].name);
+		unsigned methods_count = 0;
+		Method *methods;
+
+		if (cls == NULL) {
+			all = false;
+			continue;
+		}
+		methods = class_copyMethodList(cls, &methods_count);
+		for (unsigned j = 0; j < methods_count && raw_watch_count < 64; j++) {
+			const char *name = sel_getName(method_getName(methods[j]));
+			bool want = false, first_object = false;
+
+			for (unsigned k = 0; k < generic_classes[g].count; k++) {
+				want = want || strstr(name, generic_classes[g].parts[k]) != NULL;
+			}
+			if (!want || known_hooked(name) || !watching_type(method_getTypeEncoding(methods[j]), &first_object)) {
+				continue;
+			}
+			raw_watches[raw_watch_count].name = name;
+			raw_watches[raw_watch_count].original = method_setImplementation(methods[j], (IMP)raw_watch_hook);
+			raw_watches[raw_watch_count].first_object = first_object;
+			raw_watches[raw_watch_count].told = 0;
+			raw_watch_count++;
+			say("hakios: cameracaptured: %s -%s watched, type %s\n", generic_classes[g].name, name,
+			    method_getTypeEncoding(methods[j]));
+		}
+		free(methods);
+	}
+	return all;
+}
+
+/* what the runtime has, when the scan finds nothing: the classes by name, and their methods of interest */
+static void
+runtime_probe(unsigned scan)
+{
+	static const char *const wanted[] = { "BWStillImageCoordinatorNode", "BWFigVideoCaptureDevice", "BWGraph",
+		"FigCaptureSession" };
+	static const char *const parts[] = { "begin", "Begin", "Capture", "capture", "Still", "still", "substate",
+		"timedOut", "updateState", "prepare", "Prepare" };
+	int count = objc_getClassList(NULL, 0);
+
+	say("hakios: cameracaptured: runtime at scan %u: %d class(es)\n", scan, count);
+	for (unsigned i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+		Class cls = objc_getClass(wanted[i]);
+		unsigned methods_count = 0;
+		Method *methods;
+
+		if (cls == NULL) {
+			say("hakios: cameracaptured:   %s: not loaded\n", wanted[i]);
+			continue;
+		}
+		methods = class_copyMethodList(cls, &methods_count);
+		say("hakios: cameracaptured:   %s (%s), %u method(s) of its own\n", wanted[i], class_getName(cls), methods_count);
+		for (unsigned j = 0; j < methods_count; j++) {
+			const char *name = sel_getName(method_getName(methods[j]));
+			bool interesting = false;
+
+			for (unsigned k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) {
+				interesting = interesting || strstr(name, parts[k]) != NULL;
+			}
+			if (interesting) {
+				say("hakios: cameracaptured:     -%s type %s\n", name, method_getTypeEncoding(methods[j]));
+			}
+		}
+		free(methods);
+	}
+}
+
+static uint64_t
+now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/*
+ * notifyWhenConfigurationID:becomesLive: is defined by more than one class (the subclasses
+ * override it), so every class that has it of its own is hooked, and the original is kept for
+ * each: the hook finds self's class in the table.
+ */
+static void
+install_notify_hooks(void)
+{
+	static bool scanned;
+	int count = objc_getClassList(NULL, 0);
+	Class *classes;
+
+	if (scanned || objc_getClass("BWQuickTimeMovieFileSinkNode") == NULL || objc_getClass("BWSinkNode") == NULL) {
+		return;
+	}
+	scanned = true;
+	if (count <= 0) {
+		return;
+	}
+	classes = malloc(sizeof(Class) * (unsigned)count);
+	if (classes == NULL) {
+		return;
+	}
+	count = objc_getClassList(classes, count);
+	static const char *const names[] = { "notifyWhenConfigurationID:becomesLive:", "notifyWhenActive:",
+		"notifyWhenIdle:" };
+
+	for (int i = 0; i < count && notify_owner_count < 24; i++) {
+		unsigned methods_count = 0;
+		Method *methods = class_copyMethodList(classes[i], &methods_count);
+
+		for (unsigned j = 0; j < methods_count && notify_owner_count < 24; j++) {
+			const char *name = sel_getName(method_getName(methods[j]));
+			bool has_config = false, wanted = false;
+
+			for (unsigned k = 0; k < sizeof(names) / sizeof(names[0]); k++) {
+				if (strcmp(name, names[k]) == 0) {
+					wanted = true;
+					has_config = k == 0;
+				}
+			}
+			if (!wanted) {
+				continue;
+			}
+			if (method_getImplementation(methods[j]) == (IMP)notify_hook ||
+			    method_getImplementation(methods[j]) == (IMP)notify_state_hook) {
+				continue;
+			}
+			IMP was = method_setImplementation(methods[j], has_config ? (IMP)notify_hook : (IMP)notify_state_hook);
+
+			notify_owners[notify_owner_count].cls = classes[i];
+			notify_owners[notify_owner_count].sel = method_getName(methods[j]);
+			notify_owners[notify_owner_count].original = was;
+			notify_owners[notify_owner_count].has_config = has_config;
+			notify_owner_count++;
+			say("hakios: cameracaptured: %s [%s] -%s hooked, type %s (owners %u)\n",
+			    class_getName(classes[i]), class_getImageName(classes[i]) != NULL ? class_getImageName(classes[i]) : "?",
+			    name, method_getTypeEncoding(methods[j]), notify_owner_count);
+		}
+		free(methods);
+	}
+	free(classes);
+}
+
+/* the still image methods hooked by name, as soon as their classes are there (called at every entry) */
+static void
+install_still_hooks(void)
+{
+	if (original_will_prepare == NULL) {
+		replace("BWFigCaptureSession", "stillImageCoordinator:willPrepareStillImageCaptureWithSettings:clientInitiated:",
+		    "v@:@@B", (IMP)will_prepare_hook, (IMP *)&original_will_prepare);
+	}
+	if (original_qt_has_nonlive == NULL) {
+		replace_any("BWQuickTimeMovieFileSinkNode", "hasNonLiveConfigurationChanges", (IMP)qt_has_nonlive,
+		    (IMP *)&original_qt_has_nonlive);
+	}
+	if (original_qt_prepare == NULL) {
+		replace_any("BWQuickTimeMovieFileSinkNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)qt_prepare,
+		    (IMP *)&original_qt_prepare);
+	}
+	if (original_qt_did_become_live == NULL) {
+		replace_any("BWQuickTimeMovieFileSinkNode", "configurationWithID:updatedFormat:didBecomeLiveForInput:",
+		    (IMP)qt_did_become_live, (IMP *)&original_qt_did_become_live);
+	}
+	if (original_source_make_live == NULL) {
+		replace_any("BWMultiStreamCameraSourceNode", "makeCurrentConfigurationLive", (IMP)source_make_live,
+		    (IMP *)&original_source_make_live);
+	}
+	if (original_source_prepare == NULL) {
+		replace_any("BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", (IMP)source_prepare,
+		    (IMP *)&original_source_prepare);
+	}
+	install_notify_hooks();
+	if (original_source_state == NULL) {
+		replace_any("BWSourceNode", "sourceStartState", (IMP)source_state, (IMP *)&original_source_state);
+	}
+	if (original_mrc_render == NULL) {
+		replace_any("BWMRCNode", "renderSampleBuffer:forInput:", (IMP)mrc_render, (IMP *)&original_mrc_render);
+	}
+	if (original_transition_state == NULL) {
+		replace_any("BWSourceNode", "transitionStateForMakeOutputsLiveWithWillBeStoppedImmediately:",
+		    (IMP)transition_state, (IMP *)&original_transition_state);
+	}
+}
+
+static bool
+cmcapture_loaded(void)
+{
+	return objc_getClass("BWGraph") != NULL || objc_getClass("FigCaptureSession") != NULL;
+}
+
+/*
+ * The still image methods found by their selectors, one walk of the class list for all of them,
+ * at most a few walks in all (a walk for every image held up the camera's start, v106).
+ */
+static void
+late_hooks(void)
+{
+	static bool done, generic_done;
+	static unsigned scans;
+	static bool said[sizeof(late_extra) / sizeof(late_extra[0])];
+	Class found[sizeof(late_extra) / sizeof(late_extra[0])] = { Nil };
+	const char *names[sizeof(late_extra) / sizeof(late_extra[0])];
+	unsigned count = sizeof(late_extra) / sizeof(late_extra[0]), got, installed = 0;
+
+	if (!cmcapture_loaded()) {
+		return;
+	}
+	install_still_hooks();
+	if ((done && generic_done) || scans >= 32) {
+		return;
+	}
+	scans++;
+	for (unsigned i = 0; i < count; i++) {
+		names[i] = late_extra[i].name;
+	}
+	got = classes_with_selectors(names, found, count);
+	if (scans == 1 || scans % 8 == 0) {
+		say("hakios: cameracaptured: late scan %u: %u of %u methods found\n", scans, got, count);
+	}
+	if (scans == 1 || scans == 8 || scans == 16 || scans == 32) {
+		runtime_probe(scans);
+		if (!timeout_hooked) {
+			IMP was = NULL;
+
+			if (replace_any("BWGraph",
+			    "_timedOutWaitingForOperationToCompleteWithDescription:briefReason:offendingNodes:", (IMP)graph_timeout, &was)) {
+				original_timeout = (timeout_fn)was;
+				timeout_hooked = true;
+			}
+		}
+		if (!attr_hooked) {
+			IMP was = NULL;
+
+			if (replace_any("BWGraph", "_attributeGraphTimeoutWithStopping:", (IMP)attr_timeout_hook, &was)) {
+				original_attr_timeout = (attr_timeout_fn)was;
+				attr_hooked = true;
+			}
+		}
+		if (!wait_hooked) {
+			IMP was = NULL;
+
+			if (replace_any("BWGraph", "_waitForStartOrCommitToComplete", (IMP)graph_wait_hook, &was)) {
+				original_graph_wait = (graph_wait_fn)was;
+				wait_hooked = true;
+			}
+		}
+	}
+	for (unsigned i = 0; i < count; i++) {
+		Class cls = found[i];
+		Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(late_extra[i].name)) : NULL;
+		bool hooked = false;
+
+		if (m == NULL) {
+			continue;
+		}
+		switch (late_extra[i].kind) {
+		case LATE_INT: {
+			for (unsigned j = 0; j < int_step_count; j++) {
+				hooked = hooked || strcmp(int_steps[j].name, late_extra[i].name) == 0;
+			}
+			if (!hooked && int_step_count < 8 && types_are(m, "i@:@")) {
+				int_steps[int_step_count].name = sel_getName(method_getName(m));
+				int_steps[int_step_count].original = method_setImplementation(m, (IMP)int_step_hook);
+				int_step_count++;
+				hooked = true;
+			}
+			break;
+		}
+		case LATE_VOID: {
+			for (unsigned j = 0; j < still_step_count; j++) {
+				hooked = hooked || strcmp(still_steps[j].name, late_extra[i].name) == 0;
+			}
+			if (!hooked && still_step_count < 8 && types_are(m, "v@:@")) {
+				still_steps[still_step_count].name = sel_getName(method_getName(m));
+				still_steps[still_step_count].original = method_setImplementation(m, (IMP)still_step_hook);
+				still_step_count++;
+				hooked = true;
+			}
+			break;
+		}
+		case LATE_CAPTURE3:
+			hooked = original_capture3 != NULL;
+			if (!hooked && types_are(m, "i@:@@@")) {
+				original_capture3 = (capture3_fn)method_setImplementation(m, (IMP)capture3_hook);
+				hooked = true;
+			}
+			break;
+		}
+		if (hooked) {
+			installed++;
+			if (!said[i]) {
+				said[i] = true;
+				say("hakios: cameracaptured: %s -%s hooked, type %s\n", class_getName(cls), late_extra[i].name,
+				    method_getTypeEncoding(m));
+			}
+		} else if (!said[i]) {
+			said[i] = true;
+			say("hakios: cameracaptured: %s -%s type %s, not hooked\n", class_getName(cls), late_extra[i].name,
+			    method_getTypeEncoding(m));
+		}
+	}
+	if (installed >= count) {
+		done = true;
+	}
+	install_still_hooks();
+	if (hook_generic()) {
+		generic_done = true;
+	}
+}
+
 /* CMCapture may come after this library: the methods are replaced once its classes are there */
 static void
 image_added(__unused const struct mach_header *header, __unused intptr_t slide)
@@ -3316,6 +5336,7 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 	static bool done;
 
 	state_manager_probe();
+	late_hooks();
 	if (done || objc_getClass("FigFlashlightLocal") == NULL || objc_getClass("BWFigCaptureDeviceVendor") == NULL) {
 		return;
 	}
@@ -3325,6 +5346,164 @@ image_added(__unused const struct mach_header *header, __unused intptr_t slide)
 	}
 	if (camera) {
 		camera_init();
+	}
+}
+
+/*
+ * The preview sink node is in the pipeline but never in the graph (v78: no addNode of it,
+ * the 'Preview' output without a consumer): it is added and connected here, by hand, in the
+ * init that builds the graph and before its commit. A graph that is already running cannot
+ * take nodes ("Can't currently add nodes while running", v79), so it is left alone then.
+ */
+static void
+wire_preview_sink_now(id pipeline, id graph, id source_preview, id sink, id configuration)
+{
+	id inputs = sink != NULL ? attribute_of(sink, "inputs") : NULL;
+	id input = inputs != NULL && ((long (*)(id, SEL))objc_msgSend)(inputs, sel_registerName("count")) > 0 ?
+	    ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), 0) : NULL;
+	BOOL added = NO;
+	int connected = -1;
+	/* (the graph has no -isRunning in this build: asked for, and taken as not running when it is not there) */
+	bool running = graph != NULL && class_respondsToSelector(object_getClass(graph), sel_registerName("isRunning")) &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(graph, sel_registerName("isRunning"));
+
+	wired_preview_pipeline = pipeline;
+	{
+		for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+			Ivar ivar = class_getInstanceVariable(c, "_remoteVideoPreview");
+
+			if (ivar != NULL) {
+				wired_remote_preview = *(signed char *)((char *)configuration + ivar_getOffset(ivar)) != 0;
+				break;
+			}
+		}
+		say("hakios: cameracaptured: the client's remote video preview: %d\n", (int)wired_remote_preview);
+	}
+	say("hakios: cameracaptured: to wire now: sink %s, source preview %s, input %s, graph running %d\n", object_text(sink),
+	    object_text(source_preview), object_text(input), (int)running);
+	if (graph == NULL || sink == NULL || running) {
+		return;
+	}
+	{
+		static id wired_graph;
+
+		if (wired_graph == graph) {
+			say("hakios: cameracaptured:   the graph %s is wired already\n", object_text(graph));
+			return;
+		}
+		if (attribute_of(input, "connection") != NULL) {
+			say("hakios: cameracaptured:   the input %s has a connection already\n", object_text(input));
+			return;
+		}
+		wired_graph = graph;
+	}
+	{
+		id error = NULL;
+
+		added = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(graph, sel_registerName("addNode:error:"), sink, &error);
+		say("hakios: cameracaptured:   addNode %s: %d, error %s\n", object_text(sink), (int)added,
+		    error != NULL ? error_text(error) : "none");
+	}
+	if (added && source_preview != NULL && input != NULL && original_connect != NULL) {
+		connected = ((int (*)(id, SEL, id, id, int, BOOL))original_connect)(graph,
+		    sel_registerName("connectOutput:toInput:pipelineStage:deferredAttach:"), source_preview, input, 0, NO);
+		say("hakios: cameracaptured:   connect %s -> %s at stage 0: %d\n", object_text(source_preview),
+		    object_text(input), connected);
+		/* (the connect answers 1 when it took it, not 0: v85 stashed nothing for that) */
+		if (connected != 0) {
+			/*
+			 * Apple's own stash, with the arguments _appendImageQueueSinkNodeToPreviewPipelineStage:
+			 * gives it (rotation, dimensions packed width | height << 32, remote), so the payload
+			 * has every key (SectionID from the sink's sinkID too). The sink's dimensions are set
+			 * first: its CAImageQueue is made of them by the slot getter (_ensureImageQueue), and
+			 * they were the defaults (640x480). The commit that follows sends the payload.
+			 */
+			id connection = attribute_of(configuration, "videoPreviewSinkConnectionConfiguration");
+			long width = 1654, height = 1240;
+			int rotation = 0;
+			unsigned long long dimensions;
+
+			if (connection == NULL) {
+				for (Class c = object_getClass(configuration); c != Nil; c = class_getSuperclass(c)) {
+					Ivar ivar = class_getInstanceVariable(c, "_videoPreviewSinkConnectionConfiguration");
+
+					if (ivar != NULL) {
+						connection = object_getIvar(configuration, ivar);
+						break;
+					}
+				}
+			}
+			{
+				id source_format = attribute_of(source_preview, "format");
+
+				/* (the buffers are this size: the queue was made 1170x2532, the layer's layout, and the
+				 * picture showed small inside it) */
+				if (source_format != NULL) {
+					width = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("width"));
+					height = (long)((long (*)(id, SEL))objc_msgSend)(source_format, sel_registerName("height"));
+				}
+				say("hakios: cameracaptured: the source preview's frame is %ldx%ld\n", width, height);
+			}
+			if (connection != NULL) {
+				typedef struct { long first, second; } pair;
+				pair transform = { 0, 0 };
+
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(connection, sel_registerName("respondsToSelector:"),
+				    sel_registerName("transform"))) {
+					transform = ((pair (*)(id, SEL))objc_msgSend)(connection, sel_registerName("transform"));
+				}
+				if (width == 0 && height == 0 && (transform.second & 0xffffffff) != 0 &&
+				    (unsigned long long)transform.second >> 32 != 0) {
+					width = (long)(transform.second & 0xffffffff);
+					height = (long)((unsigned long long)transform.second >> 32);
+				}
+				if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(connection, sel_registerName("respondsToSelector:"),
+				    sel_registerName("rotationDegrees"))) {
+					rotation = (int)(long)((long (*)(id, SEL))objc_msgSend)(connection, sel_registerName("rotationDegrees"));
+				}
+			}
+			rotation = ((rotation + 180) % 360 + 360) % 360;
+			dimensions = ((unsigned long long)width & 0xffffffff) | ((unsigned long long)height << 32);
+			{
+				Ivar w_ivar = class_getInstanceVariable(object_getClass(sink), "_imageQueueWidth");
+				Ivar h_ivar = class_getInstanceVariable(object_getClass(sink), "_imageQueueHeight");
+
+				if (w_ivar != NULL && h_ivar != NULL) {
+					*(int *)((char *)sink + ivar_getOffset(w_ivar)) = (int)width;
+					*(int *)((char *)sink + ivar_getOffset(h_ivar)) = (int)height;
+				}
+			}
+			(void)dimensions;
+			{
+				static bool listed;
+				Method stash = class_getInstanceMethod(object_getClass(pipeline),
+				    sel_registerName("_stashPreviewImageQueueUpdatedNotificationPayload:previewDimensions:remoteVideoPreview:"));
+
+				if (!listed) {
+					listed = true;
+					for (Class c = object_getClass(pipeline); c != Nil; c = class_getSuperclass(c)) {
+						unsigned count = 0;
+						Method *methods = class_copyMethodList(c, &count);
+
+						for (unsigned i = 0; i < count; i++) {
+							const char *name = sel_getName(method_getName(methods[i]));
+
+							if (strstr(name, "stash") != NULL || strstr(name, "NotificationPayload") != NULL) {
+								say("hakios: cameracaptured:   %s -%s type %s\n", class_getName(c), name,
+								    method_getTypeEncoding(methods[i]));
+							}
+						}
+						free(methods);
+					}
+					say("hakios: cameracaptured:   the stash method looked up: %s\n", stash != NULL ? "found" : "not found");
+				}
+				stash_image_queue_payload(pipeline, sink);
+			}
+			say("hakios: cameracaptured:   slot %u, image queue %p, the payload ivar %s\n",
+			    original_sink_slot != NULL ? original_sink_slot(sink, sel_registerName("imageQueueSlot")) : 0,
+			    raw_pointer(sink, "_imageQueue"),
+			    object_text(attribute_of(pipeline, "imageQueueUpdatedPayloadToBeSentAfterCommitConfiguration")));
+		}
 	}
 }
 
