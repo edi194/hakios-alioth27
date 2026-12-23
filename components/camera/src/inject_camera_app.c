@@ -1267,8 +1267,8 @@ camtest_wait_live(void *context)
 	camtest_scheduled = true;
 	camtest_step = 0;
 	camtest_photo_attempts = 0;
-	say("hakios: Camera: camtest: the session is live: the sequence begins in 3 s (device %s)\n", desc_of(camtest_device));
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(),
+	say("hakios: Camera: camtest: the session is live: the sequence begins in 10 s (device %s)\n", desc_of(camtest_device));
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(),
 	    (void *)(uintptr_t)gen, camtest_next_later);
 }
 
