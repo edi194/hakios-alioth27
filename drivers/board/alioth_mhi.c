@@ -483,6 +483,10 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 	}
 	host->hw_events_ready = false;
 	{
+		extern void mdm_milestone(const char *format, ...);
+		mdm_milestone("MHI hw event rings armed: %u rings", event_ring_count(host));
+	}
+	{
 		volatile uint32_t *c = host->command_context.bytes;
 
 		set64(c, 3, host->commands.dma.address);
@@ -982,7 +986,7 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 	c->slot = slot;
 	c->receive = receive;
 	c->receive_context = receive_context;
-	c->burst = number == 100;    /* stock kona: db-mode-switch on TX 100 only; RX 101 keeps doorbells */
+	c->burst = false;            /* v114: no burst on IP_HW0 TX either; the doorbell is written every TX */
 	c->db_mode = true;
 	context = context_of(&host->channel_contexts, number);
 	for (unsigned i = 0; i < CONTEXT_WORDS; i++) {
@@ -1015,6 +1019,12 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 		channel_doorbell(host, c);
 	}
 	say(host, "MHI: channel open: number, direction, elements", number, direction, elements);
+	{
+		extern void mdm_milestone(const char *format, ...);
+		mdm_milestone("MHI channel %u open dir %u er %u elements %u ring 0x%llx wp 0x%llx burst %u",
+		    number, direction, event_ring, elements, (unsigned long long)c->ring.dma.address,
+		    (unsigned long long)c->ring.wp, c->burst ? 1u : 0u);
+	}
 	say(host, "MHI:   ring, buffers, slot", (uint32_t)c->ring.dma.address, (uint32_t)c->buffers.address, slot);
 	say(host, "MHI:   event, burst, start code", event_ring, c->burst ? 1u : 0u, (uint32_t)host->command_code);
 	return 0;
