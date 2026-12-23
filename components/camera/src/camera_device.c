@@ -120,6 +120,7 @@ static CMBaseClassID (*stream_class_id)(void);
 static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
 static CFStringRef port_superwide;       /* kFigCapturePortType_BackSuperWide */
+static CFStringRef port_telephoto;       /* kFigCapturePortType_BackFacingTelephotoCamera */
 
 /*
  * The frames' metadata: what H10ISP's stream attaches to every frame (a dictionary under
@@ -174,6 +175,15 @@ find_functions(void)
 		port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackSuperWideCamera");
 	}
 	port_superwide = port != NULL ? *port : NULL;
+	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingTelephotoCamera");
+	if (port == NULL) {
+		port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackTelephotoCamera");
+	}
+	port_telephoto = port != NULL ? *port : NULL;
+	if (port_telephoto == NULL) {
+		port_telephoto = CFSTR("PortTypeBackTelephoto");
+		say("kFigCapturePortType_BackFacingTelephotoCamera is not there: the port named PortTypeBackTelephoto");
+	}
 	if (port_superwide == NULL) {
 		port_superwide = CFSTR("PortTypeBackSuperWide");
 		say("kFigCapturePortType_BackSuperWide is not there: the port named PortTypeBackSuperWide");
@@ -507,7 +517,7 @@ static const struct camera {
 	 */
 	double          base_zoom;
 	uint32_t        darwin_sensor;  /* the kernel's index (board order) when it is not the frame's back/front; 0: theirs */
-} cameras[3] = {
+} cameras[4] = {
 #ifdef HAKIOS_IOS27
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
@@ -523,13 +533,18 @@ static const struct camera {
 	/* the ultra-wide: the kernel's sensor 2, one 4:3 mode (IMX355 3280x2464), the plist's 0.5x */
 	{ false, "Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 2.2, 2.2, 1.0, 120.0,
 	  { { 3280, 2464, 30, true, 0, 0, 3280, 2464 } }, 0, 1.0, 2 },
+	/* the macro: the kernel's sensor 3, one 4:3 mode (S5K5E9 2592x1944) */
+	{ false, "Macro Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:3", 4.0, 2.4, 1.0, 80.0,
+	  { { 2592, 1944, 30, true, 0, 0, 2592, 1944 } }, 0, 1.0, 3 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,
 	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.87, 2.2, 1.0, 70.0,
 	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
-	{ false, "Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", 2.2, 2.2, 1.0, 120.0,
+	{ false, "Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 2.2, 2.2, 1.0, 120.0,
 	  { { 3280, 2464, 30 } }, 0, 1.0, 0 },
+	{ false, "Macro Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:3", 4.0, 2.4, 1.0, 80.0,
+	  { { 2592, 1944, 30 } }, 0, 1.0, 0 },
 #endif
 };
 
@@ -2054,7 +2069,7 @@ worker(void *context)
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
  * stream itself (`graph` true, the FigCaptureStream start method).
  */
-static CMBaseObjectRef all_streams[3];  /* the device's, back, front and ultra-wide */
+static CMBaseObjectRef all_streams[4];  /* the device's, back, front, ultra-wide and macro */
 /*
  * The starts and stops of both streams, one at a time, each whole: they come from the capture graph's threads,
  * the device's RequestStreams and the streams' finalizing, and a start stops the other stream's frames. Two at
@@ -2130,7 +2145,7 @@ stream_begin(CMBaseObjectRef o, bool graph)
 		return ERR_NOT_AVAILABLE;
 	}
 	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		struct stream *other = all_streams[i] != NULL && all_streams[i] != o ? stream_of(all_streams[i]) : NULL;
 
 		if (other != NULL && other->worker_started && !__atomic_load_n(&other->worker_done, __ATOMIC_ACQUIRE)) {
@@ -2301,7 +2316,7 @@ stream_finalize(CMBaseObjectRef o)
 	/* (stopped and out of the streams' list in one go: the other stream's next start would look at it after it is freed) */
 	pthread_mutex_lock(&run_lock);
 	stream_stop_locked(o);
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		if (all_streams[i] == o) {
 			all_streams[i] = NULL;
 		}
@@ -2532,7 +2547,7 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[3];
+	CMBaseObjectRef device = NULL, stream[4];
 	struct device *d;
 
 	if (options != NULL) {
@@ -2559,26 +2574,35 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 		CFRelease(stream[1]);
 		return ERR_UNSUPPORTED;
 	}
+	if ((stream[3] = stream_create(allocator, &cameras[3], port_telephoto)) == NULL) {
+		CFRelease(stream[0]);
+		CFRelease(stream[1]);
+		CFRelease(stream[2]);
+		return ERR_UNSUPPORTED;
+	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
 		CFRelease(stream[0]);
 		CFRelease(stream[1]);
 		CFRelease(stream[2]);
+		CFRelease(stream[3]);
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 3, &kCFTypeArrayCallBacks);
+	d->streams = CFArrayCreate(NULL, (const void **)stream, 4, &kCFTypeArrayCallBacks);
 	pthread_mutex_lock(&run_lock);
 	all_streams[0] = stream[0];             /* (kept by the device's array) */
 	all_streams[1] = stream[1];
 	all_streams[2] = stream[2];
+	all_streams[3] = stream[3];
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	CFRelease(stream[0]);
 	CFRelease(stream[1]);
 	CFRelease(stream[2]);
+	CFRelease(stream[3]);
 	*out = device;
-	say("the device made: three streams, the back camera, the front one and the ultra-wide");
+	say("the device made: four streams, the back camera, the front one, the ultra-wide and the macro");
 	return 0;
 }

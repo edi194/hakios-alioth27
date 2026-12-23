@@ -422,35 +422,42 @@ image_queue_slot(id self, SEL sel)
 
 typedef struct { double width, height; } layer_size;
 static void (*original_did_update)(id, SEL, unsigned, id, double, layer_size);
+static bool preview_monitor_armed;     /* its timeout timer has been armed (again) since the last slot */
 
 static void
 did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, layer_size size)
 {
-	static id monitor_layer;
-
 	say("hakios: Camera: preview layer %s didUpdate: slot %u, image queue %s (%p), rotation %.0f, size %gx%g\n",
 	    object_getClassName(self), slot, object_getClassName(image_queue), image_queue, rotation, size.width, size.height);
-	if (slot != 0 && monitor_layer != self) {
-		/* the monitor's timeout arms from the layer and waits 9 s for a first displayed frame */
+	if (slot != 0 && preview_monitor_armed) {
+		/* the monitor's timeout arms from the layer and waits 9 s for a first displayed frame, at every restart */
 		Class cls = object_getClass(self);
 		Method m = class_getInstanceMethod(cls, sel_registerName("_previewMonitorDidDisplayFirstPreviewFrame"));
 
+		preview_monitor_armed = false;
 		say("hakios: Camera: preview monitor method %s\n", m != NULL ? method_getTypeEncoding(m) : "none");
 		if (m != NULL) {
 			((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
-			monitor_layer = self;
 			say("hakios: Camera: the preview monitor told of the first displayed frame\n");
 		} else {
 			m = class_getInstanceMethod(cls, sel_registerName("_cancelPreviewMonitorTimeoutTimer"));
 			say("hakios: Camera: preview monitor cancel method %s\n", m != NULL ? method_getTypeEncoding(m) : "none");
 			if (m != NULL) {
 				((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
-				monitor_layer = self;
 				say("hakios: Camera: the preview monitor's timeout timer cancelled\n");
 			}
 		}
 	}
 	original_did_update(self, sel, slot, image_queue, rotation, size);
+}
+
+typedef void (*monitor_activate_fn)(id, SEL);
+static monitor_activate_fn original_monitor_activate;
+static void
+monitor_activate(id self, SEL sel)
+{
+	preview_monitor_armed = true;
+	original_monitor_activate(self, sel);
 }
 
 /* the notification the preview layer is given: the image queue update arrives here or not at all */
@@ -645,6 +652,14 @@ hook_layout(void)
 			say("hakios: %s -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: hooked\n", class_getName(c));
 		} else {
 			say("hakios: no -didUpdatePreviewImageQueueSlot:imageQueue:rotationDegrees:size: of type v@:I@d{} (%s)\n",
+			    m != NULL ? method_getTypeEncoding(m) : "none");
+		}
+		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_activatePreviewMonitorTimeoutTimer")) : NULL;
+		if (m != NULL && types_are(m, "v@:")) {
+			original_monitor_activate = (monitor_activate_fn)method_setImplementation(m, (IMP)monitor_activate);
+			say("hakios: %s -_activatePreviewMonitorTimeoutTimer hooked\n", class_getName(c));
+		} else {
+			say("hakios: no -_activatePreviewMonitorTimeoutTimer of type v@: (%s)\n",
 			    m != NULL ? method_getTypeEncoding(m) : "none");
 		}
 		m = c != Nil ? class_getInstanceMethod(c, sel_registerName("_handleNotification:payload:")) : NULL;
@@ -1074,7 +1089,7 @@ camtest_switch_device(long wanted, bool quiet)
 {
 	id devices, chosen = nil, inputs, new_input = nil, error = nil;
 	long count;
-	const char *label = wanted == 3 ? "ultra" : wanted == 2 ? "front" : "back";
+	const char *label = wanted == 4 ? "macro" : wanted == 3 ? "ultra" : wanted == 2 ? "front" : "back";
 	if (camtest_session == nil) {
 		say("hakios: Camera: camtest: no session to switch\n");
 		return;
@@ -1089,12 +1104,11 @@ camtest_switch_device(long wanted, bool quiet)
 		say("hakios: Camera: camtest: device %ld %s, type %s, position %ld\n", i, desc_of(device),
 		    desc_of(((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("deviceType"))),
 		    (long)((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")));
-		if (wanted == 3) {
-			/* the ultra-wide is the back camera's second video device (uniqueID …:2) */
-			id uid = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("uniqueID"));
-			const char *text = uid != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(uid, sel_registerName("UTF8String")) : NULL;
+		if (wanted == 3 || wanted == 4) {
+			id dtype = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("deviceType"));
+			const char *text = dtype != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(dtype, sel_registerName("UTF8String")) : NULL;
 
-			if (text != NULL && strstr(text, ":2") != NULL) {
+			if (text != NULL && strstr(text, wanted == 4 ? "Telephoto" : "UltraWide") != NULL) {
 				chosen = device;
 			}
 		} else if (((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")) == wanted) {
@@ -1137,18 +1151,19 @@ camtest_switch_device(long wanted, bool quiet)
 			say("hakios: Camera: camtest:   format %ld %s, presets %s\n", i, desc_of(format), desc_of(presets));
 		}
 	}
-	if (chosen == nil && wanted == 3) {
+	if (chosen == nil && (wanted == 3 || wanted == 4)) {
 		Class cls = objc_getClass("AVCaptureDevice");
 		SEL by_type = sel_registerName("defaultDeviceWithDeviceType:mediaType:position:");
 
 		if (cls != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)cls, sel_registerName("respondsToSelector:"), by_type)) {
 			id type = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
-			    sel_registerName("stringWithUTF8String:"), "AVCaptureDeviceTypeBuiltInUltraWideCamera");
+			    sel_registerName("stringWithUTF8String:"), wanted == 4 ? "AVCaptureDeviceTypeBuiltInTelephotoCamera" :
+			    "AVCaptureDeviceTypeBuiltInUltraWideCamera");
 			id media = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
 			    sel_registerName("stringWithUTF8String:"), "vide");
 
 			chosen = ((id (*)(Class, SEL, id, id, long))objc_msgSend)(cls, by_type, type, media, 1);
-			say("hakios: Camera: camtest: the ultra device by defaultDeviceWithDeviceType %s\n", desc_of(chosen));
+			say("hakios: Camera: camtest: the %s device by defaultDeviceWithDeviceType %s\n", label, desc_of(chosen));
 		}
 	}
 	say("hakios: Camera: camtest: the %s device %s\n", label, desc_of(chosen));
@@ -1306,6 +1321,26 @@ camtest_next(void)
 		camtest_switch_device(1, true);
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
 		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+		break;
+	case 9:
+		camtest_step++;
+		camtest_switch_device(4, true);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
+		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+		break;
+	case 10:
+		camtest_step++;
+		camtest_begin_photo("macro");
+		break;
+	case 11:
+		camtest_step++;
+		camtest_switch_device(1, true);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
+		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+		break;
+	case 12:
+		camtest_step++;
+		camtest_begin_photo("back last");
 		break;
 	default:
 		say("hakios: Camera: camtest: the sequence is done\n");

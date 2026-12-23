@@ -3446,10 +3446,13 @@ attributes_port_type(id self, SEL selector)
     int device_type = original_device_type != NULL ? original_device_type(self, sel_registerName("deviceType")) : 0;
     id uid = attribute_of(self, "uniqueID");
     const char *text = uid != NULL ? object_text(uid) : NULL;
-    /* 7 is SuperWide in CMCapture's device types (BWStringFromCaptureDeviceType) */
-    bool ultra = (text != NULL && strstr(text, ":2") != NULL) || device_type == 7;
-    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : ultra ? CFSTR("PortTypeBackSuperWide") : CFSTR("PortTypeBack");
-    const char *name = position == 2 ? "PortTypeFront" : ultra ? "PortTypeBackSuperWide" : "PortTypeBack";
+    /* 3 is Tele and 7 SuperWide in CMCapture's device types (BWStringFromCaptureDeviceType) */
+    bool tele = device_type == 3;
+    bool ultra = !tele && ((text != NULL && strstr(text, ":2") != NULL) || device_type == 7);
+    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : tele ? CFSTR("PortTypeBackTelephoto") :
+        ultra ? CFSTR("PortTypeBackSuperWide") : CFSTR("PortTypeBack");
+    const char *name = position == 2 ? "PortTypeFront" : tele ? "PortTypeBackTelephoto" :
+        ultra ? "PortTypeBackSuperWide" : "PortTypeBack";
 
     say("hakios: cameracaptured: source attribute portType asked: position %d, deviceType %d, uniqueID %s -> %s\n", position,
         device_type, text != NULL ? text : "?", name);
