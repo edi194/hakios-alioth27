@@ -96,6 +96,12 @@ tags yet, so the current work is one section.
   unlockUIFromSource:withOptions: answers 0). A Camera test (camtest=1) takes back -> front ->
   back photographs, one step at a time, beginning only when the session is live. The ultra-wide
   (IMX355) and macro (S5K5E9) sensors are not wired yet. Seen on alioth; not on another phone.
+- **The ultra-wide camera photographs too** (cam=5): the third stream is PortTypeBackSuperWide
+  (device type 7, SuperWide), with the IMX355's 3280x2464 mode and the kernel's sensor 2; the
+  Back Ultra Wide Camera plist entry gets a Photo format and preset (made at build time, not
+  tracked), and the device is found by AVCaptureDeviceTypeBuiltInUltraWideCamera. A photograph
+  from it is a 3280x2464 JPEG (error nil), with the back and front ones still working. The macro
+  (S5K5E9) is next. Seen on alioth.
 - **Bluetooth for Darwin** (`bt=2`, defconfig `phone_bt`): after the controller has answered, the kernel makes what
   Darwin 27's bluetoothd opens -- the IORegistry service `bluetooth` with the loader's address, `/dev/btwake` and its
   fellows, a Skywalk channel and the kernel control `com.apple.uart.sk.bluetooth` -- and carries whole H4 packets

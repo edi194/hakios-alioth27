@@ -106,3 +106,30 @@ error nil). What was needed, in the order it was found:
 Still open: the ultra-wide (IMX355, 8 MP) and the macro (S5K5E9, 5 MP) have no sensor driver in
 this tree; the front camera's preview monitor reports a timeout at its low frame rate while its
 frames still come; the second power-up of the front sensor in one run is not always reliable.
+
+## 2026-12-23: v166, the ultra-wide (IMX355) in Camera.app
+
+The ultra-wide is a third stream of the capture device and a device of Camera.app: a photograph
+from it is a JPEG (uid25, 3280x2464, 5.2 MB, error nil), beside the back and front ones. What it
+needed:
+
+- the source's port type: CMCapture's device type 7 is SuperWide (its string table, read from the
+  cache), so PortTypeBackSuperWide, and the ultra-wide stream's unique ID is …:5, as AVFoundation
+  names the source;
+- a third stream in camera_device.c (cameras[3], all_streams[3]) with the IMX355's one 4:3 mode
+  (3280x2464 at 30) and the kernel's sensor 2, asked for before the first read;
+- the plist's Back Ultra Wide Camera entry kept -- in the stock plist it is a constituent of the
+  virtual dual wide -- with FigCaptureStreamFormats['Photo-IMX355'] (3280x2464, 30 fps),
+  AVCaptureDeviceFormats['Photo-IMX355'] (CaptureStreamFormat, width, height) and
+  AVCaptureSessionPresetPhoto -> Photo-IMX355. Without them the device does not support the
+  session's Photo preset and canAddInput: answers NO ("the device does not support
+  AVCaptureSessionPresetPhoto");
+- the device is found by defaultDeviceWithDeviceType:
+  AVCaptureDeviceTypeBuiltInUltraWideCamera mediaType:vide position:1: it is not in
+  devicesWithMediaType's list on this stack.
+
+The plist is made at build time from the N104 one and is not tracked in the repository; the filter
+and the entries are in the build script (rc.jobs and the payload's command line too).
+
+Still open: the macro (S5K5E9) the same way; the front camera's preview monitor timeout at its low
+frame rate; the second power-up of the front sensor in one run.
