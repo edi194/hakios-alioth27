@@ -1,0 +1,20 @@
+# Modem data test (v118): Wi-Fi off. Probe repeatedly once the session should be up, so
+# IP_HW0 TX happens even when the first fetch fails (the earlier roots gave up offline).
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+/usr/local/sapd >> /var/sapd.log &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+i=0
+while [ $i -lt 6 ]; do
+  /hakios/bin/net_test show
+  /hakios/bin/net_test nwpath 3
+  /hakios/bin/net_test tcp 1.1.1.1 80
+  /hakios/bin/net_test tcp 194.204.159.1 53
+  sleep 5
+  i=$((i+1))
+done
+/bin/ps -A
