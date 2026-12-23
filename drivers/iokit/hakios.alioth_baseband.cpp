@@ -2888,6 +2888,7 @@ public:
       bb_flush(CBH_QMUX2);
       bb_act_known = 0;
       const uint32_t stopped = umi_modem_state() == 1 ? 0u : bb_reset_calls();
+      for (uint32_t i = 0; i < 5u; i++) bb_wds_mux_handle[i] = 0;   // the handle belongs to the reset ABM's client
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
         if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ubp_forget(&bb_pending, CBQ_PORT_BASE + i);
       const uint32_t freed = cbq_reset_host_clients(&bb_qmux);

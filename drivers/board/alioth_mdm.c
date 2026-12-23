@@ -4152,6 +4152,9 @@ iphw_received(__unused void *context, __unused unsigned channel, const uint8_t *
 			break;
 		}
 		if (!cmd) {
+			static uint32_t rx_said;
+			if (rx_said++ < 4u)
+				mdm_milestone("IP_HW0 rx mux %u len %u pad %u", mux, pkt - pad, pad);
 			if (umi_bb_data_input(mux, iphw_rx_buf + at + 4, pkt - pad)) {
 				iphw_rx_count++;
 			} else {
@@ -4919,8 +4922,13 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 				}
 				iphw_tx_open = true;
 				mdm_milestone("IP_HW0 TX open");
-				if (ipctl_tx_open)
-					say("mdm: cc: IP_CTRL DTR/RTS sent (%d)\n", ipctl_dtr(3));
+				if (ipctl_tx_open) {
+					const int dtr = ipctl_dtr(3);
+					mdm_milestone("IP_CTRL DTR/RTS sent rc %d", dtr);
+					say("mdm: cc: IP_CTRL DTR/RTS sent (%d)\n", dtr);
+				} else {
+					mdm_milestone("IP_CTRL not open: no DTR/RTS (mdm_ipctrl)");
+				}
 			}
 		}
 		if (hw_late) {
@@ -5409,7 +5417,12 @@ step_cc(void)
 			iphw_tx_buf[1] = mux;
 			iphw_tx_buf[2] = (uint8_t)(n >> 8);
 			iphw_tx_buf[3] = (uint8_t)n;
-			if (alioth_mhi_send(&mhi, IPHW_TO_DEVICE, iphw_tx_buf, n + 4, true, 0) != 0) {
+			const int tx_rc = alioth_mhi_send(&mhi, IPHW_TO_DEVICE, iphw_tx_buf, n + 4, true, 0);
+			static uint32_t tx_said;
+			if (tx_said++ < 8u)
+				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d", mux, n,
+				    iphw_tx_buf[0], iphw_tx_buf[1], iphw_tx_buf[2], iphw_tx_buf[3], tx_rc);
+			if (tx_rc != 0) {
 				break;
 			}
 			iphw_tx_count++;
