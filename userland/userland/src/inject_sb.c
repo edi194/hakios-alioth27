@@ -665,6 +665,7 @@ unlock(void)
 			Method m = class_getInstanceMethod(cls, sel_registerName(doors[i].name));
 
 			if (m == NULL) {
+				say("hakios: unlock: %s is not there\n", doors[i].name);
 				continue;
 			}
 			if (strcmp(method_getTypeEncoding(m), doors[i].types) != 0) {
@@ -681,6 +682,33 @@ unlock(void)
 		done = !((BOOL (*)(id, SEL))objc_msgSend)(manager, locked);
 		if (done) {
 			say("hakios: unlock: unlocked by one of them\n");
+		}
+	}
+	{
+		/* what else could be asked: the names only, this run */
+		static const char *const classes[] = { "SBLockScreenManager", "SBDeviceLockController", "SBLockScreenViewControllerBase",
+			"SBCoverSheetViewController" };
+
+		for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
+			Class c = objc_getClass(classes[i]);
+			unsigned count = 0;
+			Method *methods;
+
+			if (c == NULL) {
+				say("hakios: unlock: %s is not loaded\n", classes[i]);
+				continue;
+			}
+			methods = class_copyMethodList(c, &count);
+			say("hakios: unlock: %s, %u method(s) of its own; the lock ones:\n", classes[i], count);
+			for (unsigned j = 0; j < count; j++) {
+				const char *name = sel_getName(method_getName(methods[j]));
+
+				if (strstr(name, "lock") != NULL || strstr(name, "Lock") != NULL || strstr(name, "dismiss") != NULL ||
+				    strstr(name, "cover") != NULL || strstr(name, "Cover") != NULL) {
+					say("hakios: unlock:   -%s type %s\n", name, method_getTypeEncoding(methods[j]));
+				}
+			}
+			free(methods);
 		}
 	}
 	if (!done) {
