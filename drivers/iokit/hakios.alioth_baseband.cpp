@@ -208,6 +208,12 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 // NEW cid, its Start gets 205, and the call it asks for is the one this handle already names.
 static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
 static uint8_t bb_wds_borrowed[CBQ_MAX_CLIENTS];   // this client was answered with the mux 1 handle
+// An Internet Start the X55 refuses with a "not ready / busy" reason is retried here, with the
+// host's txn kept pending, so the host never sees an error that makes it drop the context.
+static uint8_t bb_wds_retry_sdu[CBQ_MAX_CLIENTS][192];
+static uint16_t bb_wds_retry_len[CBQ_MAX_CLIENTS], bb_wds_retry_txn[CBQ_MAX_CLIENTS];
+static uint32_t bb_wds_retry_at[CBQ_MAX_CLIENTS], bb_wds_retry_count[CBQ_MAX_CLIENTS];
+static uint8_t bb_wds_internet[CBQ_MAX_CLIENTS];
 static bool bb_wds_secondary_ok;                   // wds_secondary_start_ok=1: a secondary Start gets the Internet handle
 static uint32_t bb_wds_start_profile;               // wds_start_profile=N: Start Network's profile index rewritten to N
 static bool bb_wds_bind_before;                     // wds_bind_before_start=1: 0xa2/0xaf/0xb0 before the Start
@@ -775,6 +781,13 @@ static uint32_t bb_nas_wire_index(uint32_t slot)
 static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
   const uint32_t txn = cbd_rd16(sdu + 1), message = cbd_rd16(sdu + 3);
+  if (r.service == CBD_SVC_WDS && message == 0x0020u && n <= sizeof bb_wds_retry_sdu[0] &&
+      r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS) {
+    const uint32_t rs = r.local_port - CBQ_PORT_BASE;
+    memcpy(bb_wds_retry_sdu[rs], sdu, n);
+    bb_wds_retry_len[rs] = (uint16_t)n;
+    bb_wds_retry_txn[rs] = (uint16_t)txn;
+  }
   uint32_t wire_port = r.local_port, wire_txn = txn;
   const uint8_t *wire_sdu = sdu;
   static uint16_t nas_wire_txn[BB_NAS_MUX_PORTS];
@@ -1961,6 +1974,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_pace_ms[ws] = 0;
       bb_wds_last_profile[ws] = 0;
       bb_wds_not_before[ws] = 0;
+      bb_wds_retry_at[ws] = bb_wds_retry_count[ws] = bb_wds_retry_len[ws] = bb_wds_internet[ws] = 0;
       bb_wds_2d_txn[ws] = 0; bb_wds_2d_at[ws] = 0; bb_wds_2d_said[ws] = 0;
       bb_wds_survey_at[ws] = 0; bb_wds_survey_seen[ws] = bb_wds_survey_stale[ws] = 0;
       for (uint32_t k = 0; k < 2; k++) bb_wds_survey_txn[ws][k] = 0;
@@ -2291,6 +2305,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         }
       }
       const bool internet_prep = internet && bb_wds_internet_force_family;
+      bb_wds_internet[slot] = internet ? 1u : 0u;
       if (internet_prep && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
         bb_wds_send_setfam(r.local_port, r.node, r.port, slot);
       const uint32_t held_before = bb_wds_held_count;
@@ -4241,6 +4256,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     return 1;
   }
   const struct cbq_result r = cbq_from_modem(&bb_qmux, dst_port, src_node, sdu, size, bb_out, sizeof bb_out);
+  bool bb_retry_hold = false;
   if (r.kind == CBQ_TO_HOST && r.channel < CBQ_CHANNELS && sdu[0] == CBQ_QMI_RESPONSE) {
     struct ubp_entry e;
     const uint32_t txn = cbd_rd16(sdu + 1), message = cbd_rd16(sdu + 3);
@@ -4295,6 +4311,16 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
         const uint32_t rerr = cbd_error(sdu, size);
         // Always in the milestone ring: the trace ring can lose the one line that matters.
         mdm_milestone("WDS 0x20 rsp txn %u err 0x%x handle 0x%x len %u port 0x%x", cbd_rd16(sdu + 1), rerr, handle, size, dst_port);
+        if (rerr && sslot < CBQ_MAX_CLIENTS && bb_wds_internet[sslot] && bb_wds_retry_count[sslot] < 20u &&
+            bb_wds_retry_len[sslot] && bb_wds_retry_txn[sslot] == cbd_rd16(sdu + 1) &&
+            ubp_add(&bb_pending, dst_port, dst_port, r.channel, r.cid, CBD_SVC_WDS, cbd_rd16(sdu + 1), cbd_rd16(sdu + 1),
+                    0x20u, bb_now_ms())) {
+          bb_wds_retry_count[sslot]++;
+          bb_wds_retry_at[sslot] = bb_now_ms() + 1000u;
+          bb_retry_hold = true;
+          mdm_milestone("WDS Start retry %u in 1000 ms (err 0x%x kept from the host)", bb_wds_retry_count[sslot], rerr);
+        }
+        if (rerr == 0u) bb_wds_retry_count[sslot] = bb_wds_retry_at[sslot] = 0;
         if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u) bb_wds_survey_send(sslot);
         if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u)
           bb_wds_resolve_secondary(rerr == 0u && handle != 0xffffffffu && handle != 0u, handle);
@@ -4347,7 +4373,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     }
     if (!(r.service == CBD_SVC_WDS &&
           ims_dad_hold_response(bb_channel, pdp_slot, sdu, size, bb_out, r.len))) {
-      if (!pre_install) {
+      if (!pre_install && !bb_retry_hold) {
         bb_vops_claim(r.service, bb_out, r.len);   // umi_vops=1: NAS 0x4E/0x4D TLV 0x21 0 -> 1
         bb_push(bb_channel, bb_out, r.len);
       }
@@ -4553,6 +4579,12 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
         bb_now_ms() - bb_wds_survey_at[i] >= 3000u) {
       bb_wds_survey_stale[i] = 1;
       mdm_milestone("WDS survey 0x2a/0xb0 no answer in 3000 ms");
+    }
+    if (bb_wds_retry_at[i] && bb_now_ms() >= bb_wds_retry_at[i]) {
+      bb_wds_retry_at[i] = 0;
+      const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBD_SVC_WDS);
+      if (srv && bb_wds_retry_len[i] && bb_queue_tx(CBQ_PORT_BASE + i, srv->node, srv->port, bb_wds_retry_sdu[i], bb_wds_retry_len[i]))
+        mdm_milestone("WDS Start retry %u sent (txn %u)", bb_wds_retry_count[i], bb_wds_retry_txn[i]);
     }
   }
   if (bb_wds_held_count && !bb_wds_start_busy && !bb_wds_start_blocked && bb_now_ms() >= bb_wds_start_not_before)
