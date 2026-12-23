@@ -5791,6 +5791,7 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 	 * itself and be back in PBL): at most two such tries per boot, and they spend no restart. */
 	bool soft = false;
 	unsigned soft_tries = 0;
+	unsigned no_m0 = 0;
 	for (;;) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 		__atomic_store_n(&mdm_bringing_up, 1u, __ATOMIC_RELEASE);
@@ -5822,6 +5823,15 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 		}
 		if (mdm_step >= 3 && (!ok || mdm_step < 5 || !mdm_keep || mdm_cc)) {
 			uint32_t soft_arg = 1;
+
+			/* Three bring-ups in a row without M0 is not a transient: stop instead of spending
+			 * the whole restart budget (the 2026-12-23 runs hung after the failed loops). */
+			if (!ok && mhi.poisoned && ++no_m0 >= 3u) {
+				say("mdm: cc: %u bring-ups without M0: stopping here\n", no_m0);
+				mdm_milestone("%u bring-ups without M0: stopped", no_m0);
+				mdm_stop(false);
+				break;
+			}
 
 			/* Before the PERST and the SMMU teardown: try the MHI bring-up again on the link as it
 			 * is. No power-on, no restart spent; if it fails the normal restart follows. */

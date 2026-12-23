@@ -465,9 +465,10 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 			return error;
 		}
 		/* Software event rings are armed at M0; hardware event rings (IP_HW0) wait until IP_HW0 opens.
-		 * Linux starts every ring empty (rp = wp = base). */
+		 * The X55 does not reach M0 when they start empty (rp = wp = base, 8/8 NO M0 on
+		 * 2026-12-23), so they keep the last element given, as before. */
 		if (i < sw_event_ring_count(host)) {
-			ring->rp = ring->wp = ring->dma.address;
+			ring->wp = ring->dma.address + ring_length(ring) - 16;
 			c[0] = 0;               /* no interrupt moderation */
 		} else {
 			ring->wp = ring->dma.address;
