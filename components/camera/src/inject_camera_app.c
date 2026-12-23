@@ -426,8 +426,27 @@ static void (*original_did_update)(id, SEL, unsigned, id, double, layer_size);
 static void
 did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, layer_size size)
 {
+	static id monitor_layer;
+
 	say("hakios: Camera: preview layer %s didUpdate: slot %u, image queue %s (%p), rotation %.0f, size %gx%g\n",
 	    object_getClassName(self), slot, object_getClassName(image_queue), image_queue, rotation, size.width, size.height);
+	if (slot != 0 && monitor_layer != self) {
+		/* the monitor's timeout arms from the layer and waits 9 s for a first displayed frame */
+		Class cls = object_getClass(self);
+		Method m = class_getInstanceMethod(cls, sel_registerName("_previewMonitorDidDisplayFirstPreviewFrame"));
+
+		monitor_layer = self;
+		if (m != NULL && types_are(m, "v@:")) {
+			((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
+			say("hakios: Camera: the preview monitor told of the first displayed frame\n");
+		} else {
+			m = class_getInstanceMethod(cls, sel_registerName("_cancelPreviewMonitorTimeoutTimer"));
+			if (m != NULL && types_are(m, "v@:")) {
+				((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
+				say("hakios: Camera: the preview monitor's timeout timer cancelled\n");
+			}
+		}
+	}
 	original_did_update(self, sel, slot, image_queue, rotation, size);
 }
 

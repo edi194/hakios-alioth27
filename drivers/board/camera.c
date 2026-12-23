@@ -4161,6 +4161,7 @@ darwin_session(void)
 {
 	int writing = 0, next = 0;      /* (place 0's address is the write master's from ife_config(): taken at the first SOF) */
 	uint64_t last_frame;
+	unsigned retries = 0;
 
 	if (!darwin_start()) {
 		darwin_stop("it did not start");
@@ -4190,6 +4191,30 @@ darwin_session(void)
 			 */
 			if (now - last_frame > MAX(FRAME_TIMEOUT_MS,
 			    2 * (uint64_t)darwin_longest_lines * darwin_line_ns / 1000000)) {
+				if (retries < 1) {
+					/*
+					 * The sensor sometimes gives no packet after a re-power (the second S5K3T2
+					 * in a run): everything is brought down and started again once.
+					 */
+					retries++;
+					say("camera: no frame: retry %u, the sensor is started again\n", retries);
+					show_paths("no frame (before the retry)");
+					broken = false;         /* (so the retry's "off" is written) */
+					darwin_stop("a retry");
+					if (!darwin_start()) {
+						darwin_stop("it did not start");
+						give_up("no frame in its time (after a retry)");
+						break;
+					}
+					last_frame = darwin_ms();
+					darwin_longest_lines = darwin_now.frame_lines;
+					ife_session_clear();
+					lck_mtx_lock(&darwin_lock);
+					darwin_streaming = true;
+					darwin_last_read = darwin_ms();
+					lck_mtx_unlock(&darwin_lock);
+					continue;
+				}
 				show_paths("no frame");
 				give_up("no frame in its time");
 				break;
