@@ -978,6 +978,7 @@ camtest_take_photo(void *context)
 	say("hakios: Camera: camtest: capturePhotoWithSettings: %s delegate %s\n", desc_of(settings), desc_of(delegate));
 	((void (*)(id, SEL, id, id))objc_msgSend)(camtest_photo_output, sel_registerName("capturePhotoWithSettings:delegate:"),
 	    settings, delegate);
+	say("hakios: Camera: camtest: capturePhotoWithSettings: asked\n");
 }
 
 static void
@@ -1012,7 +1013,7 @@ camtest_zoom_one(void *context)
 static void camtest_switch_back(void *context);
 
 static void
-camtest_switch_device(long wanted)
+camtest_switch_device(long wanted, bool quiet)
 {
 	id devices, chosen = nil, inputs, new_input = nil, error = nil;
 	long count;
@@ -1058,6 +1059,9 @@ camtest_switch_device(long wanted)
 	}
 	((void (*)(id, SEL))objc_msgSend)(camtest_session, sel_registerName("commitConfiguration"));
 	say("hakios: Camera: camtest: the configuration committed (%s)\n", label);
+	if (quiet) {
+		return;
+	}
 	if (wanted == 2) {
 		/* after the front is live: a photograph there, then back to the wide one and another */
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
@@ -1071,14 +1075,14 @@ static void
 camtest_switch_front(void *context)
 {
 	(void)context;
-	camtest_switch_device(2);
+	camtest_switch_device(2, false);
 }
 
 static void
 camtest_switch_back(void *context)
 {
 	(void)context;
-	camtest_switch_device(1);
+	camtest_switch_device(1, false);
 }
 
 static void
@@ -1096,6 +1100,10 @@ camtest_schedule(void)
 			dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_schedule_later);
 		}
 		return;
+	}
+	if (camtest_device != nil && ((long (*)(id, SEL))objc_msgSend)(camtest_device, sel_registerName("position")) == 2) {
+		say("hakios: Camera: camtest: the session is on the front: back first (quietly)\n");
+		camtest_switch_device(1, true);
 	}
 	camtest_scheduled = true;
 	say("hakios: Camera: camtest: the sequence begins in 2 s (session %s, photo output %s, device %s)\n",
