@@ -13,7 +13,12 @@
  * chgprobe=1: the look is made; 2: and a look every 5 s after it, its figures in one line each time
  * (usbpd's negotiation, the charger's state), until the run ends; 3: and the PD PHY's own configuration
  * and status registers, and the Type-C block's, are said too -- read only, the RX buffer never (reading
- * it takes a message out).  Without chgprobe nothing is touched.
+ * it takes a message out).
+ *
+ * chgapsd=1: after the look, one write -- CMD_APSD's rerun bit (USBIN 0x1341, bit 0), as Android's
+ * smb5 driver writes it when it re-runs the port's detection -- and the APSD figures before and after
+ * it (status, BC1.2 result: SDP, CDP or DCP; input current limit, ICL, PD PHY).  Nothing else is
+ * written, and no current limit is overridden.  Without chgprobe nothing is touched.
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -230,6 +235,31 @@ smb5_value(struct smb5_part *p, uint8_t reg)
 	return problem == NULL ? value : -1;
 }
 
+/* One register of a peripheral, written (the arbiter's write mapping of its channel). */
+static bool
+smb5_write(struct smb5_part *p, uint8_t reg, uint8_t value)
+{
+	const char *problem;
+	vm_offset_t channel;
+
+	if (p == NULL || p->channel < 0) {
+		return false;
+	}
+	/*
+	 * The write channel's registers are mapped BEFORE the bus's spin lock is taken: ml_io_map() takes a
+	 * lock that can sleep, and a lock taken with preemption disabled panics (it did, on 22 December).
+	 */
+	channel = hakios_spmi_map_write(&arb, (uint32_t)p->channel);
+	hakios_spmi_lock();
+	problem = hakios_spmi_write(channel, reg, value);
+	hakios_spmi_unlock();
+	if (problem != NULL) {
+		say("charging: SMB5 %s 0x%02x <- 0x%02x: NOT WRITTEN: %s\n", p->name, reg, value, problem);
+		return false;
+	}
+	return true;
+}
+
 static const char *
 charger_state_name(unsigned status)
 {
@@ -268,6 +298,64 @@ qc_name(unsigned status)
 	if (status & 2) return "9 V";
 	if (status & 1) return "5 V";
 	return "none";
+}
+
+/* The figures of one APSD state: what the port is, and what follows from it. */
+static void
+say_apsd(const char *when)
+{
+	struct smb5_part *chgr = smb5_part("CHGR"), *dcdc = smb5_part("DCDC"), *usbin = smb5_part("USBIN"), *pdphy = smb5_part("PDPHY");
+	int cmd = smb5_value(usbin, 0x41), status = smb5_value(usbin, 0x07), result = smb5_value(usbin, 0x08);
+	int raw10 = smb5_value(usbin, 0x10), limit = smb5_value(usbin, 0x70);
+	int icl = smb5_value(dcdc, 0x07), icl_max = smb5_value(dcdc, 0x06), aicl = smb5_value(dcdc, 0x0a);
+	int state = smb5_value(chgr, 0x06), enable = smb5_value(chgr, 0x42);
+	int msgcfg = smb5_value(pdphy, 0x40), pden = smb5_value(pdphy, 0x46);
+
+	say("charging: APSD %s: cmd 0x1341 %d, status 0x1307 %#x, result 0x1308 %#x (%s), usbin 0x1310 %#x, "
+	    "limit 0x1370 %d, ICL %d of %d (aicl %#x), charger state %d enable %d, PD PHY config %#x enable %#x\n",
+	    when, cmd, status, result, result < 0 ? "?" : adapter_name((unsigned)result), raw10, limit, icl, icl_max,
+	    aicl, state, enable, msgcfg, pden);
+}
+
+/*
+ * Phase 1: one write, CMD_APSD's rerun bit (0x1341 bit 0), and the APSD figures before and after it.
+ * The bit is read first and the rest of the register kept.  No current limit is touched.
+ */
+static void
+apsd_rerun(void)
+{
+	struct smb5_part *usbin = smb5_part("USBIN");
+	int cmd, status = -1;
+	unsigned slept = 0;
+
+	say_apsd("before");
+	if (usbin == NULL || usbin->channel < 0) {
+		say("charging: APSD is not asked again: no USBIN channel\n");
+		return;
+	}
+	cmd = smb5_value(usbin, 0x41);
+	if (cmd < 0) {
+		cmd = 0;
+	}
+	say("charging: APSD rerun: CMD_APSD 0x1341 <- 0x%02x\n", cmd | 1);
+	if (!smb5_write(usbin, 0x41, (uint8_t)(cmd | 1))) {
+		say("charging: APSD is not asked again: the write did not take\n");
+		say_apsd("after (unchanged)");
+		return;
+	}
+	say("charging: APSD rerun: written; the done bit watched for 2500 ms\n");
+	/* slept in 250 ms steps, no read in between that could hold anything: ten reads at most */
+	for (slept = 0; slept < 2500; slept += 250) {
+		sleep_ms(250);
+		status = smb5_value(usbin, 0x07);
+		if (status >= 0 && (status & 1)) {
+			slept += 250;
+			break;
+		}
+	}
+	say("charging: APSD rerun: the done bit %s after %u ms (status %#x)\n",
+	    status >= 0 && (status & 1) ? "CAME" : "did NOT come", slept, status);
+	say_apsd("after");
 }
 
 /* One line of what the charger and the pump say now: read-only, as everything here. */
@@ -316,11 +404,13 @@ charging_thread(__unused void *parameter, __unused wait_result_t result)
 void
 hakios_charging_init(void)
 {
-	uint32_t on = 0;
+	uint32_t on = 0, apsd = 0;
 
 	if (!PE_parse_boot_argn("chgprobe", &on, sizeof(on)) || on == 0) {
 		return;
 	}
+	/* chgapsd=1: the one APSD rerun write (apsd_rerun), after the look */
+	(void)PE_parse_boot_argn("chgapsd", &apsd, sizeof(apsd));
 	if (hakios_board()->pins.tlmm == 0) {
 		say("charging: the SoC file does not say where the pins are: the I2C parts not looked at\n");
 	} else {
@@ -344,6 +434,9 @@ hakios_charging_init(void)
 		say_pin(SE16_SCL, "given back (SE16 clock)");
 	}
 	smb5_look(on);
+	if (apsd) {
+		apsd_rerun();
+	}
 	if (on >= 2) {
 		thread_t thread;
 
