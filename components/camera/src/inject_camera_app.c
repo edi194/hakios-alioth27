@@ -165,6 +165,10 @@ static Class preview_class;
 static id preview_layer_seen;
 static id camtest_session, camtest_photo_output, camtest_device;
 static bool camtest, camtest_scheduled;
+static int camtest_step;
+static unsigned camtest_generation, camtest_photo_generation;
+static bool camtest_photo_done;
+static void camtest_next(void);
 static void dump_preview_tree(void *context);
 static void camtest_schedule(void);
 static void camtest_schedule_later(void *context) { (void)context; camtest_schedule(); }
@@ -813,6 +817,13 @@ handle_notification(id self, SEL sel, id name, id payload)
 		if (camtest && strcmp(event, "DidStartRunning") == 0) {
 			camtest_schedule();
 		}
+		if (camtest && strcmp(event, "DidStopRunning") == 0) {
+			/* (the sequence begins again when it runs again: the pending steps are no longer its) */
+			say("hakios: Camera: camtest: the session stopped: the sequence will begin again\n");
+			camtest_scheduled = false;
+			camtest_step = 0;
+			camtest_generation++;
+		}
 	}
 	if (payload != nil && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(payload, sel_registerName("respondsToSelector:"),
 	    sel_registerName("allKeys"))) {
@@ -884,6 +895,11 @@ photo_finished(id self, SEL sel, id output, id settings, id error)
 {
 	(void)self; (void)sel; (void)output;
 	say("hakios: Camera: camtest: capture finished %s, error %s\n", desc_of(settings), desc_of(error));
+	if (camtest && camtest_scheduled && camtest_generation == camtest_photo_generation) {
+		camtest_photo_done = true;
+		camtest_generation++;
+		camtest_next();
+	}
 }
 
 /* any other event of the delegate: its name and what it brings (so no selector is missing) */
@@ -1086,6 +1102,86 @@ camtest_switch_back(void *context)
 }
 
 static void
+camtest_next_later(void *context)
+{
+	unsigned gen = (unsigned)(uintptr_t)context;
+
+	if (gen == camtest_generation) {
+		camtest_next();
+	}
+}
+
+static void
+camtest_photo_timeout(void *context)
+{
+	unsigned gen = (unsigned)(uintptr_t)context;
+
+	if (gen != camtest_generation || camtest_photo_done) {
+		return;
+	}
+	say("hakios: Camera: camtest: no answer for the photograph in 10 s: on to the next step\n");
+	camtest_photo_done = true;
+	camtest_generation++;
+	camtest_next();
+}
+
+static void
+camtest_begin_photo(const char *what)
+{
+	unsigned gen;
+
+	camtest_photo_done = false;
+	gen = ++camtest_generation;
+	camtest_photo_generation = gen;
+	say("hakios: Camera: camtest: photograph %s: asked\n", what);
+	camtest_take_photo(NULL);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(),
+	    (void *)(uintptr_t)gen, camtest_photo_timeout);
+}
+
+/* one step at a time: the next is planned when this one has answered (or its timeout has) */
+static void
+camtest_next(void)
+{
+	say("hakios: Camera: camtest: step %d\n", camtest_step);
+	switch (camtest_step) {
+	case 0:
+		camtest_step++;
+		camtest_begin_photo("back");
+		break;
+	case 1:
+		camtest_step++;
+		camtest_zoom_one(NULL);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
+		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+		break;
+	case 2:
+		camtest_step++;
+		camtest_switch_front(NULL);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
+		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+		break;
+	case 3:
+		camtest_step++;
+		camtest_begin_photo("front");
+		break;
+	case 4:
+		camtest_step++;
+		camtest_switch_back(NULL);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
+		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+		break;
+	case 5:
+		camtest_step++;
+		camtest_begin_photo("back again");
+		break;
+	default:
+		say("hakios: Camera: camtest: the sequence is done\n");
+		break;
+	}
+}
+
+static void
 camtest_schedule(void)
 {
 	static unsigned tries;
@@ -1106,25 +1202,12 @@ camtest_schedule(void)
 		camtest_switch_device(1, true);
 	}
 	camtest_scheduled = true;
-	say("hakios: Camera: camtest: the sequence begins in 2 s (session %s, photo output %s, device %s)\n",
+	camtest_step = 0;
+	camtest_generation++;
+	say("hakios: Camera: camtest: the sequence begins in 8 s (session %s, photo output %s, device %s)\n",
 	    desc_of(camtest_session), desc_of(camtest_photo_output), desc_of(camtest_device));
-	/*
-	 * One thing at a time: the zoom during the photograph's capture made the graph
-	 * reconfigure while it was starting, and it timed out (v101: the trap after the zoom,
-	 * the photograph then failed with -11819). The photograph finishes first (or its
-	 * callbacks are in), then the zoom, then the front camera.
-	 */
-	/* (the session says running before its configuration is live: the first photograph waits a little longer) */
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
-	if (boot_arg("camfront=1")) {
-		say("hakios: Camera: camtest: the front camera switch is asked for (camfront=1)\n");
-		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
-	} else if (boot_arg("camnofront=1")) {
-		say("hakios: Camera: camtest: the front camera switch is left out (camnofront=1)\n");
-	} else {
-		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_front);
-	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(),
+	    (void *)(uintptr_t)camtest_generation, camtest_next_later);
 }
 
 static bool session_hooks;
