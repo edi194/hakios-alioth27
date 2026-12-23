@@ -2369,6 +2369,14 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->max_fps = 30;
 	s->camera = camera;
 	s->port = port;
+	{
+		char text[128] = "?";
+
+		if (port != NULL) {
+			CFStringGetCString(port, text, sizeof(text), kCFStringEncodingUTF8);
+		}
+		say("stream made: %s, port %s", camera->name, text);
+	}
 	for (int i = 0; i < OUTPUTS; i++) {
 		s->out[i].name = output_names[i];
 	}
@@ -2404,6 +2412,7 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	say_once("device: get", key, NULL);
 	if (key_is(key, "StreamArray")) {
 		value = CFRetain(d->streams);
+		say("device: StreamArray asked: %ld stream(s)", (long)CFArrayGetCount(d->streams));
 	} else if (key_is(key, "DeviceType")) {
 		value = CFRetain(CFSTR("AVCaptureDeviceTypeBuiltInWideAngleCamera"));
 	} else if (key_is(key, "Position")) {

@@ -1098,6 +1098,27 @@ camtest_switch_device(long wanted, bool quiet)
 			chosen = device;
 		}
 	}
+	if (chosen == nil && wanted == 3) {
+		/* the ultra-wide may be a constituent of the back camera, not a device of its own in the list */
+		for (long i = 0; i < count && chosen == nil; i++) {
+			id device = ((id (*)(id, SEL, long))objc_msgSend)(devices, sel_registerName("objectAtIndex:"), i);
+			id constituents = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(device, sel_registerName("respondsToSelector:"),
+			    sel_registerName("constituentDevices")) ?
+			    ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("constituentDevices")) : nil;
+			long n = constituents != NULL ? ((long (*)(id, SEL))objc_msgSend)(constituents, sel_registerName("count")) : 0;
+
+			for (long j = 0; j < n && chosen == nil; j++) {
+				id one = ((id (*)(id, SEL, long))objc_msgSend)(constituents, sel_registerName("objectAtIndex:"), j);
+				id uid = ((id (*)(id, SEL))objc_msgSend)(one, sel_registerName("uniqueID"));
+				const char *text = uid != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(uid, sel_registerName("UTF8String")) : NULL;
+
+				if (text != NULL && strstr(text, ":2") != NULL) {
+					chosen = one;
+					say("hakios: Camera: camtest: the ultra device from %s's constituents\n", desc_of(device));
+				}
+			}
+		}
+	}
 	say("hakios: Camera: camtest: the %s device %s\n", label, desc_of(chosen));
 	if (chosen == nil) {
 		return;
