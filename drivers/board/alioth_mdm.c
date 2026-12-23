@@ -405,13 +405,18 @@ pon_put(uint8_t reg, uint8_t value)
 	if (!pon_writable || pon_write == 0) {
 		return false;
 	}
-	hakios_spmi_lock();
-	wr(pon_write + CH_WDATA0, value);
-	wr(pon_write + CH_COMMAND, CMD_WRITE | (uint32_t)reg << 4);
-	ok = spmi_wait(pon_write);
-	hakios_spmi_unlock();
-	if (!ok) {
-		say("mdm: PMX55 PON 0x%02x <- 0x%02x: the arbiter did not take it\n", reg, value);
+	// Bounded retry: a PON write the arbiter drops (the 2026-12-23 run ended right after it) is
+	// tried twice more with a delay; the caller still sees false and skips the warm reset.
+	for (unsigned attempt = 0; attempt < 3 && !ok; attempt++) {
+		hakios_spmi_lock();
+		wr(pon_write + CH_WDATA0, value);
+		wr(pon_write + CH_COMMAND, CMD_WRITE | (uint32_t)reg << 4);
+		ok = spmi_wait(pon_write);
+		hakios_spmi_unlock();
+		if (!ok) {
+			say("mdm: PMX55 PON 0x%02x <- 0x%02x: the arbiter did not take it (attempt %u)\n", reg, value, attempt + 1u);
+			delay(1000);
+		}
 	}
 	return ok;
 }
