@@ -1074,7 +1074,7 @@ camtest_switch_device(long wanted, bool quiet)
 {
 	id devices, chosen = nil, inputs, new_input = nil, error = nil;
 	long count;
-	const char *label = wanted == 2 ? "front" : "back";
+	const char *label = wanted == 3 ? "ultra" : wanted == 2 ? "front" : "back";
 	if (camtest_session == nil) {
 		say("hakios: Camera: camtest: no session to switch\n");
 		return;
@@ -1086,7 +1086,15 @@ camtest_switch_device(long wanted, bool quiet)
 	for (long i = 0; i < count && chosen == nil; i++) {
 		id device = ((id (*)(id, SEL, long))objc_msgSend)(devices, sel_registerName("objectAtIndex:"), i);
 
-		if (((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")) == wanted) {
+		if (wanted == 3) {
+			/* the ultra-wide is the back camera's second video device (uniqueID …:2) */
+			id uid = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("uniqueID"));
+			const char *text = uid != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(uid, sel_registerName("UTF8String")) : NULL;
+
+			if (text != NULL && strstr(text, ":2") != NULL) {
+				chosen = device;
+			}
+		} else if (((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")) == wanted) {
 			chosen = device;
 		}
 	}
@@ -1119,8 +1127,8 @@ camtest_switch_device(long wanted, bool quiet)
 	if (quiet) {
 		return;
 	}
-	if (wanted == 2) {
-		/* after the front is live: a photograph there, then back to the wide one and another */
+	if (wanted == 2 || wanted == 3) {
+		/* after it is live: a photograph there, then back to the wide one and another */
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_switch_back);
 	} else {
@@ -1198,7 +1206,7 @@ camtest_next(void)
 		break;
 	case 2:
 		camtest_step++;
-		camtest_switch_front(NULL);
+		camtest_switch_device(2, true);
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
 		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
 		break;
@@ -1208,13 +1216,29 @@ camtest_next(void)
 		break;
 	case 4:
 		camtest_step++;
-		camtest_switch_back(NULL);
+		camtest_switch_device(1, true);
 		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
 		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
 		break;
 	case 5:
 		camtest_step++;
 		camtest_begin_photo("back again");
+		break;
+	case 6:
+		camtest_step++;
+		camtest_switch_device(3, true);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
+		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
+		break;
+	case 7:
+		camtest_step++;
+		camtest_begin_photo("ultra");
+		break;
+	case 8:
+		camtest_step++;
+		camtest_switch_device(1, true);
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(),
+		    (void *)(uintptr_t)camtest_generation, camtest_next_later);
 		break;
 	default:
 		say("hakios: Camera: camtest: the sequence is done\n");
