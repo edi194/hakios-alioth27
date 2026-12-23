@@ -115,6 +115,7 @@ struct bb_in6_aliasreq {
 static_assert(sizeof(bb_in6_aliasreq) == 128, "the kernel if6_aliasreq ioctl size");
 #define BB_IN6_IFF_NODAD 0x0020u   // the network assigned this address; CommCenter's own configuration follows
 extern "C" int in6_control(struct socket *, u_long, caddr_t, struct ifnet *, struct proc *);
+extern "C" int in_control(struct socket *, u_long, caddr_t, struct ifnet *, struct proc *);
 #include <sys/kpi_mbuf.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
@@ -173,7 +174,7 @@ struct bb_channel {
 struct bb_tx { uint32_t local_port, node, port, len; uint8_t *data; };
 struct bb_pdp_if {
   ifnet_t ifp;
-  uint32_t families, blocked;
+  uint32_t families, blocked, owned_families;   // owned: installed by the bridge from a 0x2d answer
   uint64_t tx, rx, dropped, bytes_out, bytes_in;
   uint8_t dad_addrs[4][16];
   uint8_t dad_prefixes[4];
@@ -185,7 +186,7 @@ struct bb_pdp_if {
 }
 
 static IOLock *bb_lock, *bb_pdp_lock;
-static thread_call_t bb_complete_call, bb_reset_msg_call;
+static thread_call_t bb_complete_call, bb_reset_msg_call, bb_ready_call;
 static struct cbq_bridge bb_qmux;
 static struct cbs_device bb_sahara;
 static struct cbc_state bb_control;
@@ -203,6 +204,24 @@ static enum wds_binding bb_wds_bindings[CBQ_MAX_CLIENTS];
 static uint8_t bb_nas_sub[CBQ_MAX_CLIENTS];
 static bool bb_nas_sub_known[CBQ_MAX_CLIENTS];   // (0 is a valid subscription: the primary)
 static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Network was sent (bb_lock)
+// The last handle a mux (1..4) won, with its profile: after an ABM reset the context comes back on a
+// NEW cid, its Start gets 205, and the call it asks for is the one this handle already names.
+static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
+static uint8_t bb_wds_borrowed[CBQ_MAX_CLIENTS];   // this client was answered with the mux 1 handle
+// An Internet Start the X55 refuses with a "not ready / busy" reason is retried here, with the
+// host's txn kept pending, so the host never sees an error that makes it drop the context.
+static uint8_t bb_wds_retry_sdu[CBQ_MAX_CLIENTS][192];
+static uint16_t bb_wds_retry_len[CBQ_MAX_CLIENTS], bb_wds_retry_txn[CBQ_MAX_CLIENTS];
+static uint32_t bb_wds_retry_at[CBQ_MAX_CLIENTS], bb_wds_retry_count[CBQ_MAX_CLIENTS];
+static uint8_t bb_wds_internet[CBQ_MAX_CLIENTS];
+static bool bb_wds_secondary_ok;                   // wds_secondary_start_ok=1: a secondary Start gets the Internet handle
+static uint32_t bb_wds_start_profile;               // wds_start_profile=N: Start Network's profile index rewritten to N
+static bool bb_wds_bind_before;                     // wds_bind_before_start=1: 0xa2/0xaf/0xb0 before the Start
+static uint16_t bb_wds_b0_txn[CBQ_MAX_CLIENTS];
+static uint32_t bb_wds_reset_at;                    // when ABM last reset the baseband (0: never)
+static uint32_t bb_wds_not_before[CBQ_MAX_CLIENTS]; // a Start held until this time (after a reset)
+static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
+static bool bb_wds_cached_handle;           // wds_cached_handle=1: answer a same mux/profile Start with the cached handle
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
 // client of the second line must not be forced to the first.
 static uint8_t bb_wds_bind_sub[14] = {
@@ -221,7 +240,7 @@ static uint32_t bb_last_host_sub = 1;
 #define BB_WDS_STOP_MS 16000u    /* a Stop without an answer this long is a wedge, and the modem is restarted;
                                  * the UBP deadline for a Stop is 15 s (the X55 answered at ~8 s with error 3) */
 #define BB_WDS_WEDGE_MS 1000u
-struct bb_wds_held_entry { uint8_t used, channel; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
+struct bb_wds_held_entry { uint8_t used, channel, rewrite_19, wait_internet; uint16_t txn; uint32_t local_port, node, port, cid, len; uint8_t sdu[BB_WDS_HELD_BYTES]; };
 static struct bb_wds_held_entry bb_wds_held[BB_WDS_HELD];
 static uint32_t bb_wds_held_head, bb_wds_held_count;
 static bool bb_wds_start_busy, bb_wds_serial = true;
@@ -230,6 +249,7 @@ static uint16_t bb_wds_start_txn;
 // A new Start waits while the Stop of that client has no answer: sent anyway, it is what the X55 was seen
 // hanging on (its WDS then stops answering every client until it resets).
 static bool bb_wds_start_blocked;
+static void bb_wds_note_failure(uint32_t slot);
 static uint32_t bb_wds_start_blocked_at;
 // The next Start of a client is held this long after its Stop answered: the client's own call state may
 // need the time, and a Start 63 ms after the Stop answer was the one the X55 never answered.
@@ -761,6 +781,13 @@ static uint32_t bb_nas_wire_index(uint32_t slot)
 static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
 {
   const uint32_t txn = cbd_rd16(sdu + 1), message = cbd_rd16(sdu + 3);
+  if (r.service == CBD_SVC_WDS && message == 0x0020u && n <= sizeof bb_wds_retry_sdu[0] &&
+      r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS) {
+    const uint32_t rs = r.local_port - CBQ_PORT_BASE;
+    memcpy(bb_wds_retry_sdu[rs], sdu, n);
+    bb_wds_retry_len[rs] = (uint16_t)n;
+    bb_wds_retry_txn[rs] = (uint16_t)txn;
+  }
   uint32_t wire_port = r.local_port, wire_txn = txn;
   const uint8_t *wire_sdu = sdu;
   static uint16_t nas_wire_txn[BB_NAS_MUX_PORTS];
@@ -810,6 +837,12 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
 // "device not ready" (0x1a), and several in flight were followed by the modem's reset. So starts of other
 // clients wait, in order, until the one in flight is answered (or its port's Stop is), or BB_WDS_START_MS pass.
 static bool bb_wds_start_go;   // a start finished: send the next held one from umi_bb_poll
+static uint32_t bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n);   // defined with the WDS helpers
+static void bb_wds_bind_now(uint32_t local_port, uint32_t node, uint32_t port, uint32_t slot);   // defined with the WDS helpers
+static bool bb_wds_pacing(uint32_t slot);                                 // defined with the WDS helpers
+static bool bb_wds_gate_wait(uint32_t slot);                              // defined with the WDS helpers
+static bool bb_wds_internet_pending(void);                                // defined with the WDS helpers
+static bool bb_wds_4d_confirmed(uint32_t slot);                          // defined with the WDS helpers
 static void
 bb_wds_start_dispatch(void)
 {
@@ -821,15 +854,37 @@ bb_wds_start_dispatch(void)
   bb_wds_start_go = false;
   while (!bb_wds_start_busy && bb_wds_held_count) {
     struct bb_wds_held_entry &q = bb_wds_held[bb_wds_held_head % BB_WDS_HELD];
+    const uint32_t slot = q.local_port - CBQ_PORT_BASE;
+    if (q.used && bb_wds_gate_wait(slot))
+      break;   // pacing or the post-reset wait: the next poll sends it
     struct cbq_result r;
     bb_wds_held_head = (bb_wds_held_head + 1u) % BB_WDS_HELD;
     bb_wds_held_count--;
     if (!q.used)
       continue;
-    const uint32_t slot = q.local_port - CBQ_PORT_BASE;
     if (slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].stop_pending && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
       bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "WDS Stop pending");
       continue;
+    }
+    // A secondary IPv4 Start held behind the Internet Start: once the Internet call has a
+    // handle, answer it with that handle instead of sending it (the X55 would say 55 and the
+    // host would tear the whole context down).
+    if (bb_wds_secondary_ok && bb_wds_mux_handle[1] && slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].family == 4u) {
+      uint32_t plen = 0;
+      const uint8_t *prof = cbd_find(q.sdu, q.len, 0x31, &plen);
+      const uint32_t pid = prof && plen == 1u ? prof[0] : 0xffffffffu;
+      if (pid == 7u || pid == 8u) {
+        uint8_t hb[4], tlv[7];
+        cbd_wr32(hb, bb_wds_mux_handle[1]);
+        const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+        const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, q.txn, CBP_START, CBD_SVC_WDS, q.cid, 0, tlv, tn, bb_out, sizeof bb_out);
+        if (m) bb_push(bb_qmux_channel(q.channel), bb_out, m);
+        bb_wds_borrowed[slot] = 1;
+        mdm_milestone("WDS gate secondary cid %u txn %u profile %u answered with the Internet handle 0x%x", q.cid, q.txn,
+                      pid, bb_wds_mux_handle[1]);
+        q.used = 0;
+        continue;
+      }
     }
     memset(&r, 0, sizeof r);
     r.kind = CBQ_TO_MODEM;
@@ -842,6 +897,15 @@ bb_wds_start_dispatch(void)
     q.used = 0;
     if (said++ < 16)
       BB_LOG("WDS start gate: sending the held start cid %u txn %u (%u still waiting)\n", q.cid, q.txn, bb_wds_held_count);
+    if (q.rewrite_19 && bb_wds_4d_confirmed(slot)) {
+      q.len = bb_wds_start_internet_rewrite(q.sdu, q.len);
+      char gh[3 * 16 + 1];
+      uint32_t gu = 0;
+      for (uint32_t k = 7u; k < q.len && k < 23u; k++) gu += (uint32_t)snprintf(gh + gu, sizeof gh - gu, "%02x", q.sdu[k]);
+      gh[gu] = 0;
+      mdm_milestone("WDS gate start cid %u rewritten to %u bytes tlvs %s", q.cid, q.len - 7u, gh);
+    }
+    if (bb_wds_bind_before && q.cid != 0) bb_wds_bind_now(q.local_port, q.node, q.port, slot);
     if (!bb_forward(r, q.sdu, q.len))
       bb_wds_start_busy = false;
   }
@@ -859,7 +923,7 @@ bb_wds_start_hold(const struct cbq_result &r, const uint8_t *sdu, uint32_t n)
   }
   struct bb_wds_held_entry &q = bb_wds_held[(bb_wds_held_head + bb_wds_held_count) % BB_WDS_HELD];
   q.used = 1; q.channel = (uint8_t)r.channel; q.txn = cbd_rd16(sdu + 1);
-  q.local_port = r.local_port; q.node = r.node; q.port = r.port; q.cid = r.cid; q.len = n;
+  q.local_port = r.local_port; q.node = r.node; q.port = r.port; q.cid = r.cid; q.len = n; q.rewrite_19 = 0; q.wait_internet = 0;
   memcpy(q.sdu, sdu, n);
   bb_wds_held_count++;
   static uint32_t said;
@@ -926,6 +990,17 @@ static void bb_private_note(uint32_t service, uint32_t message)
 
 // ------------------------------------------------------------------ data: which mux carries what (bb_lock held)
 // WDS is entirely CommCenter's. Observe only lifecycle facts, never credentials or addresses.
+/* WDS prepare state (bound in bb_pdp_note's milestones too). */
+static uint8_t bb_wds_prepared[CBQ_MAX_CLIENTS], bb_wds_prep_said[CBQ_MAX_CLIENTS];
+static int32_t bb_wds_bind_err = -1, bb_wds_setfam_err = -1;
+/* The last Start Network answer, kept outside the ring: count, QMI result, verbose reason. */
+static uint32_t bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype, bb_wds_last_start_ms;
+static uint32_t bb_wds_setfam_force;   // wds_setfam_force=4: every host Set IP Family value becomes 4
+static uint32_t bb_wds_force_after = 60000, bb_wds_first_4d_ms;  // only this long after the first 0x4d
+static uint8_t bb_wds_force_said;
+static uint8_t bb_wds_last_apn;   // the last Start rewrite added TLV 0x14
+static int32_t bb_wds_last_vcode = -1;
+
 static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, const uint8_t *sdu, uint32_t n)
 {
   const uint32_t slot = local_port - CBQ_PORT_BASE;
@@ -940,6 +1015,8 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
   if (ims_pdp_observe(slot, sdu, n))
     BB_LOG("pdp: WDS type %u message 0x%x txn %u mux %u family %u active %u error %u address-fields %u\n",
       sdu[0], cbd_rd16(sdu + 3), cbd_rd16(sdu + 1), c.mux, c.family, c.active, sdu[0] == 2 ? cbd_error(sdu, n) : 0, c.settings);
+  if (sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_STOP && !cbd_error(sdu, n) && c.mux <= 4u) bb_wds_mux_handle[c.mux] = 0;
+  if (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active && c.mux <= 4u) bb_wds_mux_handle[c.mux] = 0;
   if (sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && !cbd_error(sdu, n)) {
     static uint32_t said;
     if (said++ < 8)
@@ -947,9 +1024,29 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
   }
   // Every failed WDS answer is a milestone: after a Stop the X55 leaves unanswered, Start and the
   // settings reads fail with 18 (kResourcesUnavailable) and the reason is only in these TLVs.
+  if (sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START) {
+    uint32_t rl = 0, vl = 0;
+    const uint8_t *rv = cbd_find(sdu, n, 0x10, &rl), *vv = cbd_find(sdu, n, 0x11, &vl);
+
+    bb_wds_start_count++;
+    bb_wds_last_result = cbd_error(sdu, n);
+    bb_wds_last_start_ms = bb_now_ms();
+    bb_wds_last_vtype = 0;
+    bb_wds_last_vcode = -1;
+    if (vv && vl == 4u) {
+      bb_wds_last_vtype = cbd_rd16(vv);
+      bb_wds_last_vcode = (int16_t)cbd_rd16(vv + 2);
+    } else if (rv && rl == 2u) {
+      bb_wds_last_vcode = (int16_t)cbd_rd16(rv);
+    }
+    if (bb_wds_last_result) bb_wds_note_failure(slot);
+  }
   if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
-    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u", cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux,
-      c.family, c.active);
+    mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u, prepared %u bind_err %d setfam_err %d; starts %u last %u vb %u/%d",
+      cbd_rd16(sdu + 3), cbd_error(sdu, n), c.mux, c.family, c.active, bb_wds_prepared[slot], bb_wds_bind_err,
+      bb_wds_setfam_err, bb_wds_start_count, bb_wds_last_result, bb_wds_last_vtype, bb_wds_last_vcode);
+  if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
+    mdm_milestone("WDS Start detail: apn %u, last vb %u/%d", bb_wds_last_apn, bb_wds_last_vtype, bb_wds_last_vcode);
   const bool start_failed = sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && cbd_error(sdu, n);
   if (start_failed || (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active)) {
     uint32_t reason_size = 0, verbose_size = 0;
@@ -1253,9 +1350,13 @@ static bool bb_cbn_apn_fix(uint32_t service, uint8_t *sdu, uint32_t n)
 static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
   static uint32_t logged;
-  if (service != CBD_SVC_WDS || logged >= 16 || !cbd_sdu_ok(sdu, n) || sdu[0] != 0u) return;
+  if (service != CBD_SVC_WDS || !cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
   const uint32_t msg = cbd_rd16(sdu + 3);
-  if (msg != 0x0020u && msg != 0x0027u && msg != 0x0028u && msg != 0x00c7u) return;
+  // Start Network is never skipped: its TLVs (after a rewrite) and the answer's error TLV are the point.
+  if (msg != 0x0020u && logged >= 256) return;
+  logged++;
+  // Every WDS request and answer, by TLV type (values only for the APN, as before): the 2026-12-20
+  // run left 0x30/0x85/0x3e/0x5566 unidentified and the ring alone cannot say which field failed.
   char desc[160];
   uint32_t used = 0, end = 7u + cbd_rd16(sdu + 5);
   desc[0] = 0;
@@ -1272,17 +1373,54 @@ static void bb_wds_tlv_log(uint32_t service, const uint8_t *sdu, uint32_t n)
       used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s01=%u/%u", used ? " " : "", v[0], v[1]);
     } else if (t == 0x31u && l == 1u) {
       used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s31=%u", used ? " " : "", v[0]);
+    } else if ((t == 0x01u || t == 0x02u || t == 0x10u || t == 0x11u) && l > 0u && l <= 4u && used + 16u < sizeof desc) {
+      // The error and call-end reason TLVs: their values are the whole point. Four bytes at most
+      // (the TLVs are 2 to 4 long), and every write is bounded by what is left.
+      used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x=", used ? " " : "", t);
+      for (uint32_t k = 0; k < l && used + 3u < sizeof desc; k++)
+        used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%02x", v[k]);
     } else {
       used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x:%u", used ? " " : "", t, l);
     }
     at += 3u + l;
   }
   logged++;
-  BB_LOG("WDS req msg 0x%x len %u tlvs=[%s]\n", msg, n, desc);
+  BB_LOG("WDS msg %u 0x%x len %u tlvs=[%s]\n", sdu[0], msg, n, desc);
+}
+
+/* Survey only: Get Profile List (0x2a), Get Profile Settings (0x2b) and Get Bind
+ * Subscription (0xb0) are logged, requests and answers, and nothing is changed. A 0x2b
+ * answer can be ~750 bytes, so only TLV types and lengths are printed (short values too);
+ * the frame buffer is 64 KB, the message is never copied. */
+static void bb_wds_survey(uint32_t cid, const uint8_t *sdu, uint32_t n)
+{
+  if (!cbd_sdu_ok(sdu, n) || (sdu[0] != 0u && sdu[0] != 2u)) return;
+  const uint32_t msg = cbd_rd16(sdu + 3);
+  if (msg != 0x002au && msg != 0x002bu && msg != 0x00b0u) return;
+  static uint32_t said;
+  if (said++ >= 24) return;
+  char desc[192];
+  uint32_t used = 0, end = 7u + cbd_rd16(sdu + 5);
+  desc[0] = 0;
+  for (uint32_t at = 7u; at + 3u <= end && used + 16u < sizeof desc;) {
+    const uint32_t t = sdu[at], l = cbd_rd16(sdu + at + 1);
+    if (at + 3u + l > end) break;
+    const uint8_t *v = sdu + at + 3u;
+    if (l > 0u && l <= 4u) {
+      used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x=", used ? " " : "", t);
+      for (uint32_t k = 0; k < l && used + 3u < sizeof desc; k++)
+        used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%02x", v[k]);
+    } else {
+      used += (uint32_t)snprintf(desc + used, sizeof desc - used, "%s%02x:%u", used ? " " : "", t, l);
+    }
+    at += 3u + l;
+  }
+  BB_LOG("WDS survey %s 0x%x txn %u cid %u len %u err 0x%x tlvs=[%s]\n", sdu[0] == 0u ? "req" : "rsp", msg,
+         cbd_rd16(sdu + 1), cid, n, sdu[0] == 2u ? cbd_error(sdu, n) : 0u, desc);
 }
 
 // The X55's WDS indications, header and TLV types only (0x8c Extended IP Config arrives right after a Stop).
-static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
+static void bb_wds_ind_log(uint32_t cid, uint32_t port, const uint8_t *sdu, uint32_t n)
 {
   static uint32_t logged;
   if (logged >= 24 || !cbd_sdu_ok(sdu, n)) return;
@@ -1297,6 +1435,14 @@ static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
   }
   logged++;
   BB_LOG("WDS ind msg 0x%x len %u tlvs=[%s]\n", cbd_rd16(sdu + 3), n, desc);
+  if (cbd_rd16(sdu + 3) == 0x0022u) {
+    char hex[3 * 24 + 1];
+    uint32_t hu = 0;
+    for (uint32_t i = 0; i < n && i < 24u; i++)
+      hu += (uint32_t)snprintf(hex + hu, sizeof hex - hu, "%02x", sdu[i]);
+    hex[hu] = 0;
+    mdm_milestone("WDS ind 0x22 cid %u port 0x%x len %u hex %s", cid, port, n, hex);
+  }
 }
 
 // wds_apn_local=1 (off by default; 2026-12-08, issue #6 by @quanliew28): iOS's attach-APN push after a hand edit in
@@ -1305,6 +1451,466 @@ static void bb_wds_ind_log(const uint8_t *sdu, uint32_t n)
 // baseband every ~12 s ("settings push failed!", "Failure to Push"). With the switch on it is answered "success" here
 // and not sent: the loop ends; the modem's own attach profile stays as it was (a hand-edited APN does not reach it).
 static bool bb_wds_apn_local;
+static uint32_t bb_wds_start_family;    // wds_start_family=N: Start Network's IP family (TLV 0x19) rewritten
+static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network without TLV 0x31 (default profile)
+/* WDS Bind Mux Data Port (0x00a2) + Set IP Family (0x004d) on a client before its Start, the OnePlus
+ * 8 Pro SDX55 sequence (wds_prepare=1). Bind Subscription (0x00af) follows only after the first Start
+ * answer: sent between the two it left the client's WDS hanging (its Stop unanswered). Every answer
+ * carries txn 0xfeNN and is matched here by bb_wds_synthetic_answer, logged and never handed to ABM. */
+static bool bb_wds_prepare_on;
+static uint16_t bb_wds_prep_txn = 0xfe01;
+static uint32_t bb_wds_setfam_value = 4;   // wds_setfam_value: TLV 0x01 of Set IP Family (4 as before)
+static uint16_t bb_wds_a2_txn[CBQ_MAX_CLIENTS], bb_wds_4d_txn[CBQ_MAX_CLIENTS], bb_wds_af_txn[CBQ_MAX_CLIENTS];
+static uint8_t bb_wds_a2_ok[CBQ_MAX_CLIENTS], bb_wds_4d_ok[CBQ_MAX_CLIENTS], bb_wds_4d_said[CBQ_MAX_CLIENTS];
+static uint32_t bb_wds_4d_at[CBQ_MAX_CLIENTS], bb_wds_af_at[CBQ_MAX_CLIENTS];
+static uint8_t bb_wds_af_stage[CBQ_MAX_CLIENTS];              // 0 not sent, 1 sent, 2 answered or timed out
+static uint16_t bb_wds_survey_txn[CBQ_MAX_CLIENTS][2];        // 0xb0, 0x2a
+static uint8_t bb_wds_survey_sent[CBQ_MAX_CLIENTS];
+static uint16_t bb_wds_2b_txn[CBQ_MAX_CLIENTS][3];
+static uint8_t bb_wds_2d_cache[CBQ_MAX_CLIENTS][160];   // the X55's 0x2d TLVs, to answer the host's own 0x2d
+static uint16_t bb_wds_2d_cache_len[CBQ_MAX_CLIENTS];
+static uint32_t bb_wds_start_sent_at[CBQ_MAX_CLIENTS];   // last Start sent for this client (retry backoff)
+static uint8_t bb_wds_4d_tries[CBQ_MAX_CLIENTS];         // Set IP Family 4 sent at Starts, capped
+static uint32_t bb_wds_pace_ms[CBQ_MAX_CLIENTS];         // delay before the next Start (0: 500 ms)
+static bool bb_wds_pacing(uint32_t slot)
+{
+  return slot < CBQ_MAX_CLIENTS && bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] <
+         (bb_wds_pace_ms[slot] ? bb_wds_pace_ms[slot] : 500u);
+}
+static bool bb_wds_gate_wait(uint32_t slot)
+{
+  return bb_wds_pacing(slot) || (slot < CBQ_MAX_CLIENTS && bb_wds_not_before[slot] && bb_now_ms() < bb_wds_not_before[slot]);
+}
+static bool bb_wds_internet_pending(void)
+{
+  for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
+    if (bb_wds_internet[i] && (bb_wds_retry_at[i] || bb_wds_start_busy)) return true;
+  return false;
+}
+static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
+static uint16_t bb_wds_2d_txn[CBQ_MAX_CLIENTS];           // the bridge's own Get Current Settings
+static uint32_t bb_wds_2d_at[CBQ_MAX_CLIENTS];
+static uint8_t bb_wds_2d_said[CBQ_MAX_CLIENTS];
+static uint32_t bb_wds_survey_at[CBQ_MAX_CLIENTS];
+static uint8_t bb_wds_survey_seen[CBQ_MAX_CLIENTS], bb_wds_survey_stale[CBQ_MAX_CLIENTS];
+static struct { uint32_t pending, unit; uint8_t v6[17]; } bb_pdp_install_v6;   // bb_pdp_lock
+static struct { uint32_t pending, unit; uint8_t v4[4], mask[4], gw[4]; } bb_pdp_install_v4;   // bb_pdp_lock
+static bool bb_wds_4d_confirmed(uint32_t slot) { return slot < CBQ_MAX_CLIENTS && bb_wds_4d_ok[slot] != 0u; }
+
+static bool
+bb_wds_prepare(uint32_t local_port, uint32_t node, uint32_t port)
+{
+  // Nothing is sent here any more. This ran on every WDS client's first message (~16 s, before
+  // attach) with a Bind Mux and a Set IP Family 4 each; v70 then never registered. The host's own
+  // 0xa2 is still bound reactively by the fallback below, and Set IP Family 4 is sent at the
+  // Internet Start, after registration, once per Start with an answer gate.
+  const uint32_t slot = local_port - CBQ_PORT_BASE;
+  static uint32_t said;
+  if (slot < CBQ_MAX_CLIENTS && said++ < 8)
+    BB_LOG("WDS prepare skipped for port 0x%x: no Set IP Family before the Internet start\n", local_port);
+  (void)node; (void)port;
+  return true;
+}
+/* Set IP Family 4 on this client right before an Internet Start: the X55 keeps the family of the
+ * last 0x4d it took (CommCenter sends 6), and a Start with 0x19=4 then fails 0x40. The answer is
+ * matched by bb_wds_synthetic_answer; a Start that needs it is held until it comes (or 2 s). */
+static void
+bb_wds_send_setfam(uint32_t local_port, uint32_t node, uint32_t port, uint32_t slot)
+{
+  if (slot >= CBQ_MAX_CLIENTS) return;
+  uint8_t req[16];
+  const uint16_t txn = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
+  req[3] = 0x4d; req[4] = 0x00;
+  uint32_t w = 7;
+  req[w++] = 0x01; req[w++] = 1; req[w++] = 0; req[w++] = (uint8_t)bb_wds_setfam_value;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w)) {
+    bb_wds_4d_tries[slot]++;
+    bb_wds_4d_txn[slot] = txn;
+    bb_wds_4d_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
+    bb_wds_4d_ok[slot] = 0;
+    bb_wds_4d_said[slot] = 0;
+    BB_LOG("WDS Set IP Family %u sent before the Internet start (0x%x)\n", bb_wds_setfam_value, txn);
+    mdm_milestone("WDS set IP family %u before start (0x%x)", bb_wds_setfam_value, txn);
+  }
+}
+
+/* Bind mux and subscription on the Start's own client right before it, thyme's order (the answers
+ * are matched in bb_wds_synthetic_answer). Get Bind Subscription is only read and logged. */
+static void
+bb_wds_bind_now(uint32_t local_port, uint32_t node, uint32_t port, uint32_t slot)
+{
+  if (slot >= CBQ_MAX_CLIENTS) return;
+  const uint32_t mux = bb_pdp_clients[slot].mux ? bb_pdp_clients[slot].mux : 1u;
+  uint8_t req[40];
+  uint32_t w;
+  const uint16_t a2 = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)a2; req[2] = (uint8_t)(a2 >> 8);
+  req[3] = 0xa2; req[4] = 0x00;
+  w = 7;
+  req[w++] = 0x10; req[w++] = 8; req[w++] = 0; req[w++] = 3; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[w++] = 4; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[w++] = 0x11; req[w++] = 1; req[w++] = 0; req[w++] = (uint8_t)mux;
+  req[w++] = 0x13; req[w++] = 4; req[w++] = 0; req[w++] = 1; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w)) {
+    bb_wds_a2_txn[slot] = a2;
+    mdm_milestone("WDS bind mux %u sent before the start (0x%x)", mux, a2);
+  }
+  const uint16_t af = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)af; req[2] = (uint8_t)(af >> 8);
+  req[3] = 0xaf; req[4] = 0x00;
+  w = 7;
+  req[w++] = 0x01; req[w++] = 4; req[w++] = 0; req[w++] = (uint8_t)bb_last_host_sub; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w)) {
+    bb_wds_af_txn[slot] = af;
+    mdm_milestone("WDS bind subscription %u sent before the start (0x%x)", bb_last_host_sub, af);
+  }
+  const uint16_t b0 = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)b0; req[2] = (uint8_t)(b0 >> 8);
+  req[3] = 0xb0; req[4] = 0x00;
+  if (bb_queue_tx(local_port, node, port, req, 7)) {
+    bb_wds_b0_txn[slot] = b0;
+    mdm_milestone("WDS get bind subscription sent before the start (0x%x)", b0);
+  }
+}
+
+/* The Internet Start held for the Set IP Family answer, rewritten only once that answer is 0:
+ * header, then TLV 0x19=4 (the shape v63's successful Start had). */
+static uint32_t
+bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n)
+{
+  if (n < 7u || n > BB_WDS_HELD_BYTES - 16u) return n;
+  uint8_t out[BB_WDS_HELD_BYTES];
+  const uint32_t end = 7u + cbd_rd16(sdu + 5);
+  uint32_t w = 7;
+  bool saw19 = false;
+  for (uint32_t k = 0; k < 7u; k++) out[k] = sdu[k];
+  for (uint32_t at = 7u; at + 3u <= end;) {
+    const uint32_t l = cbd_rd16(sdu + at + 1);
+    if (at + 3u + l > end) break;
+    const uint8_t ty = sdu[at];
+    if (ty == 0x19u && l == 1u) {
+      saw19 = true;
+      out[w] = 0x19u; out[w + 1] = 1u; out[w + 2] = 0u; out[w + 3] = (uint8_t)bb_wds_setfam_value;
+      w += 4u;
+    } else if (w + 3u + l <= sizeof out) {
+      memcpy(out + w, sdu + at, 3u + l);
+      if (ty == 0x31u && l == 1u && bb_wds_start_profile) out[w + 3] = (uint8_t)bb_wds_start_profile;
+      w += 3u + l;
+    }
+    at += 3u + l;
+  }
+  if (!saw19 && w + 4u <= sizeof out) {
+    out[w] = 0x19u; out[w + 1] = 1u; out[w + 2] = 0u; out[w + 3] = (uint8_t)bb_wds_setfam_value;
+    w += 4u;
+  }
+  out[5] = (uint8_t)(w - 7u); out[6] = (uint8_t)((w - 7u) >> 8);
+  memcpy(sdu, out, w);
+  return w;
+}
+
+static void
+bb_wds_note_failure(uint32_t slot)
+{
+  if (slot >= CBQ_MAX_CLIENTS) return;
+  const uint32_t vc = bb_wds_last_vcode;
+  // 205 close in progress, 236 already present, 55 same PDN, 209/210/211 throttled: the X55 needs
+  // time to finish the close, and another 0x4d + Start 0.6 s later only gets 205 again.
+  bb_wds_pace_ms[slot] = (vc == 205u || vc == 236u || vc == 55u || vc == 209u || vc == 210u || vc == 211u) ? 3000u : 1000u;
+  mdm_milestone("WDS next start in %u ms (last vb %u/%d)", bb_wds_pace_ms[slot], bb_wds_last_vtype, bb_wds_last_vcode);
+}
+
+/* After the first Start answer: Bind Subscription 1 once (the SIM1 line), then survey. Sent here
+ * and not between Bind Mux and Set IP Family: there it left the client's WDS hanging (its Stop
+ * got no answer). An unanswered 0xaf is logged by umi_bb_poll and never blocks the Start. */
+static void
+bb_wds_after_start(uint32_t slot)
+{
+  if (!bb_wds_prepare_on || slot >= CBQ_MAX_CLIENTS || bb_wds_af_stage[slot] != 0) return;
+  const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBD_SVC_WDS);
+  if (!srv) return;
+  const uint16_t txn = bb_wds_prep_txn++;
+  uint8_t req[16];
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
+  req[3] = 0xaf; req[4] = 0x00;
+  uint32_t w = 7;
+  req[w++] = 0x01; req[w++] = 4; req[w++] = 0; req[w++] = 1; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  bb_wds_af_stage[slot] = 1;
+  bb_wds_af_txn[slot] = txn;
+  bb_wds_af_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
+  if (bb_queue_tx(CBQ_PORT_BASE + slot, srv->node, srv->port, req, w))
+    mdm_milestone("WDS bind subscription 1 sent after the start (0x%x)", txn);
+  else {
+    bb_wds_af_stage[slot] = 2;
+    mdm_milestone("WDS bind subscription send failed");
+  }
+}
+
+static void bb_wds_survey_2b(uint32_t slot, uint32_t type, uint32_t id, uint32_t which);
+
+static void
+bb_wds_survey_send(uint32_t slot)
+{
+  if (slot >= CBQ_MAX_CLIENTS || bb_wds_survey_sent[slot]) return;
+  const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBD_SVC_WDS);
+  if (!srv) return;
+  bb_wds_survey_sent[slot] = 1;
+  bb_wds_survey_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
+  for (uint32_t k = 0; k < 2; k++) {
+    const uint16_t txn = bb_wds_prep_txn++;
+    bb_wds_survey_txn[slot][k] = txn;
+    uint8_t req[12];
+    uint32_t w = 7;
+    memset(req, 0, sizeof req);
+    req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
+    req[3] = k ? 0x2au : 0xb0u; req[4] = 0;
+    if (k) { req[w++] = 0x10; req[w++] = 1; req[w++] = 0; req[w++] = 0; }   // Profile Type 0: 3GPP
+    if (bb_queue_tx(CBQ_PORT_BASE + slot, srv->node, srv->port, req, w))
+      mdm_milestone("WDS survey 0x%x sent (0x%x)", k ? 0x2au : 0xb0u, txn);
+  }
+}
+
+static void
+bb_wds_survey_2b(uint32_t slot, uint32_t type, uint32_t id, uint32_t which)
+{
+  const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBD_SVC_WDS);
+  if (!srv || which >= 3u || slot >= CBQ_MAX_CLIENTS) return;
+  const uint16_t txn = bb_wds_prep_txn++;
+  bb_wds_2b_txn[slot][which] = txn;
+  uint8_t req[16];
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
+  req[3] = 0x2bu; req[4] = 0x00;
+  uint32_t w = 7;
+  req[w++] = 0x01; req[w++] = 2; req[w++] = 0; req[w++] = (uint8_t)type; req[w++] = (uint8_t)id;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(CBQ_PORT_BASE + slot, srv->node, srv->port, req, w))
+    mdm_milestone("WDS survey 0x2b sent (0x%x) profile %u type %u", txn, id, type);
+}
+
+/* The profile list is TLV 0x01: a one-byte element count, then {type, index, name} per element
+ * (libqmi qmi-service-wds.json). It is logged as hex (the list ring is short and its format can
+ * differ), and the settings of profiles 6, 7 and 8 -- Internet, IMS, and the one v68b started --
+ * are asked for. A 0x2b answer can be ~750 bytes: it is logged by type and length, never copied. */
+static void
+bb_wds_survey_profiles(uint32_t slot, const uint8_t *sdu, uint32_t n)
+{
+  uint32_t len = 0;
+  const uint8_t *list = cbd_find(sdu, n, 0x01, &len);
+  if (!list || !len || slot >= CBQ_MAX_CLIENTS) return;
+  char hex[3 * 24 + 1];
+  uint32_t used = 0;
+  for (uint32_t i = 0; i < len && i < 24u; i++)
+    used += (uint32_t)snprintf(hex + used, sizeof hex - used, "%02x", list[i]);
+  hex[used] = 0;
+  mdm_milestone("WDS profile list len %u first %s", len, hex);
+  bb_wds_survey_2b(slot, 0, 6, 0);
+  bb_wds_survey_2b(slot, 0, 7, 1);
+  bb_wds_survey_2b(slot, 0, 8, 2);
+}
+
+/* A Start answer with a handle: mark that pdp client active even when the transaction no longer
+ * matches its last request (CommCenter can have several Starts on one client). */
+static void
+bb_pdp_start_success(uint32_t slot, uint32_t cid, uint32_t handle)
+{
+  if (slot >= CBQ_MAX_CLIENTS || !handle || handle == 0xffffffffu) return;
+  struct cbp_client &c = bb_pdp_clients[slot];
+  const uint32_t was = c.active;
+  bb_wds_pace_ms[slot] = 0;
+  if (c.mux >= 1u && c.mux <= 4u) {
+    bb_wds_mux_handle[c.mux] = handle;
+    bb_wds_mux_handle_at[c.mux] = bb_now_ms() ? bb_now_ms() : 1u;
+    bb_wds_mux_profile[c.mux] = bb_wds_last_profile[slot];
+  }
+  c.active = 1;
+  c.handle = handle;
+  c.start_pending = 0;
+  if (!c.family) c.family = 4;
+  BB_LOG("pdp: start success slot %u cid %u handle 0x%x: active %u -> 1 (mux %u family %u)\n", slot, cid, handle, was, c.mux, c.family);
+  mdm_milestone("pdp start success cid %u handle 0x%x mux %u family %u active 1 port 0x%x", cid, handle, c.mux, c.family,
+                CBQ_PORT_BASE + slot);
+}
+
+/* The bridge's own Get Current Settings (0x2d) after a Start succeeded: v73 never got the X55's
+ * Packet Service Status indication, and this reply carries the same IPv4/IPv6 addresses. */
+static void
+bb_wds_request_settings(uint32_t slot)
+{
+  if (slot >= CBQ_MAX_CLIENTS || bb_wds_2d_txn[slot]) return;
+  const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBD_SVC_WDS);
+  if (!srv) return;
+  const uint16_t txn = bb_wds_prep_txn++;
+  bb_wds_2d_txn[slot] = txn;
+  bb_wds_2d_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
+  uint8_t req[7];
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)txn; req[2] = (uint8_t)(txn >> 8);
+  req[3] = 0x2d; req[4] = 0x00;
+  if (bb_queue_tx(CBQ_PORT_BASE + slot, srv->node, srv->port, req, 7))
+    mdm_milestone("WDS 0x2d sent after the start (0x%x)", txn);
+}
+
+static void
+bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t n)
+{
+  if (slot >= CBQ_MAX_CLIENTS) return;
+  bb_wds_2d_said[slot] = 1;
+  const uint32_t err = cbd_error(sdu, n);
+  if (n >= 7u && n - 7u <= sizeof bb_wds_2d_cache[slot]) {
+    memcpy(bb_wds_2d_cache[slot], sdu + 7, n - 7u);
+    bb_wds_2d_cache_len[slot] = (uint16_t)(n - 7u);
+  }
+  mdm_milestone("WDS 0x2d answer err 0x%x len %u", err, n);
+  bb_wds_survey(cid, sdu, n);   // TLV types and lengths
+  if (err) return;
+  char hex[3 * 32 + 1];
+  for (uint32_t off = 0; off < n && off < 128u; off += 32u) {
+    uint32_t hu = 0;
+    for (uint32_t i = off; i < n && i < off + 32u; i++)
+      hu += (uint32_t)snprintf(hex + hu, sizeof hex - hu, "%02x", sdu[i]);
+    hex[hu] = 0;
+    mdm_milestone("WDS 0x2d hex+%u %s", off, hex);
+  }
+  uint32_t l6 = 0, l4 = 0, lm = 0, lg = 0, lmtu = 0;
+  const uint32_t unit = bb_pdp_clients[slot].mux ? bb_pdp_clients[slot].mux - 1u : 0u;
+  const uint8_t *v6 = cbd_find(sdu, n, 0x25, &l6);
+  if (v6 && l6 == 17u && v6[16] && v6[16] <= 128u) {
+    mdm_milestone("WDS 0x2d IPv6 %02x%02x:%02x%02x prefix %u queued for pdp_ip%u", v6[0], v6[1], v6[2], v6[3], v6[16], unit);
+    if (bb_pdp_lock) {
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_install_v6.pending = 1;
+      bb_pdp_install_v6.unit = unit;
+      memcpy(bb_pdp_install_v6.v6, v6, 17);
+      IOLockUnlock(bb_pdp_lock);
+    }
+  } else {
+    mdm_milestone("WDS 0x2d no IPv6 address TLV (0x25)");
+  }
+  const uint8_t *v4 = cbd_find(sdu, n, 0x1e, &l4);
+  const uint8_t *mask = cbd_find(sdu, n, 0x21, &lm);
+  const uint8_t *gw = cbd_find(sdu, n, 0x20, &lg);
+  if (v4 && l4 == 4u && mask && lm == 4u) {
+    /* QMI IPv4 fields are guint32 little-endian: the wire bytes are reversed. */
+    const uint8_t a[4] = { v4[3], v4[2], v4[1], v4[0] };
+    const uint8_t m[4] = { mask[3], mask[2], mask[1], mask[0] };
+    const uint8_t g[4] = { (uint8_t)(gw && lg == 4u ? gw[3] : 0u), (uint8_t)(gw && lg == 4u ? gw[2] : 0u),
+                           (uint8_t)(gw && lg == 4u ? gw[1] : 0u), (uint8_t)(gw && lg == 4u ? gw[0] : 0u) };
+    mdm_milestone("WDS 0x2d IPv4 %u.%u.%u.%u mask %u.%u.%u.%u gw %u.%u.%u.%u queued for pdp_ip%u",
+                  a[0], a[1], a[2], a[3], m[0], m[1], m[2], m[3], g[0], g[1], g[2], g[3], unit);
+    if (bb_pdp_lock) {
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_install_v4.pending = 1;
+      bb_pdp_install_v4.unit = unit;
+      memcpy(bb_pdp_install_v4.v4, a, 4);
+      memcpy(bb_pdp_install_v4.mask, m, 4);
+      memcpy(bb_pdp_install_v4.gw, g, 4);
+      IOLockUnlock(bb_pdp_lock);
+    }
+  } else if (v4 && l4 == 4u) {
+    mdm_milestone("WDS 0x2d IPv4 without a mask: not installed");
+  }
+  uint32_t ld1 = 0, ld2 = 0;
+  const uint8_t *d1 = cbd_find(sdu, n, 0x15, &ld1);
+  const uint8_t *d2 = cbd_find(sdu, n, 0x16, &ld2);
+  if (d1 && ld1 == 4u && d2 && ld2 == 4u)
+    mdm_milestone("WDS 0x2d DNS %u.%u.%u.%u %u.%u.%u.%u", d1[3], d1[2], d1[1], d1[0], d2[3], d2[2], d2[1], d2[0]);
+  for (uint32_t k = 0; k < CBQ_MAX_CLIENTS; k++)
+    if (bb_wds_borrowed[k] && bb_wds_2d_cache_len[slot] && bb_wds_2d_cache_len[slot] <= sizeof bb_wds_2d_cache[k]) {
+      memcpy(bb_wds_2d_cache[k], bb_wds_2d_cache[slot], bb_wds_2d_cache_len[slot]);
+      bb_wds_2d_cache_len[k] = bb_wds_2d_cache_len[slot];
+    }
+  const uint8_t *mtu = cbd_find(sdu, n, 0x29, &lmtu);
+  if (mtu && lmtu == 4u)
+    mdm_milestone("WDS 0x2d mtu %u", cbd_rd32(mtu));
+  else
+    mdm_milestone("WDS 0x2d no MTU TLV (0x29)");
+  uint32_t lp = 0;
+  const uint8_t *prof = cbd_find(sdu, n, 0x11, &lp);
+  if (prof && lp == 2u) mdm_milestone("WDS 0x2d profile type %u index %u", prof[0], prof[1]);
+}
+
+/* The Internet Start was answered: a secondary Start held for it either borrows the handle or
+ * goes on to the X55 (no handle). */
+static void
+bb_wds_resolve_secondary(bool ok, uint32_t handle, bool keep_waiting)
+{
+  for (uint32_t k = 0; k < bb_wds_held_count; k++) {
+    struct bb_wds_held_entry &q = bb_wds_held[(bb_wds_held_head + k) % BB_WDS_HELD];
+    if (!q.used || !q.wait_internet) continue;
+    if (!ok) { if (!keep_waiting) q.wait_internet = 0; continue; }
+    uint8_t hb[4], tlv[7];
+    cbd_wr32(hb, handle);
+    const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+    const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, q.txn, CBP_START, CBD_SVC_WDS, q.cid, 0, tlv, tn, bb_out, sizeof bb_out);
+    if (m) bb_push(bb_qmux_channel(q.channel), bb_out, m);
+    const uint32_t hs = q.local_port - CBQ_PORT_BASE;
+    if (hs < CBQ_MAX_CLIENTS) bb_wds_borrowed[hs] = 1;
+    mdm_milestone("WDS held secondary cid %u txn %u answered with the Internet handle 0x%x", q.cid, q.txn, handle);
+    q.used = 0;
+  }
+}
+
+/* Answers to the bridge's own 0xfeNN WDS requests: matched, logged and never handed to ABM. */
+static void
+bb_wds_synthetic_answer(uint32_t local_port, uint32_t cid, const uint8_t *sdu, uint32_t n)
+{
+  const uint32_t slot = local_port - CBQ_PORT_BASE;
+  if (!cbd_sdu_ok(sdu, n)) return;
+  const uint32_t txn = cbd_rd16(sdu + 1), msg = cbd_rd16(sdu + 3), err = cbd_error(sdu, n);
+  if (slot >= CBQ_MAX_CLIENTS) {
+    BB_LOG("WDS synthetic answer msg 0x%x txn %u: port 0x%x has no client\n", msg, txn, local_port);
+    return;
+  }
+  if (msg == 0x00a2u && txn == bb_wds_a2_txn[slot]) {
+    bb_wds_a2_ok[slot] = err == 0;
+    mdm_milestone("WDS 0xa2 answer 0x%x", err);
+  } else if (msg == 0x004du && txn == bb_wds_4d_txn[slot]) {
+    bb_wds_4d_ok[slot] = err == 0;
+    bb_wds_4d_said[slot] = 1;
+    BB_LOG("WDS Set IP Family answer txn 0x%x err 0x%x\n", txn, err);
+    mdm_milestone("WDS 0x4d answer 0x%x (family %u)", err, bb_wds_setfam_value);
+    bb_wds_start_go = true;   // a Start held for this answer may go
+  } else if (msg == 0x00afu && txn == bb_wds_af_txn[slot] && bb_wds_af_stage[slot] == 1) {
+    bb_wds_af_stage[slot] = 2;
+    BB_LOG("WDS Bind Subscription answer txn 0x%x err 0x%x\n", txn, err);
+    mdm_milestone("WDS 0xaf answer 0x%x", err);
+    bb_wds_survey_send(slot);
+  } else if ((msg == 0x00b0u && txn == bb_wds_survey_txn[slot][0]) ||
+             (msg == 0x002au && txn == bb_wds_survey_txn[slot][1])) {
+    bb_wds_survey_seen[slot] = 1;
+    bb_wds_survey(cid, sdu, n);
+    if (msg == 0x002au) bb_wds_survey_profiles(slot, sdu, n);
+  } else if (msg == 0x00b0u && txn == bb_wds_b0_txn[slot]) {
+    uint32_t bl = 0;
+    const uint8_t *bv = cbd_find(sdu, n, 0x01, &bl);
+    mdm_milestone("WDS 0xb0 bind subscription answer %u err 0x%x", bv && bl ? bv[0] : 0xffffu, err);
+  } else if (msg == 0x002du && txn == bb_wds_2d_txn[slot]) {
+    bb_wds_settings_answer(slot, cid, sdu, n);
+  } else {
+    bool mine = false;
+    for (uint32_t k = 0; k < 3u && !mine; k++)
+      if (msg == 0x002bu && txn == bb_wds_2b_txn[slot][k]) { bb_wds_survey(cid, sdu, n); bb_wds_survey_seen[slot] = 1; mine = true; }
+    if (!mine)
+      BB_LOG("WDS synthetic answer msg 0x%x txn %u cid %u err 0x%x: not ours\n", msg, txn, cid, err);
+  }
+}
+
+static char bb_wds_start_apn[33];       // wds_start_apn=NAME: TLV 0x14 APN added to Start Network if it has none
+static uint32_t bb_wds_start_insert_family; // wds_start_insert_family=N: TLV 0x19 added when Start has none
+static bool bb_wds_start_insert;        // wds_start_insert=1: TLV 0x19=0 added (the value 0, never tried)
+static bool bb_wds_start_minimal;       // wds_start_minimal=1: Start keeps only TLV 0x19
+static uint8_t bb_wds_start_req[192];
+static bool bb_wds_profile_min;         // wds_profile_min=1: 0xc7 is forwarded with only 0x01/0x11/0x14
 
 static bool bb_wds_attach_push(uint32_t service, const uint8_t *sdu, uint32_t n)
 {
@@ -1365,8 +1971,31 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
   switch (r.kind) {
   case CBQ_TO_HOST:
     // CTL allocation or release may recycle a QRTR port with a different QMUX owner.
-    if (r.service == CBD_SVC_WDS && r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS)
-      bb_wds_bindings[r.local_port - CBQ_PORT_BASE] = WDS_UNBOUND;
+    if (r.service == CBD_SVC_WDS && r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS) {
+      const uint32_t ws = r.local_port - CBQ_PORT_BASE;
+      bb_wds_bindings[ws] = WDS_UNBOUND;
+      bb_wds_prepared[ws] = bb_wds_prep_said[ws] = 0;
+      bb_wds_a2_txn[ws] = bb_wds_4d_txn[ws] = bb_wds_af_txn[ws] = 0;
+      bb_wds_a2_ok[ws] = bb_wds_4d_ok[ws] = bb_wds_af_stage[ws] = bb_wds_survey_sent[ws] = 0;
+      bb_wds_4d_tries[ws] = 0;
+      bb_wds_pace_ms[ws] = 0;
+      bb_wds_last_profile[ws] = 0;
+      bb_wds_not_before[ws] = 0;
+      bb_wds_retry_at[ws] = bb_wds_retry_count[ws] = bb_wds_retry_len[ws] = bb_wds_internet[ws] = 0;
+      bb_wds_2d_txn[ws] = 0; bb_wds_2d_at[ws] = 0; bb_wds_2d_said[ws] = 0;
+      bb_wds_survey_at[ws] = 0; bb_wds_survey_seen[ws] = bb_wds_survey_stale[ws] = 0;
+      for (uint32_t k = 0; k < 2; k++) bb_wds_survey_txn[ws][k] = 0;
+      for (uint32_t k = 0; k < 3; k++) bb_wds_2b_txn[ws][k] = 0;
+      bb_wds_2d_cache_len[ws] = 0;
+    }
+    if (r.service == CBD_SVC_WDS && data && len >= CBQ_HDR + 4u) {
+      const uint32_t ctlm = (uint32_t)(data[CBQ_HDR + 2] | data[CBQ_HDR + 3] << 8);
+      static uint32_t ctl_said;
+      if ((ctlm == CBQ_CTL_GET_CLIENT_ID || ctlm == CBQ_CTL_RELEASE_CLIENT_ID) && ctl_said++ < 60u) {
+        mdm_milestone("WDS CTL %s cid %u port 0x%x", ctlm == CBQ_CTL_GET_CLIENT_ID ? "alloc" : "free", r.cid, r.local_port);
+        BB_LOG("WDS CTL %s cid %u port 0x%x\n", ctlm == CBQ_CTL_GET_CLIENT_ID ? "alloc" : "free", r.cid, r.local_port);
+      }
+    }
     ims_note_ctl(data, len, bb_out, r.len);
     bb_push(channel, bb_out, r.len);
     if (bb_qmux.ctl_other != bb_ctl_logged) {
@@ -1450,6 +2079,39 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         BB_LOG("WDS attach-APN push (Modify Profile 0x28, profile 255) answered here: success, not sent (wds_apn_local)\n");
       break;
     }
+    // WDS Modify Profile Settings (0xc7): the X55 answers QMI_ERR_INTERNAL and CommCenter gives up the
+    // whole context activation on it. Answered here with success, the context goes on to Start Network
+    // on the profile the X55 already has. wds_apn_local=1 (the X55 does not get iOS's profile).
+    if (bb_wds_apn_local && r.service == CBD_SVC_WDS && cbd_sdu_ok(sdu, n) && sdu[0] == 0u && cbd_rd16(sdu + 3) == 0x00c7u) {
+      bb_wds_tlv_log(r.service, sdu, n);   // the request is answered here, so the forward path never logs it
+      if (bb_wds_profile_min) {
+        // Only the profile id/type, the PDP type and the APN go to the X55: the Apple TLVs (dd/1b/1c/1d)
+        // are what its QMI_ERR_INTERNAL may be about. Its answer is passed on as it comes.
+        uint8_t req[128];
+        const uint32_t end = 7u + cbd_rd16(sdu + 5);
+        uint32_t w = 7;
+        for (uint32_t k = 0; k < 7u; k++) req[k] = sdu[k];
+        for (uint32_t at = 7u; at + 3u <= end && w + 3u < sizeof req;) {
+          const uint32_t l = cbd_rd16(sdu + at + 1);
+          if (at + 3u + l > end) break;
+          const uint8_t ty = sdu[at];
+          if ((ty == 0x01u || ty == 0x11u || ty == 0x14u) && w + 3u + l <= sizeof req) {
+            memcpy(req + w, sdu + at, 3u + l);
+            w += 3u + l;
+          }
+          at += 3u + l;
+        }
+        req[5] = (uint8_t)(w - 7u);
+        req[6] = (uint8_t)((w - 7u) >> 8);
+        mdm_milestone("WDS 0xc7 minimal, %u bytes to the X55", w - 7u);
+        bb_forward(r, req, w);
+        break;
+      }
+      const uint32_t m = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);
+      if (m) bb_push(channel, bb_out, m);
+      mdm_milestone("WDS 0xc7 answered here (wds_apn_local)");
+      break;
+    }
     if (r.service == CBD_SVC_NAS && cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST && cbd_rd16(sdu + 3) == 0x0045u) {
       uint32_t blen = 0;
       const uint8_t *bv = cbd_find(sdu, n, 0x01, &blen);
@@ -1465,6 +2127,13 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       }
     }
     if (r.service == CBD_SVC_WDS) bb_pdp_note(r.local_port, r.cid, r.channel, sdu, n);
+    if (r.service == CBD_SVC_WDS && r.local_port >= CBQ_PORT_BASE && r.local_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS &&
+        cbd_sdu_ok(sdu, n) && sdu[0] == 0u && cbd_rd16(sdu + 3) == 0x004du) {
+      const uint32_t hslot = r.local_port - CBQ_PORT_BASE;
+      bb_wds_4d_ok[hslot] = 0;      // the host changed the family: ours must be sent again
+      bb_wds_4d_tries[hslot] = 0;
+    }
+    if (r.service == CBD_SVC_WDS) bb_wds_survey(r.cid, sdu, n);
     if (r.service == BB_SVC_WDA) bb_wda_request(sdu, n);
     bb_sim_request(r, sdu);
     // A bind naming only a mux (v23: WDS 0xa2 and QOS 0x2b, answered QMI_ERR_INVALID_ARG 0x30) gets the X55's data port.
@@ -1503,6 +2172,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
           bb_wda_ul[slot] = ul; bb_wda_dl[slot] = dl;
           BB_LOG("data format for the X55: link %d uplink %d downlink %d -> %d/%d (basic QMAP, alioth MHI framing), ABM's answer echoes %d/%d\n",
                  (int)llp, (int)ul, (int)dl, CBD_DAP_QMAP, CBD_DAP_QMAP, (int)ul, (int)dl);
+          mdm_milestone("WDA ABM asked %u/%u, X55 told %u/%u", ul, dl, CBD_DAP_QMAP, CBD_DAP_QMAP);
         }
       }
     }
@@ -1512,6 +2182,15 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     }
     enum wds_binding &binding = bb_wds_bindings[slot];
     const uint32_t msg = cbd_sdu_ok(sdu, n) && sdu[0] == CBQ_QMI_REQUEST ? cbd_rd16(sdu + 3) : 0u;
+    if (bb_wds_prepare_on && !bb_wds_prepared[slot]) {
+      // From the first WDS message of the client (v55/v60 shape): doing it at Start broke registration.
+      if (!bb_wds_prep_said[slot]) {
+        bb_wds_prep_said[slot] = 1;
+        mdm_milestone("WDS prepare no-op, msg 0x%x (reactive binds only)", msg);
+      }
+      if (bb_wds_prepare(r.local_port, r.node, r.port))
+        bb_wds_prepared[slot] = 1;
+    }
     if (msg == WDS_BIND_SUBSCRIPTION) {
       uint32_t len = 0;
       const uint8_t *v = cbd_find(sdu, n, 0x01, &len);
@@ -1527,13 +2206,204 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         BB_LOG("WDS host bind subscription %u (TLV %u bytes) cid %u: the fallback bind now %u\n", v && len ? v[0] : 0xffffu, len,
                r.cid, bb_last_host_sub);
     }
+    if (msg == 0x004du && bb_wds_setfam_force && !bb_wds_first_4d_ms) bb_wds_first_4d_ms = bb_now_ms() ? bb_now_ms() : 1u;
+    if (msg == 0x004du && bb_wds_setfam_force && bb_now_ms() - bb_wds_first_4d_ms >= bb_wds_force_after &&
+        sdu[0] == 0u && n <= sizeof bb_wds_start_req) {
+      // Gated: the force at 16 s (before UIM/NAS) came with NotRegistered in v61/v62; v60, without it, registered.
+      if (!bb_wds_force_said) { bb_wds_force_said = 1; mdm_milestone("WDS force active after %u ms", bb_wds_force_after); }
+      // thyme: Set IP Family first, 4/6 accepted; CommCenter sends 6 and a Start [19=4] then gets 0x40.
+      memcpy(bb_wds_start_req, sdu, n);
+      const uint32_t fend = 7u + cbd_rd16(bb_wds_start_req + 5);
+      for (uint32_t at = 7u; at + 3u <= fend;) {
+        const uint32_t l = cbd_rd16(bb_wds_start_req + at + 1);
+        if (at + 3u + l > fend) break;
+        if (bb_wds_start_req[at] == 0x01u && l == 1u) {
+          bb_wds_start_req[at + 3] = (uint8_t)bb_wds_setfam_force;
+          mdm_milestone("WDS 0x4d family %u -> %u", sdu[at + 3], bb_wds_setfam_force);
+          sdu = bb_wds_start_req;
+          break;
+        }
+        at += 3u + l;
+      }
+    }
+    if (msg == CBP_SETTINGS && cbd_sdu_ok(sdu, n) && bb_wds_2d_cache_len[slot] && 7u + bb_wds_2d_cache_len[slot] <= sizeof bb_out) {
+      const uint32_t cl = bb_wds_2d_cache_len[slot];
+      bb_out[0] = CBQ_QMI_RESPONSE; bb_out[1] = sdu[1]; bb_out[2] = sdu[2];
+      bb_out[3] = 0x2du; bb_out[4] = 0; bb_out[5] = (uint8_t)cl; bb_out[6] = (uint8_t)(cl >> 8);
+      memcpy(bb_out + 7, bb_wds_2d_cache[slot], cl);
+      bb_push(channel, bb_out, 7u + cl);
+      mdm_milestone("WDS host 0x2d answered from the X55 cache (%u bytes) port 0x%x", cl, r.local_port);
+      break;
+    }
     if (msg == CBP_START) {
       uint32_t len = 0;
       const uint8_t *profile = cbd_find(sdu, n, 0x31, &len);
+      const uint32_t profile_id = profile && len == 1u ? profile[0] : 0xffffffffu;
+      const bool mux1 = slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].mux == 1u;
+      const bool family6_start = slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].family == 6u;
+      // The Internet line is mux 1. Only its family 6 Start gets the Set IP Family 4 + hold + 0x19=4
+      // rewrite (v75 won with it; v76's mux 1 profile 7 family 6, passed unchanged, failed 6/50).
+      // Mux 2/3 (IMS and the rest) and every family 4 Start are left exactly as the host sent them.
+      const bool internet = mux1 && family6_start;
+
       static uint32_t said;
       if (said++ < 16)
-        BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u\n", r.cid, cbd_rd16(sdu + 1),
-               bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu);
+        BB_LOG("WDS start: cid %u txn %u mux %u family %u profile %u port 0x%x\n", r.cid, cbd_rd16(sdu + 1),
+               bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile && len == 1u ? profile[0] : 0xffffu,
+               r.local_port);
+      static uint32_t said_ms;
+      if (said_ms++ < 40u)
+        mdm_milestone("WDS start req cid %u txn %u mux %u family %u profile %u port 0x%x", r.cid, cbd_rd16(sdu + 1),
+                      bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile_id, r.local_port);
+      const uint32_t cmux = bb_pdp_clients[slot].mux;
+      // A secondary IPv4 context (WirelessModemAuthentication, mux 2) started 1 ms after the
+      // Internet one got 55 from the X55 and that error tore down the whole kDataContextBB,
+      // Activated included. Borrow the Internet handle instead: now if the call is active, or
+      // wait here for its answer when the Internet Start is still in flight. IPv6 (IMS) is not
+      // touched, and the borrowed client's Stop is answered locally so it cannot end the call.
+      if (bb_wds_secondary_ok && !internet && bb_pdp_clients[slot].family == 4u) {
+        if (bb_wds_mux_handle[1]) {
+          uint8_t hb[4], tlv[7];
+          cbd_wr32(hb, bb_wds_mux_handle[1]);
+          const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+          const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, cbd_rd16(sdu + 1), CBP_START, r.service, r.cid, 0,
+                                                 tlv, tn, bb_out, sizeof bb_out);
+          if (m) bb_push(channel, bb_out, m);
+          bb_wds_borrowed[slot] = 1;
+          mdm_milestone("WDS secondary start cid %u mux %u profile %u answered with the Internet handle 0x%x", r.cid, cmux,
+                        profile_id, bb_wds_mux_handle[1]);
+          break;
+        }
+        const uint32_t held_before2 = bb_wds_held_count;
+        if (bb_wds_internet_pending() && bb_wds_start_hold(r, sdu, n)) {
+          if (bb_wds_held_count > held_before2)
+            bb_wds_held[(bb_wds_held_head + bb_wds_held_count - 1u) % BB_WDS_HELD].wait_internet = 1;
+          mdm_milestone("WDS secondary start cid %u held for the Internet answer", r.cid);
+          break;
+        }
+      }
+      if (bb_wds_cached_handle && cmux >= 1u && cmux <= 4u && bb_wds_mux_handle[cmux] &&
+          bb_now_ms() - bb_wds_mux_handle_at[cmux] < 300000u && bb_wds_mux_profile[cmux] == profile_id) {
+        uint8_t hb[4], tlv[7];
+        cbd_wr32(hb, bb_wds_mux_handle[cmux]);
+        const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+        const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, cbd_rd16(sdu + 1), CBP_START, r.service, r.cid, 0,
+                                               tlv, tn, bb_out, sizeof bb_out);
+        if (m) bb_push(channel, bb_out, m);
+        mdm_milestone("WDS start cid %u mux %u profile %u answered with the cached handle 0x%x", r.cid, cmux, profile_id,
+                      bb_wds_mux_handle[cmux]);
+        break;
+      }
+      // The X55 answers 0xe (CALL_FAILED) and CommCenter retries every ~60 ms: answer the close
+      // repeats here instead of sending them, so the modem sees at most two Starts a second.
+      if (bb_wds_pacing(slot) && bb_wds_start_hold(r, sdu, n)) {
+        static uint32_t paced;
+        if (paced++ < 16)
+          BB_LOG("WDS start cid %u txn %u held by the 500 ms pacing\n", r.cid, cbd_rd16(sdu + 1));
+        break;
+      }
+      bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
+      bb_wds_last_profile[slot] = profile_id;
+      if (internet && bb_wds_reset_at && bb_now_ms() - bb_wds_reset_at < 20000u) {
+        bb_wds_not_before[slot] = bb_wds_reset_at + 20000u;
+        if (bb_wds_start_hold(r, sdu, n)) {
+          mdm_milestone("WDS Internet start parked until %u ms after the ABM reset", bb_wds_not_before[slot] - bb_wds_reset_at);
+          break;
+        }
+      }
+      const bool internet_prep = internet && bb_wds_internet_force_family;
+      bb_wds_internet[slot] = internet ? 1u : 0u;
+      if (internet_prep && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
+        bb_wds_send_setfam(r.local_port, r.node, r.port, slot);
+      const uint32_t held_before = bb_wds_held_count;
+      if (internet_prep && !bb_wds_4d_ok[slot] && !bb_wds_4d_said[slot] && bb_wds_start_hold(r, sdu, n)) {
+        if (bb_wds_held_count > held_before)
+          bb_wds_held[(bb_wds_held_head + bb_wds_held_count - 1u) % BB_WDS_HELD].rewrite_19 = 1;
+        static uint32_t held_said;
+        if (held_said++ < 8)
+          BB_LOG("WDS Internet start cid %u txn %u held for the 0x4d answer\n", r.cid, cbd_rd16(sdu + 1));
+        mdm_milestone("WDS Internet start held for 0x4d");
+        break;
+      }
+      // wds_start_profile=N: Start Network's TLV 0x31 (the profile index) is rewritten to N. With 0xc7
+      // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
+      if (bb_wds_last_result == 0x40u && bb_now_ms() - bb_wds_last_start_ms < 2000u) {
+        // backoff: the same Start every 60 ms after 0x40 only floods the ring
+      } else if (internet_prep && bb_wds_4d_ok[slot] && (bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
+           bb_wds_start_insert || bb_wds_start_apn[0] || bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
+        const uint32_t end = 7u + cbd_rd16(sdu + 5);
+        const bool keep_all = internet;   // Internet keeps 31/35/3e, only 0x19 is ensured
+        uint32_t w = 7;
+        bool family_seen = false, kept31 = false, kept19 = false, kept14 = false;
+
+        bb_wds_last_apn = 0;
+
+        for (uint32_t k = 0; k < 7u; k++) bb_wds_start_req[k] = sdu[k];
+        for (uint32_t at = 7u; at + 3u <= end;) {
+          const uint32_t l = cbd_rd16(sdu + at + 1);
+          const uint8_t ty = sdu[at];
+
+          if (at + 3u + l > end) break;
+          if (ty == 0x19u && l == 1u) family_seen = true;
+          if (!(bb_wds_start_strip && ty == 0x31u) && !(bb_wds_start_minimal && !keep_all && ty != 0x19u) &&
+              w + 3u + l <= sizeof bb_wds_start_req) {
+            memcpy(bb_wds_start_req + w, sdu + at, 3u + l);
+            if (ty == 0x31u && l == 1u && bb_wds_start_profile) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_profile;
+            if (ty == 0x19u && l == 1u && (bb_wds_start_family || internet))
+              bb_wds_start_req[w + 3] = (uint8_t)(bb_wds_start_family ? bb_wds_start_family : bb_wds_setfam_value);
+            kept31 |= ty == 0x31u;
+            kept19 |= ty == 0x19u;
+            kept14 |= ty == 0x14u;
+            w += 3u + l;
+          }
+          at += 3u + l;
+        }
+        /* The OnePlus 8 Pro sequence is a Start with only TLV 0x19 (IP family): iOS never sends
+         * one, so it has to be added, not rewritten. */
+        if (!family_seen && (bb_wds_start_insert_family || bb_wds_start_insert) && w + 4u <= sizeof bb_wds_start_req) {
+          bb_wds_start_req[w] = 0x19u;
+          bb_wds_start_req[w + 1] = 1u;
+          bb_wds_start_req[w + 2] = 0u;
+          bb_wds_start_req[w + 3] = (uint8_t)(bb_wds_start_insert ? 0u : bb_wds_start_insert_family);
+          kept19 = true;   /* the inserted one counts too: it is why the milestone said 19 0 on a 4 byte Start */
+          w += 4u;
+        }
+        if (bb_wds_start_apn[0]) {
+          uint32_t alen = 0;
+          const uint8_t *apn = cbd_find(sdu, n, 0x14u, &alen);
+
+          if (!apn) {
+            alen = (uint32_t)strlen(bb_wds_start_apn);
+            if (w + 3u + alen <= sizeof bb_wds_start_req) {
+              bb_wds_start_req[w] = 0x14u;
+              bb_wds_start_req[w + 1] = (uint8_t)alen;
+              bb_wds_start_req[w + 2] = (uint8_t)(alen >> 8);
+              memcpy(bb_wds_start_req + w + 3u, bb_wds_start_apn, alen);
+              w += 3u + alen;
+              bb_wds_last_apn = 1;
+            }
+          }
+        }
+        bb_wds_start_req[5] = (uint8_t)(w - 7u);
+        bb_wds_start_req[6] = (uint8_t)((w - 7u) >> 8);
+        sdu = bb_wds_start_req;
+        n = w;
+        mdm_milestone("WDS 0x20 rewritten: %u bytes, 31 %u 19 %u 14 %u, strip %u, prepared %u bind_err %d setfam_err %d cid %u", w - 7u,
+          kept31 ? 1u : 0u, kept19 ? 1u : 0u, (kept14 || bb_wds_last_apn) ? 1u : 0u, bb_wds_start_strip ? 1u : 0u,
+          slot < CBQ_MAX_CLIENTS ? bb_wds_prepared[slot] : 0u, bb_wds_bind_err, bb_wds_setfam_err, r.cid);
+        char sent_hex[3 * 16 + 1];
+        uint32_t sent_used = 0;
+        for (uint32_t i = 7u; i < w && i < 23u; i++)
+          sent_used += (uint32_t)snprintf(sent_hex + sent_used, sizeof sent_hex - sent_used, "%02x", bb_wds_start_req[i]);
+        sent_hex[sent_used] = 0;
+        mdm_milestone("WDS 0x20 sent cid %u tlvs %s", r.cid, sent_hex);
+      } else {
+        static uint32_t said_pass;
+        if (said_pass++ < 16)
+          mdm_milestone("WDS Start mux %u profile %u family %u passed unchanged",
+                        slot < CBQ_MAX_CLIENTS ? bb_pdp_clients[slot].mux : 0u, profile_id,
+                        slot < CBQ_MAX_CLIENTS ? bb_pdp_clients[slot].family : 0u);
+      }
     }
     // A Stop Network is being processed by the X55: its Apple-private status notifications (0x55xx) are
     // answered here with 0xf (info unavailable, what the X55 itself returned after an answered Stop) for
@@ -1546,6 +2416,14 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (stops_said++ < 8)
         BB_LOG("WDS stop: cid %u txn %u mux %u family %u handle %u\n", r.cid, cbd_rd16(sdu + 1), bb_pdp_clients[slot].mux,
                bb_pdp_clients[slot].family, handle && hlen == 4u ? cbd_rd32(handle) : 0xffffffffu);
+      if (bb_wds_borrowed[slot]) {
+        const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, cbd_rd16(sdu + 1), CBP_STOP, r.service, r.cid, 0, nullptr, 0,
+                                               bb_out, sizeof bb_out);
+        if (m) bb_push(bb_qmux_channel(r.channel), bb_out, m);
+        bb_wds_borrowed[slot] = 0;
+        mdm_milestone("WDS borrowed cid %u txn %u Stop answered here, the Internet call is kept", r.cid, cbd_rd16(sdu + 1));
+        break;
+      }
       bb_wds_stop_at[slot] = bb_now_ms();
       /* a start still waiting for the gate is answered here: the Stop comes first now */
       for (uint32_t i = 0, j = bb_wds_held_head; i < bb_wds_held_count; i++, j++) {
@@ -2148,6 +3026,8 @@ public:
       bb_flush(CBH_QMUX2);
       bb_act_known = 0;
       const uint32_t stopped = bb_reset_calls();
+      for (uint32_t i = 0; i < 5u; i++) bb_wds_mux_handle[i] = 0;   // the handle belongs to the reset ABM's client
+      bb_wds_reset_at = bb_now_ms() ? bb_now_ms() : 1u;
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
         if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ubp_forget(&bb_pending, CBQ_PORT_BASE + i);
       const uint32_t freed = cbq_reset_host_clients(&bb_qmux);
@@ -2171,8 +3051,9 @@ public:
         BB_LOG("AppleBaseband selector %u (reset or power) recorded; the X55 is NOT running; full bring-up %s; %u QMI clients of ABM pooled, %u data calls stopped, %u restarts so far\n",
                selector, restart ? "requested" : bringing ? "already in progress" : transport ? "refused (disabled or per-boot limit)" : "impossible (no service thread)",
                freed, stopped, umi_modem_restarts());
-      mdm_milestone("ABM selector %u: %s", selector,
-        restart ? "restart" : bringing ? "bring-up in progress" : transport ? "refused" : "impossible");
+      mdm_milestone("ABM selector %u: %s (X55 %s, %u clients pooled, %u calls stopped)", selector,
+        restart ? "restart" : bringing ? "bring-up in progress" : transport ? "refused" : "impossible",
+        transport == 1 ? "running" : "not running", freed, stopped);
     }
     IOLockUnlock(bb_lock);
     if (reset_event) {
@@ -2328,6 +3209,10 @@ static errno_t bb_pdp_enqueue(ifnet_t ifp, mbuf_t m)
   const uint32_t bit = cbp_family_bit(first >> 4);
   IOLockLock(bb_pdp_lock);
   if (!bit || !(p->families & bit) || p->blocked) {
+    static uint32_t drop_said[CBP_INTERFACES];
+    const uint32_t u = ifnet_unit(ifp);
+    if (u < CBP_INTERFACES && drop_said[u]++ < 4u)
+      BB_LOG("pdp: pdp_ip%u enqueue dropped: family bit %u families %u blocked %u\n", u, bit, p->families, p->blocked);
     p->dropped++;
     IOLockUnlock(bb_pdp_lock);
     mbuf_freem(m);
@@ -2426,6 +3311,42 @@ static errno_t bb_pdp_ifaddr_add(ifnet_t ifp, const uint8_t v6[17])
   cbp_prefix_mask(ifra.ifra_prefixmask.sin6_addr.s6_addr, v6[16]);
   ifra.ifra_lifetime.vltime = ifra.ifra_lifetime.pltime = 0xffffffffu;
   return in6_control(nullptr, SIOCAIFADDR_IN6, reinterpret_cast<caddr_t>(&ifra), reinterpret_cast<struct ifnet *>(ifp), kernproc);
+}
+#ifndef RTM_ADD
+#define RTM_ADD 0x1
+#define RTF_UP 0x1
+#define RTF_GATEWAY 0x2
+#define RTF_STATIC 0x800
+#endif
+struct rtentry;
+extern "C" int rtrequest(int, struct sockaddr *, struct sockaddr *, struct sockaddr *, int, struct rtentry **);
+/* The default route through the PDP's gateway; the connected route comes with the address. */
+static errno_t bb_pdp_add_default_route(ifnet_t ifp, const uint8_t gw[4])
+{
+  if (!ifp) return EINVAL;
+  struct sockaddr_in dst = {}, gate = {}, mask = {};
+  dst.sin_len = sizeof dst; dst.sin_family = AF_INET; dst.sin_addr.s_addr = INADDR_ANY;
+  gate.sin_len = sizeof gate; gate.sin_family = AF_INET; memcpy(&gate.sin_addr, gw, 4);
+  mask.sin_len = sizeof mask; mask.sin_family = AF_INET; mask.sin_addr.s_addr = INADDR_ANY;
+  const int error = rtrequest(RTM_ADD, reinterpret_cast<struct sockaddr *>(&dst), reinterpret_cast<struct sockaddr *>(&gate),
+                              reinterpret_cast<struct sockaddr *>(&mask), RTF_UP | RTF_GATEWAY | RTF_STATIC, nullptr);
+  return error == EEXIST ? 0 : (errno_t)error;
+}
+/* The IPv4 twin: the address, mask and broadcast from a 0x2d answer (already byte-reversed). */
+static errno_t bb_pdp_ifaddr_add_v4(ifnet_t ifp, const uint8_t v4[4], const uint8_t mask[4], const uint8_t gw[4])
+{
+  if (!ifp) return EINVAL;
+  struct ifaliasreq ifra = {};
+  snprintf(ifra.ifra_name, sizeof ifra.ifra_name, "pdp_ip%u", ifnet_unit(ifp));
+  struct sockaddr_in *a = reinterpret_cast<struct sockaddr_in *>(&ifra.ifra_addr);
+  a->sin_len = sizeof *a; a->sin_family = AF_INET; memcpy(&a->sin_addr, v4, 4);
+  struct sockaddr_in *m = reinterpret_cast<struct sockaddr_in *>(&ifra.ifra_mask);
+  m->sin_len = sizeof *m; m->sin_family = AF_INET; memcpy(&m->sin_addr, mask, 4);
+  struct sockaddr_in *b = reinterpret_cast<struct sockaddr_in *>(&ifra.ifra_broadaddr);
+  b->sin_len = sizeof *b; b->sin_family = AF_INET;
+  for (uint32_t i = 0; i < 4u; i++) reinterpret_cast<uint8_t *>(&b->sin_addr)[i] = (uint8_t)((v4[i] & mask[i]) | ~mask[i]);
+  (void)gw;
+  return in_control(nullptr, SIOCAIFADDR, reinterpret_cast<caddr_t>(&ifra), reinterpret_cast<struct ifnet *>(ifp), kernproc);
 }
 static void bb_pdp_emit_dad_complete(unsigned mux, const uint8_t ipv6[16], uint8_t prefix_len, const char *source)
 {
@@ -2529,6 +3450,8 @@ static void bb_pdp_update(void)
     bb_pdp_if *p = &bb_pdp_ifaces[i];
     if (!p->ifp) continue;
     IOLockLock(bb_pdp_lock);
+    active[i] |= p->owned_families;
+    if (p->owned_families) p->blocked = 0;
     const bool changed = p->families != active[i];
     if ((p->families & ~active[i]) || p->blocked) ifnet_purge(p->ifp);
     if (!(active[i] & cbp_family_bit(6))) { p->dad_count = 0; p->dad_last_ms = 0; }
@@ -2654,7 +3577,7 @@ extern "C" uint32_t umi_bb_data_take(uint8_t *mux, uint8_t *ip, uint32_t room)
       ifnet_stat_increment_out(p->ifp, 1, n, 0);
       static uint32_t tx_logged[CBP_INTERFACES];
       if (tx_logged[i]++ == 0)
-        BB_LOG("pdp: pdp_ip%u first tx %u bytes v%u\n", i, n, first >> 4);
+        BB_LOG("pdp: pdp_ip%u first tx %u bytes v%u qmap mux %u\n", i, n, first >> 4, i + 1u);
       bb_pdp_next = i + 1u;
       *mux = (uint8_t)(i + 1u);
       return n;
@@ -2750,6 +3673,15 @@ umi_bb_bootstage(int32_t stage)
 }
 
 static void
+bb_ready_msg_fire(thread_call_param_t, thread_call_param_t)
+{
+  if (umi_modem_state() != 1) return;
+  bb_announce_ready();
+  BB_LOG("AppleBaseband: ready state re-announced after the ABM reset; its clients may come back\n");
+  mdm_milestone("ABM reset: baseband ready re-announced");
+}
+
+static void
 bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
 {
   if (!bb_nub_service) return;
@@ -2759,6 +3691,13 @@ bb_reset_msg_fire(thread_call_param_t, thread_call_param_t)
   (void)bb_nub_service->messageClients(0xE3FF8000u, nullptr, 0);
   BB_LOG("AppleBaseband: 0xE3FF8000 reset detected sent (%s)\n", bb_reset_reason);
   mdm_milestone("reset event 0xE3FF8000 (%s)", bb_reset_reason);
+  // The X55 keeps running through an ABM reset, so umi_bb_modem_ready (which normally announces
+  // Booted/IsReady) never comes: without this, ABM's clients stayed at 0 for the rest of the test.
+  if (bb_ready_call && umi_modem_state() == 1 && !thread_call_isactive(bb_ready_call)) {
+    uint64_t deadline;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(bb_ready_call, deadline);
+  }
 }
 
 static void
@@ -2969,6 +3908,7 @@ extern "C" void umi_bb_publish(void)
   bb_pdp_lock = IOLockAlloc();
   bb_complete_call = thread_call_allocate(bb_complete, nullptr);
   bb_reset_msg_call = thread_call_allocate(bb_reset_msg_fire, nullptr);
+  bb_ready_call = thread_call_allocate(bb_ready_msg_fire, nullptr);
   if (!bb_lock || !bb_pdp_lock || !bb_complete_call) {
     BB_LOG("no memory for the bridge: nothing published\n");
     return;
@@ -3004,6 +3944,33 @@ extern "C" void umi_bb_publish(void)
   if (bb_state_on) BB_LOG("bb_state=1: bootstage and BasebandState published for libTelephonyBasebandDynamic\n");
   int apnlocal = 0;
   bb_wds_apn_local = PE_parse_boot_argn("wds_apn_local", &apnlocal, sizeof apnlocal) && apnlocal == 1;
+  (void)PE_parse_boot_argn("wds_start_profile", &bb_wds_start_profile, sizeof bb_wds_start_profile);
+  (void)PE_parse_boot_argn("wds_start_family", &bb_wds_start_family, sizeof bb_wds_start_family);
+  if (PE_parse_boot_argn("wds_start_apn", bb_wds_start_apn, sizeof bb_wds_start_apn)) {
+    BB_LOG("wds_start_apn '%s'\n", bb_wds_start_apn);
+  }
+  (void)PE_parse_boot_argn("wds_start_insert_family", &bb_wds_start_insert_family, sizeof bb_wds_start_insert_family);
+  uint32_t start_insert = 0;
+  bb_wds_start_insert = PE_parse_boot_argn("wds_start_insert", &start_insert, sizeof start_insert) && start_insert != 0;
+  uint32_t start_min = 0;
+  bb_wds_start_minimal = PE_parse_boot_argn("wds_start_minimal", &start_min, sizeof start_min) && start_min != 0;
+  uint32_t start_strip = 0;
+  bb_wds_start_strip = PE_parse_boot_argn("wds_start_strip", &start_strip, sizeof start_strip) && start_strip != 0;
+  uint32_t profile_min = 0, prepare = 0;
+  bb_wds_profile_min = PE_parse_boot_argn("wds_profile_min", &profile_min, sizeof profile_min) && profile_min != 0;
+  bb_wds_prepare_on = PE_parse_boot_argn("wds_prepare", &prepare, sizeof prepare) && prepare != 0;
+  (void)PE_parse_boot_argn("wds_setfam_value", &bb_wds_setfam_value, sizeof bb_wds_setfam_value);
+  (void)PE_parse_boot_argn("wds_setfam_force", &bb_wds_setfam_force, sizeof bb_wds_setfam_force);
+  (void)PE_parse_boot_argn("wds_force_after_ms", &bb_wds_force_after, sizeof bb_wds_force_after);
+  uint32_t forcefam = 0, cachedh = 0;
+  bb_wds_internet_force_family = PE_parse_boot_argn("wds_internet_force_family", &forcefam, sizeof forcefam) && forcefam != 0;
+  bb_wds_cached_handle = PE_parse_boot_argn("wds_cached_handle", &cachedh, sizeof cachedh) && cachedh != 0;
+  uint32_t bindbefore = 0;
+  bb_wds_bind_before = PE_parse_boot_argn("wds_bind_before_start", &bindbefore, sizeof bindbefore) && bindbefore != 0;
+  uint32_t secondary = 0;
+  bb_wds_secondary_ok = PE_parse_boot_argn("wds_secondary_start_ok", &secondary, sizeof secondary) && secondary != 0;
+  BB_LOG("Internet Start: %s; cached handle answer: %s (wds_internet_force_family, wds_cached_handle)\n",
+         bb_wds_internet_force_family ? "0x4d=4 and 0x19=4" : "as the host sent it", bb_wds_cached_handle ? "on" : "off");
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
@@ -3053,6 +4020,7 @@ extern "C" void umi_bb_modem_ready(void)
   bb_modem_ready = true;
   bb_transport_lost = false;   // QMI answers again: ABM's next GetClientId must be served
   bb_wds_wedged_at = 0;        // a fresh link: the WDS wedge of the one before is gone
+  for (uint32_t i = 0; i < 5u; i++) bb_wds_mux_handle[i] = 0;   // a real restart ends the calls
   bb_wds_start_blocked = false;
   bb_control.in_reset = 0;
   const bool hello = bb_hello_wanted;
@@ -3300,14 +4268,12 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     return 1;
   }
   const struct cbq_result r = cbq_from_modem(&bb_qmux, dst_port, src_node, sdu, size, bb_out, sizeof bb_out);
+  bool bb_retry_hold = false;
   if (r.kind == CBQ_TO_HOST && r.channel < CBQ_CHANNELS && sdu[0] == CBQ_QMI_RESPONSE) {
     struct ubp_entry e;
     const uint32_t txn = cbd_rd16(sdu + 1), message = cbd_rd16(sdu + 3);
-    if (r.service == CBD_SVC_WDS && message == 0x00afu && txn == 0xfeafu) {
-      static uint32_t bound_logs;
-      if (bound_logs++ < 24)
-        BB_LOG("WDS auto bind sub %u port 0x%x cid %u err 0x%x\n", bb_last_host_sub, dst_port, r.cid,
-               cbd_sdu_ok(sdu, size) ? cbd_error(sdu, size) : 0xfffeu);
+    if (r.service == CBD_SVC_WDS && (txn & 0xff00u) == 0xfe00u) {
+      bb_wds_synthetic_answer(dst_port, r.cid, sdu, size);
       IOLockUnlock(bb_lock);
       return 1;
     }
@@ -3349,7 +4315,49 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     ims_note("rx", r, sdu, size);
     if (r.service == CBD_SVC_WDS) {
       bb_pdp_note(dst_port, r.cid, r.channel, sdu, size);
-      if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(sdu, size);
+      if (sdu[0] == CBQ_QMI_RESPONSE && cbd_rd16(sdu + 3) == CBP_START) {
+        const uint32_t sslot = dst_port - CBQ_PORT_BASE;
+        uint32_t hlen = 0;
+        const uint8_t *hv = cbd_find(sdu, size, 0x01, &hlen);
+        const uint32_t handle = hv && hlen == 4u ? cbd_rd32(hv) : 0xffffffffu;
+        const uint32_t rerr = cbd_error(sdu, size);
+        // Always in the milestone ring: the trace ring can lose the one line that matters.
+        mdm_milestone("WDS 0x20 rsp txn %u err 0x%x handle 0x%x len %u port 0x%x", cbd_rd16(sdu + 1), rerr, handle, size, dst_port);
+        {
+          char rhx[3 * 24 + 1];
+          uint32_t rhu = 0;
+          for (uint32_t hi = 0; hi < size && hi < 24u; hi++)
+            rhu += (uint32_t)snprintf(rhx + rhu, sizeof rhx - rhu, "%02x", sdu[hi]);
+          rhx[rhu] = 0;
+          mdm_milestone("WDS 0x20 rsp hex %s", rhx);
+        }
+        if (rerr && sslot < CBQ_MAX_CLIENTS && bb_wds_internet[sslot] && bb_wds_retry_count[sslot] < 60u &&
+            bb_wds_retry_len[sslot] && bb_wds_retry_txn[sslot] == cbd_rd16(sdu + 1) &&
+            ubp_add(&bb_pending, dst_port, dst_port, r.channel, r.cid, CBD_SVC_WDS, cbd_rd16(sdu + 1), cbd_rd16(sdu + 1),
+                    0x20u, bb_now_ms())) {
+          bb_wds_retry_count[sslot]++;
+          bb_wds_retry_at[sslot] = bb_now_ms() + 1000u;
+          bb_retry_hold = true;
+          mdm_milestone("WDS Start retry %u in 1000 ms (err 0x%x kept from the host)", bb_wds_retry_count[sslot], rerr);
+        }
+        if (rerr == 0u) bb_wds_retry_count[sslot] = bb_wds_retry_at[sslot] = 0;
+        if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u) bb_wds_survey_send(sslot);
+        if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u)
+          bb_wds_resolve_secondary(rerr == 0u && handle != 0xffffffffu && handle != 0u, handle, bb_wds_retry_at[sslot] != 0u);
+        if (sslot < CBQ_MAX_CLIENTS && rerr == 0u && handle != 0xffffffffu && handle != 0u) {
+          bb_pdp_start_success(sslot, r.cid, handle);
+          bb_wds_request_settings(sslot);
+          bb_wds_after_start(sslot);
+        }
+      }
+      if (sdu[0] == CBQ_QMI_INDICATION) bb_wds_ind_log(r.cid, dst_port, sdu, size);
+      bb_wds_survey(r.cid, sdu, size);        // 0x2a/0x2b profile survey, 0xb0 bind subscription
+      bb_wds_tlv_log(r.service, sdu, size);   // the answer's TLVs too (error, call end reason)
+      if (sdu[0] == CBQ_QMI_RESPONSE && cbd_sdu_ok(sdu, size)) {
+        const uint32_t m = cbd_rd16(sdu + 3), e = cbd_error(sdu, size);
+        if (m == 0x00a2u) bb_wds_bind_err = (int32_t)e;
+        if (m == 0x004du) bb_wds_setfam_err = (int32_t)e;
+      }
     }
     if (r.service == BB_SVC_WDA) {
       bb_wda_answer(sdu, size);
@@ -3385,7 +4393,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
     }
     if (!(r.service == CBD_SVC_WDS &&
           ims_dad_hold_response(bb_channel, pdp_slot, sdu, size, bb_out, r.len))) {
-      if (!pre_install) {
+      if (!pre_install && !bb_retry_hold) {
         bb_vops_claim(r.service, bb_out, r.len);   // umi_vops=1: NAS 0x4E/0x4D TLV 0x21 0 -> 1
         bb_push(bb_channel, bb_out, r.len);
       }
@@ -3457,6 +4465,82 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
   // pdp_ip ifaddrs for the DAD candidates: only while an activation is waiting for its send, and
   // before bb_lock because the ifnet walk takes ifnet locks and may sleep (Z_WAITOK).
   if (ims_dad_ifaddr_wanted()) ims_dad_ifaddr_refresh(false);
+  if (bb_pdp_lock) {
+    IOLockLock(bb_pdp_lock);
+    const bool install6 = bb_pdp_install_v6.pending != 0, install4 = bb_pdp_install_v4.pending != 0;
+    const uint32_t unit6 = bb_pdp_install_v6.unit, unit4 = bb_pdp_install_v4.unit;
+    uint8_t v6[17], v4[4], mask[4], gw[4];
+    memcpy(v6, bb_pdp_install_v6.v6, sizeof v6);
+    memcpy(v4, bb_pdp_install_v4.v4, 4); memcpy(mask, bb_pdp_install_v4.mask, 4); memcpy(gw, bb_pdp_install_v4.gw, 4);
+    bb_pdp_install_v6.pending = bb_pdp_install_v4.pending = 0;
+    IOLockUnlock(bb_pdp_lock);
+    if (install6 || install4)
+      mdm_milestone("pdp install consuming: unit6 %u unit4 %u", unit6, unit4);
+    if (install6 && unit6 < CBP_INTERFACES && bb_pdp_ifaces[unit6].ifp) {
+      ifnet_t ifp = bb_pdp_ifaces[unit6].ifp;
+      ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+      const errno_t error = bb_pdp_ifaddr_add(ifp, v6);
+      mdm_milestone("pdp IPv6 install pdp_ip%u prefix %u errno %d flags 0x%x", unit6, v6[16], error, ifnet_flags(ifp));
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_ifaces[unit6].owned_families |= cbp_family_bit(6);
+      bb_pdp_ifaces[unit6].blocked = 0;
+      IOLockUnlock(bb_pdp_lock);
+    }
+    if (install4 && unit4 < CBP_INTERFACES && bb_pdp_ifaces[unit4].ifp) {
+      ifnet_t ifp = bb_pdp_ifaces[unit4].ifp;
+      ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+      ifaddr_t *old = nullptr;
+      if (!ifnet_get_address_list_family(ifp, &old, AF_INET) && old) {
+        for (uint32_t k = 0; old[k]; k++) {
+          struct sockaddr_in sa = {};
+          if (ifaddr_address(old[k], reinterpret_cast<struct sockaddr *>(&sa), sizeof sa) || sa.sin_family != AF_INET) continue;
+          const uint8_t *b = reinterpret_cast<const uint8_t *>(&sa.sin_addr);
+          if (memcmp(b, v4, 4u) == 0) continue;
+          struct ifaliasreq del = {};
+          snprintf(del.ifra_name, sizeof del.ifra_name, "pdp_ip%u", unit4);
+          struct sockaddr_in *da = reinterpret_cast<struct sockaddr_in *>(&del.ifra_addr);
+          da->sin_len = sizeof *da; da->sin_family = AF_INET; memcpy(&da->sin_addr, b, 4);
+          const errno_t derr = in_control(nullptr, SIOCDIFADDR, reinterpret_cast<caddr_t>(&del),
+                                         reinterpret_cast<struct ifnet *>(ifp), kernproc);
+          mdm_milestone("pdp_ip%u removed stale IPv4 %u.%u.%u.%u errno %d", unit4, b[0], b[1], b[2], b[3], derr);
+        }
+        ifnet_free_address_list(old);
+      }
+      const errno_t error = bb_pdp_ifaddr_add_v4(ifp, v4, mask, gw);
+      mdm_milestone("pdp IPv4 install pdp_ip%u %u.%u.%u.%u errno %d flags 0x%x", unit4, v4[0], v4[1], v4[2], v4[3], error,
+                    ifnet_flags(ifp));
+      IOLockLock(bb_pdp_lock);
+      bb_pdp_ifaces[unit4].owned_families |= cbp_family_bit(4);
+      bb_pdp_ifaces[unit4].blocked = 0;
+      mdm_milestone("pdp pdp_ip%u owned families %u blocked %u", unit4, bb_pdp_ifaces[unit4].owned_families,
+                    bb_pdp_ifaces[unit4].blocked);
+      IOLockUnlock(bb_pdp_lock);
+      (void)ifnet_set_mtu(ifp, BB_PDP_MTU);
+      const errno_t rterr = bb_pdp_add_default_route(ifp, gw);
+      mdm_milestone("pdp pdp_ip%u mtu %u default route %u.%u.%u.%u errno %d", unit4, ifnet_mtu(ifp), gw[0], gw[1], gw[2], gw[3], rterr);
+      ifaddr_t *addrs = nullptr;
+      if (!ifnet_get_address_list_family(ifp, &addrs, AF_INET) && addrs) {
+        for (uint32_t k = 0; addrs[k]; k++) {
+          struct sockaddr_in sa = {};
+          if (!ifaddr_address(addrs[k], reinterpret_cast<struct sockaddr *>(&sa), sizeof sa) && sa.sin_family == AF_INET) {
+            const uint8_t *b = reinterpret_cast<const uint8_t *>(&sa.sin_addr);
+            mdm_milestone("pdp_ip%u IPv4 ifaddr %u.%u.%u.%u", unit4, b[0], b[1], b[2], b[3]);
+          }
+        }
+        ifnet_free_address_list(addrs);
+      }
+      addrs = nullptr;
+      if (!ifnet_get_address_list_family(ifp, &addrs, AF_INET6) && addrs) {
+        for (uint32_t k = 0; addrs[k]; k++) {
+          struct sockaddr_in6 sa6 = {};
+          if (!ifaddr_address(addrs[k], reinterpret_cast<struct sockaddr *>(&sa6), sizeof sa6) && sa6.sin6_family == AF_INET6)
+            mdm_milestone("pdp_ip%u IPv6 ifaddr %02x%02x::%02x%02x", unit4, sa6.sin6_addr.s6_addr[0], sa6.sin6_addr.s6_addr[1],
+                          sa6.sin6_addr.s6_addr[14], sa6.sin6_addr.s6_addr[15]);
+        }
+        ifnet_free_address_list(addrs);
+      }
+    }
+  }
   IOLockLock(bb_lock);
   // A Stop the X55 does not answer in 10 s is a wedge: its call is gone (a 0x22 says so) but its WDS does not
   // answer, and the Start iOS sends next only piles on it. The driver is asked to restart the modem. The old
@@ -3495,6 +4579,34 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
     }
   }
   bb_activation_prov_poll(bb_now_ms());
+  for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++) {
+    if (bb_wds_4d_txn[i] && !bb_wds_4d_said[i] && bb_now_ms() - bb_wds_4d_at[i] >= 2000u) {
+      bb_wds_4d_said[i] = 1;
+      BB_LOG("WDS set IP family txn 0x%x: no answer in 2000 ms\n", bb_wds_4d_txn[i]);
+      mdm_milestone("WDS 0x4d no answer");
+      bb_wds_start_go = true;   // a held Start may go
+    }
+    if (bb_wds_af_stage[i] == 1 && bb_now_ms() - bb_wds_af_at[i] >= 1000u) {
+      bb_wds_af_stage[i] = 2;
+      BB_LOG("WDS bind subscription txn 0x%x: no answer in 1000 ms, survey skipped\n", bb_wds_af_txn[i]);
+      mdm_milestone("WDS 0xaf no answer, survey skipped");
+    }
+    if (bb_wds_2d_txn[i] && !bb_wds_2d_said[i] && bb_now_ms() - bb_wds_2d_at[i] >= 3000u) {
+      bb_wds_2d_said[i] = 1;
+      mdm_milestone("WDS 0x2d no answer in 3000 ms");
+    }
+    if (bb_wds_survey_at[i] && !bb_wds_survey_seen[i] && !bb_wds_survey_stale[i] &&
+        bb_now_ms() - bb_wds_survey_at[i] >= 3000u) {
+      bb_wds_survey_stale[i] = 1;
+      mdm_milestone("WDS survey 0x2a/0xb0 no answer in 3000 ms");
+    }
+    if (bb_wds_retry_at[i] && bb_now_ms() >= bb_wds_retry_at[i]) {
+      bb_wds_retry_at[i] = 0;
+      const struct cbq_server *srv = cbq_server_find(&bb_qmux, CBD_SVC_WDS);
+      if (srv && bb_wds_retry_len[i] && bb_queue_tx(CBQ_PORT_BASE + i, srv->node, srv->port, bb_wds_retry_sdu[i], bb_wds_retry_len[i]))
+        mdm_milestone("WDS Start retry %u sent (txn %u)", bb_wds_retry_count[i], bb_wds_retry_txn[i]);
+    }
+  }
   if (bb_wds_held_count && !bb_wds_start_busy && !bb_wds_start_blocked && bb_now_ms() >= bb_wds_start_not_before)
     bb_wds_start_go = true;
   bb_wds_start_dispatch();

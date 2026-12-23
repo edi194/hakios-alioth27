@@ -184,7 +184,7 @@ mdm_say(const char *format, ...)
  */
 static uint64_t since_reset_ms(void);
 static uint64_t mdm_now_ms(void);
-#define MDM_MILESTONES          64
+#define MDM_MILESTONES          256
 #define MDM_MILESTONE_LEN       176
 static char mdm_milestones[MDM_MILESTONES][MDM_MILESTONE_LEN];
 static uint32_t mdm_milestone_head, mdm_milestone_count;
@@ -405,13 +405,18 @@ pon_put(uint8_t reg, uint8_t value)
 	if (!pon_writable || pon_write == 0) {
 		return false;
 	}
-	hakios_spmi_lock();
-	wr(pon_write + CH_WDATA0, value);
-	wr(pon_write + CH_COMMAND, CMD_WRITE | (uint32_t)reg << 4);
-	ok = spmi_wait(pon_write);
-	hakios_spmi_unlock();
-	if (!ok) {
-		say("mdm: PMX55 PON 0x%02x <- 0x%02x: the arbiter did not take it\n", reg, value);
+	// Bounded retry: a PON write the arbiter drops (the 2026-12-23 run ended right after it) is
+	// tried twice more with a delay; the caller still sees false and skips the warm reset.
+	for (unsigned attempt = 0; attempt < 3 && !ok; attempt++) {
+		hakios_spmi_lock();
+		wr(pon_write + CH_WDATA0, value);
+		wr(pon_write + CH_COMMAND, CMD_WRITE | (uint32_t)reg << 4);
+		ok = spmi_wait(pon_write);
+		hakios_spmi_unlock();
+		if (!ok) {
+			say("mdm: PMX55 PON 0x%02x <- 0x%02x: the arbiter did not take it (attempt %u)\n", reg, value, attempt + 1u);
+			delay(1000);
+		}
 	}
 	return ok;
 }
@@ -1740,6 +1745,8 @@ mdm_mhi_link_down(const char *what)
 	/* The values go into the milestone itself: the say line is in the part of the log that is
 	 * dropped, the replayed milestone is not. */
 	mdm_milestone("MHI %s: id %#x cmd %#x link %#x ltssm %#x ap %d errorfatal %d", what, id, command, link, ltssm, ap, errfatal);
+	pcie_errors("MHI link down");
+	smmu_faults();
 	say("mdm: MHI %s: endpoint id %#x command %#x; root link control/status %#x LTSSM %#x; MHISTATUS %#x; MDM2AP_STATUS %d ERRFATAL %d\n",
 	    what, id, command, link, ltssm, rd(bar + 0x48), ap, errfatal);
 }
@@ -4009,11 +4016,13 @@ efs_packet(const uint8_t *p, uint32_t length)
 
 #define IPHW_TO_DEVICE          100u
 #define IPHW_FROM_DEVICE        101u
-#define IPHW_ELEMENTS           128u
+#define IPHW_ELEMENTS           256u
 #define IPHW_PACKET             32768u
 
 static bool iphw_open, iphw_tx_open, iphw_rx_open;
 static uint64_t iphw_tx_count, iphw_rx_count, iphw_drop_count;
+static uint64_t iphw_first_tx_ms;
+static bool iphw_no_rx_said;
 static uint8_t iphw_rx_buf[IPHW_PACKET], iphw_tx_buf[IPHW_PACKET];
 static uint32_t iphw_rx_partial;
 static bool iphw_rx_skip;
@@ -4164,6 +4173,9 @@ iphw_received(__unused void *context, __unused unsigned channel, const uint8_t *
 			break;
 		}
 		if (!cmd) {
+			static uint32_t rx_said;
+			if (rx_said++ < 4u)
+				mdm_milestone("IP_HW0 rx mux %u len %u pad %u", mux, pkt - pad, pad);
 			if (umi_bb_data_input(mux, iphw_rx_buf + at + 4, pkt - pad)) {
 				iphw_rx_count++;
 			} else {
@@ -4931,8 +4943,13 @@ cc_data_link(uint32_t wda_node, uint32_t wda_port, uint32_t *dl_max_out)
 				}
 				iphw_tx_open = true;
 				mdm_milestone("IP_HW0 TX open");
-				if (ipctl_tx_open)
-					say("mdm: cc: IP_CTRL DTR/RTS sent (%d)\n", ipctl_dtr(3));
+				if (ipctl_tx_open) {
+					const int dtr = ipctl_dtr(3);
+					mdm_milestone("IP_CTRL DTR/RTS sent rc %d", dtr);
+					say("mdm: cc: IP_CTRL DTR/RTS sent (%d)\n", dtr);
+				} else {
+					mdm_milestone("IP_CTRL not open: no DTR/RTS (mdm_ipctrl)");
+				}
 			}
 		}
 		if (hw_late) {
@@ -5410,22 +5427,49 @@ step_cc(void)
 				data_retry_ms = since_reset_ms() + 2000;
 			}
 		}
-		while (iphw_open && alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE) > 0) {
+		if (iphw_open && alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE) > 0) {
 			uint8_t mux = 1;
 			uint32_t n = umi_bb_data_take(&mux, iphw_tx_buf + 4, IPHW_PACKET - 4);
 
 			if (n == 0) {
-				break;
+				goto no_tx;
 			}
 			iphw_tx_buf[0] = 0;
 			iphw_tx_buf[1] = mux;
 			iphw_tx_buf[2] = (uint8_t)(n >> 8);
 			iphw_tx_buf[3] = (uint8_t)n;
-			if (alioth_mhi_send(&mhi, IPHW_TO_DEVICE, iphw_tx_buf, n + 4, true, 0) != 0) {
-				break;
+			const uint64_t done0 = alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE);
+			const int tx_rc = alioth_mhi_send(&mhi, IPHW_TO_DEVICE, iphw_tx_buf, n + 4, true, 0);
+			static uint32_t tx_said;
+			if (tx_rc == 0) {
+				// thyme sends one element and waits for its completion before the next; sending
+				// while the device is not ready is one reason it never answers.
+				for (unsigned spin = 0; spin < 200 && alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE) == done0; spin++)
+					delay(1000);
+				iphw_tx_count++;
+				cc_bb_active_ms = since_reset_ms();
 			}
-			iphw_tx_count++;
-			cc_bb_active_ms = since_reset_ms();
+			if (tx_said++ < 8u) {
+				char ih[3 * 16 + 1];
+				uint32_t iu = 0;
+				for (uint32_t k = 0; k < n && k < 16u; k++)
+					iu += (uint32_t)snprintf(ih + iu, sizeof ih - iu, "%02x", iphw_tx_buf[4 + k]);
+				ih[iu] = 0;
+				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d done %llu->%llu room %u dbw %u db_mode %d ip %s", mux, n,
+				    iphw_tx_buf[0], iphw_tx_buf[1], iphw_tx_buf[2], iphw_tx_buf[3], tx_rc,
+				    (unsigned long long)done0, (unsigned long long)alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE),
+				    alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE), alioth_mhi_channel_db_writes(&mhi, IPHW_TO_DEVICE),
+				    alioth_mhi_channel_db_mode(&mhi, IPHW_TO_DEVICE) ? 1 : 0, ih);
+			}
+			if (!iphw_first_tx_ms) {
+				iphw_first_tx_ms = since_reset_ms() ? since_reset_ms() : 1u;
+				alioth_mhi_dump_tx_state(&mhi, IPHW_TO_DEVICE);
+			}
+		}
+no_tx:
+		if (iphw_first_tx_ms && !iphw_rx_count && !iphw_no_rx_said && since_reset_ms() - iphw_first_tx_ms > 10000u) {
+			iphw_no_rx_said = true;
+			mdm_milestone("IP_HW0 10 s after the first tx: rx 0 (tx %llu)", (unsigned long long)iphw_tx_count);
 		}
 		if (umi_bb_poll(cc_bb_send, cc_bb_release) != 0) {
 			cc_bb_active_ms = since_reset_ms();
@@ -5764,6 +5808,7 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 	 * itself and be back in PBL): at most two such tries per boot, and they spend no restart. */
 	bool soft = false;
 	unsigned soft_tries = 0;
+	unsigned no_m0 = 0;
 	for (;;) {
 		__atomic_store_n(&mdm_link_state, 2, __ATOMIC_RELEASE);
 		__atomic_store_n(&mdm_bringing_up, 1u, __ATOMIC_RELEASE);
@@ -5795,6 +5840,15 @@ mdm_thread(__unused void *arg, __unused wait_result_t wr_result)
 		}
 		if (mdm_step >= 3 && (!ok || mdm_step < 5 || !mdm_keep || mdm_cc)) {
 			uint32_t soft_arg = 1;
+
+			/* Three bring-ups in a row without M0 is not a transient: stop instead of spending
+			 * the whole restart budget (the 2026-12-23 runs hung after the failed loops). */
+			if (!ok && mhi.poisoned && ++no_m0 >= 3u) {
+				say("mdm: cc: %u bring-ups without M0: stopping here\n", no_m0);
+				mdm_milestone("%u bring-ups without M0: stopped", no_m0);
+				mdm_stop(false);
+				break;
+			}
 
 			/* Before the PERST and the SMMU teardown: try the MHI bring-up again on the link as it
 			 * is. No power-on, no restart spent; if it fails the normal restart follows. */

@@ -72,7 +72,7 @@
 #define CHANNEL_ENABLED         1
 #define CHANNEL_BURST_OFF       (2u << 8)
 #define CHANNEL_BURST_ON        (3u << 8)
-#define COMMAND_MS              5000    /* kona-mhi.dtsi: mhi,timeout (IP_HW0 may take >2s) */
+#define COMMAND_MS              8000    /* kona-mhi.dtsi: mhi,timeout (IP_HW0 may take >2s); mainline SDX55 uses 8 s */
 
 static const uint32_t event_elements[ALIOTH_MHI_EVENT_RINGS] = { 128, 256, 256, 32, 0, 1024, 2048 };
 static const uint32_t event_vectors[ALIOTH_MHI_EVENT_RINGS] = { 1, 2, 3, 4, 0, 5, 6 };       /* mhi,msi (polled all the same) */
@@ -450,7 +450,7 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 			return EINVAL;
 		}
 		c = context_of(&host->channel_contexts, known[i].number);
-		c[0] = known[i].number >= 100 ? CHANNEL_BURST_ON : CHANNEL_BURST_OFF; /* disabled */
+		c[0] = known[i].number >= 100 ? CHANNEL_BURST_ON : CHANNEL_BURST_OFF; /* v101: both IP_HW0 channels burst at M0 */
 		c[1] = known[i].direction;
 		c[2] = known[i].event_ring;
 	}
@@ -464,7 +464,9 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 		if ((error = ring_allocate(host, ring, event_elements[event_line(host, i)])) != 0) {
 			return error;
 		}
-		/* Software event rings are armed at M0; hardware event rings (IP_HW0) wait until IP_HW0 opens. */
+		/* Software event rings are armed at M0; hardware event rings (IP_HW0) wait until IP_HW0 opens.
+		 * The X55 does not reach M0 when they start empty (rp = wp = base, 8/8 NO M0 on
+		 * 2026-12-23), so they keep the last element given, as before. */
 		if (i < sw_event_ring_count(host)) {
 			ring->wp = ring->dma.address + ring_length(ring) - 16;
 			c[0] = 0;               /* no interrupt moderation */
@@ -480,6 +482,10 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 		set64(c, 9, ring->wp);
 	}
 	host->hw_events_ready = false;
+	{
+		extern void mdm_milestone(const char *format, ...);
+		mdm_milestone("MHI hw event rings armed: %u rings", event_ring_count(host));
+	}
 	{
 		volatile uint32_t *c = host->command_context.bytes;
 
@@ -544,10 +550,14 @@ channel_doorbell(struct alioth_mhi *host, struct alioth_mhi_channel *c)
 	sync(host, &c->ring.dma);
 	sync(host, &host->channel_contexts);
 	write_barrier();
+	/* In burst mode the device reads the ring itself (context word 9 was just given to it);
+	 * a doorbell written before it asks (DB_MODE) is what stopped every TX completion after
+	 * the first one (v101 had this guard and completed). */
 	if (c->burst && !c->db_mode) {
 		return;
 	}
 	wr64(host, host->channel_db + c->number * 8, c->ring.wp);
+	c->db_writes++;
 	if (c->burst) {
 		c->db_mode = false;
 	}
@@ -982,7 +992,7 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 	c->slot = slot;
 	c->receive = receive;
 	c->receive_context = receive_context;
-	c->burst = number >= 100;
+	c->burst = number == 100;    /* stock kona: db-mode-switch on TX 100 only; RX 101 keeps doorbells */
 	c->db_mode = true;
 	context = context_of(&host->channel_contexts, number);
 	for (unsigned i = 0; i < CONTEXT_WORDS; i++) {
@@ -1015,6 +1025,12 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 		channel_doorbell(host, c);
 	}
 	say(host, "MHI: channel open: number, direction, elements", number, direction, elements);
+	{
+		extern void mdm_milestone(const char *format, ...);
+		mdm_milestone("MHI channel %u open dir %u er %u elements %u ring 0x%llx wp 0x%llx burst %u",
+		    number, direction, event_ring, elements, (unsigned long long)c->ring.dma.address,
+		    (unsigned long long)c->ring.wp, c->burst ? 1u : 0u);
+	}
 	say(host, "MHI:   ring, buffers, slot", (uint32_t)c->ring.dma.address, (uint32_t)c->buffers.address, slot);
 	say(host, "MHI:   event, burst, start code", event_ring, c->burst ? 1u : 0u, (uint32_t)host->command_code);
 	return 0;
@@ -1174,6 +1190,75 @@ alioth_mhi_send(struct alioth_mhi *host, unsigned number, const void *bytes, uin
 		length -= n;
 	}
 	return 0;
+}
+
+uint64_t
+alioth_mhi_channel_done(const struct alioth_mhi *host, unsigned number)
+{
+	if (host == NULL) {
+		return 0;
+	}
+	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+		if (host->open[i].open && host->open[i].number == number) {
+			return host->open[i].done;
+		}
+	}
+	return 0;
+}
+
+/* One line of what the TX channel and its event rings hold, for the first TX. */
+void
+alioth_mhi_dump_tx_state(struct alioth_mhi *host, unsigned number)
+{
+	extern void mdm_milestone(const char *format, ...);
+	struct alioth_mhi_channel *c = channel_of(host, number);
+	volatile uint32_t *ctx;
+	uint32_t ch;
+
+	if (host == NULL || host->io == NULL || c == NULL) {
+		return;
+	}
+	ctx = context_of(&host->channel_contexts, number);
+	mdm_milestone("MHI ch %u chcfg 0x%x dir %u er %u rbase 0x%llx rlen 0x%llx rp 0x%llx wp 0x%llx ring wp 0x%llx rp 0x%llx done %u",
+	    number, ctx[0], ctx[1], ctx[2], (unsigned long long)mhi_get64(ctx, 3), (unsigned long long)mhi_get64(ctx, 5),
+	    (unsigned long long)mhi_get64(ctx, 7), (unsigned long long)mhi_get64(ctx, 9),
+	    (unsigned long long)c->ring.wp, (unsigned long long)c->ring.rp, c->done);
+	for (ch = 0; ch < event_ring_count(host); ch++) {
+		volatile uint32_t *ec = context_of(&host->event_contexts, ch);
+
+		mdm_milestone("MHI ev %u rbase 0x%llx rlen 0x%llx rp 0x%llx wp 0x%llx", ch,
+		    (unsigned long long)mhi_get64(ec, 3), (unsigned long long)mhi_get64(ec, 5),
+		    (unsigned long long)mhi_get64(ec, 7), (unsigned long long)mhi_get64(ec, 9));
+	}
+	mdm_milestone("MHI status 0x%x ctrl 0x%x", rd(host, MHISTATUS), rd(host, MHICTRL));
+}
+
+uint32_t
+alioth_mhi_channel_db_writes(const struct alioth_mhi *host, unsigned number)
+{
+	if (host == NULL) {
+		return 0;
+	}
+	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+		if (host->open[i].open && host->open[i].number == number) {
+			return host->open[i].db_writes;
+		}
+	}
+	return 0;
+}
+
+bool
+alioth_mhi_channel_db_mode(const struct alioth_mhi *host, unsigned number)
+{
+	if (host == NULL) {
+		return false;
+	}
+	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+		if (host->open[i].open && host->open[i].number == number) {
+			return host->open[i].db_mode;
+		}
+	}
+	return false;
 }
 
 uint32_t

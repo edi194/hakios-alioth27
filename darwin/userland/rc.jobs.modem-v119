@@ -1,0 +1,20 @@
+# Modem data test (v119): Wi-Fi off. The first probe waits 90 s, so the first IP_HW0 TX
+# comes after the Internet and secondary calls are up (v118 sent it at 47.9 s, before secondary).
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+/usr/local/sapd >> /var/sapd.log &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+sleep 90
+i=0
+while [ $i -lt 6 ]; do
+  /hakios/bin/net_test show
+  /hakios/bin/net_test nwpath 3
+  /hakios/bin/net_test tcp 1.1.1.1 80
+  /hakios/bin/net_test tcp 194.204.159.1 53
+  sleep 15
+  i=$((i+1))
+done
+/bin/ps -A

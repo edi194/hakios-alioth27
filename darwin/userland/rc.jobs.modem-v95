@@ -1,0 +1,22 @@
+# Modem data test (v95): Wi-Fi is off (wifi=0), so the cellular path is the only one.
+# The en0 wait ends after its 60 s timeout, then the data path is probed: by name (DNS)
+# and by numeric IP (path only), and configd's view is stored.
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+/usr/local/sapd >> /var/sapd.log &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+/hakios/bin/net_test waitaddr en0 60
+/hakios/bin/net_test show
+/hakios/bin/net_test store Setup:/Network
+/hakios/bin/net_test store State:/Network
+/hakios/bin/net_test resolve apple.com
+/hakios/bin/net_test tcp captive.apple.com 80
+/hakios/bin/net_test fetch http://captive.apple.com/hotspot-detect.html
+/hakios/bin/net_test tcp 1.1.1.1 80
+/hakios/bin/net_test fetch http://1.1.1.1/
+/hakios/bin/net_test tcp 194.204.159.1 53
+/hakios/bin/net_test nwpath 15
+/bin/ps -A
