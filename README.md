@@ -14,15 +14,15 @@ Home screen on the phone (1080x2400 panel), drawn by the Adreno 650 through Arct
 
 <img src="docs/alioth27-home-battery.png" width="360" alt="iOS 27.2 home screen on alioth (Adreno 650, Metal)">
 
-## Hardware support (2026-12-20)
+## Hardware support (2026-12-23)
 
 What this alioth port actually enables today. A driver existing for another HakiOS phone does not mean it is
 wired up here.
 
 | Feature | Notes | Status |
 | --- | --- | --- |
-| 🔊 Audio | Microphone capture works (WCD938x, K40 recipe: decimator 0 from SMIC MUX0 input 1/ADC1, master port 2, ADC1 volume 20, NORMAL, `TX0_TX_PATH_SEC7=0xa`; 10 s, 0 errors). **Speaker playback works**: the Cirrus CS35L41 pair on bit-banged I2C SE3 (GPIO119/120), reset GPIO114, protected HALO/WMDR firmware from `/fw`, MI2S AFE port 0x1004, volume ramp −40 → −20 dB and a quiet stop (`cs35l41=1`; verified by ear and in the registers, 0 protection errors; `Documentation/alioth-speaker.md`). Headset playback is not done yet | ⚠️ |
-| ♋ Cellular | SDX55 bring-up reaches mission mode, UIM sees both SIMs (2/2 ready), Apple BSP activation in two phases (phase 2 4 s after phase 1) is accepted, carrier bundles (`Orange_pl`/`Play_pl`) match, network registration and AttachAPN/data-context attach work. **Stable registration**: an unanswered WDS Stop no longer restarts the modem, so after one failed bring-up cycle it stays registered on Orange LTE (MCC 260/03; `copyRegistrationStatus: kCTRegistrationStatusRegisteredHome` held to the end of the test, signal bars in the status bar). Settings → Cellular shows both SIMs (Primary +48 453 109 744 and Secondary; `ui-plan-cellular4`). Still open: cellular data/PDP (`WDS MsgId=0x00c7`, err 18 `kResourcesUnavailable`), the intermittent MHI link-drop cycles, and SIM2 has no service (SIM2 is inactive) | ⚠️ |
+| 🔊 Audio | Microphone capture works (WCD938x, K40 recipe: decimator 0 from SMIC MUX0 input 1/ADC1, master port 2, ADC1 volume 20, NORMAL, `TX0_TX_PATH_SEC7=0xa`; 10 s, 0 errors). **Speaker playback works**: the Cirrus CS35L41 pair on bit-banged I2C SE3 (GPIO119/120), reset GPIO114, protected HALO/WMDR firmware from `/fw`, MI2S AFE port 0x1004, volume ramp −40 → −20 dB and a quiet stop (`cs35l41=1`, `sound=4`; verified by ear and in the registers, 0 protection errors; `Documentation/alioth-speaker.md`). Headset playback is not done yet | ✅ |
+| ♋ Cellular | SDX55 bring-up reaches mission mode, UIM sees both SIMs (2/2 ready), Apple BSP activation in two phases is accepted, carrier bundles match, and SIM1 registers on Orange LTE (MCC 260/03, `kRegisteredHome`, CS-attach 2 / PS-attach 2, signal bars in the status bar); Settings → Cellular shows both SIMs. **Data path progress (2026-12-23):** WDS Start succeeds (handle, IPv4 192.0.0.2/27), both QMAP muxes start, IP_HW0 TX and RX channels open and TX packets reach the modem — the first IP_HW0 TX completion was seen with the burst/doorbell guard (v125); with doorbells on every TX (v126) no completions arrive and the 256-element TX ring fills, and RX stays 0. CommCenter still stays in `kStateActivating` and its BBReset timer fires after ~180 s (that is the 'MHI link drop', not a spontaneous X55 crash). Still open: TX completions/RX flow, `Activated`, and SIM2 has no service (SIM2 is inactive). `Documentation/alioth-external-modem.md` | ⚠️ |
 | 🛜 Wi-Fi | QCA6390 on PCIe0 + MHI through Linux ath11k: firmware loads, scans 2.4/5 GHz, joins WPA2 networks with the phone's real MAC, and iOS 27 Settings connects (`wifi=1`; firmware local in `firmware/alioth/fw/qca6390/`) | ✅ |
 | 🔵 Bluetooth | QCA6390 Bluetooth on QUPv3 SE6 UART: controller identified, phone firmware (`htbtfw20.tlv`/`htnv20.bin`) loaded at 921600 baud, handed to Darwin `bluetoothd` with HCI traffic flowing (`bt=2`; firmware local in `firmware/alioth/fw/bt_image/`) | ✅ |
 | 📦 UFS | Reads the Android DSU system image; Android storage untouched | ✅ |
@@ -41,7 +41,7 @@ wired up here.
 | 🔌 Type-C Charge | Qualcomm UEFI charger firmware manages charging and reports presence/current/state; the loader passes read-only status to Darwin. Read-only `chgprobe=1..3` telemetry works (SMB5/CDP/QC 5 V, ICL/FCC up to 1.5 A, BQ2597x and the PD PHY: enable 0, no CC traffic, charger kept in UEFI); fast PD/PPS charging still needs AP-side negotiation (`Documentation/alioth-charging.md`) | ✅ |
 | 📳 Vibration motor | Awinic AW8697 on QUP11 I2C (`haptic=1..5`): waveforms loaded to RAM, boost-short interrupt handled as Android does (`haptic_bst_ignore=1`), CoreHaptics through D53p audio tuning aliases; taps, CoreHaptics vibrations and system feedbacks work (`sound_test haptic`, `rc.jobs.haptic`) | ✅ |
 | 🔦 LED | PM8150L flash LED module (`torch=3`): AVFlashlight / FigFlashlight through `/dev/hakios-torch`, phone torch and Control Center flashlight work (`torch_test`, `rc.jobs.torch`) | ✅ |
-| 📸 Camera | Kernel capture on IMX582 works and `cameracaptured` now gets **real frames** (luma 5–80; `VideoCapture(PrimaryScaler)` → FanOut Preview/MRC 1654×1240 420f) with the graph building cleanly; the preview is still black: the preview layer has its connection and `FigCaptureSessionPreviewSinkPipeline` is created, but `BWImageQueueSinkNode` is never created/passed (`_imageQueueSinkNode` nil), so no frames reach the layer | ⚠️ |
+| 📸 Camera | **Camera.app takes photos on all four cameras:** back IMX582 (4032x3024), front S5K3T2 (4032x3024), ultra-wide IMX355 (3280x2464, 'Back Ultra Wide Camera' `:5`, `AVCaptureDeviceTypeBuiltInUltraWideCamera`), macro S5K5E9 (2592x1944, fourth stream 'Back Telephoto Camera' `:2`, `AVCaptureDeviceTypeBuiltInTelephotoCamera`); preview frames reach the layer through `BWImageQueueSinkNode` and the preview-monitor timeout is suppressed. Plist formats/presets are generated at build; boot args `cam=5 cam_after=5 camfront=1 torch=3`; the successful camtest sequence is back → front → back → ultra → back → macro → back with `error nil` photos. `Documentation/alioth-camera.md` | ✅ |
 | 📸 Camera Flash | Torch LED works through `/dev/hakios-torch` (see LED); camera-flash integration not done yet | ⚠️ |
 | 🏷️ NFC | NXP SN100U on QUP1 I2C (`nfc=2`): kernel reader `/dev/hakios-nfc`, CoreNFC via `com.hakios.corenfc` job and `corenfc_probe` (reader session, tag activation and connect callback work; ISO-DEP bank-card APDU still to verify); Wallet/Apple Pay need AppleNFC kext + SE/SEP | ✅ |
 | 🧬 Fingerprint | Side-mounted fingerprint sensor not ported yet | ❌ |
@@ -49,9 +49,8 @@ wired up here.
 Also currently open: widget cards (`Weather`, `Calendar`) render as blank white placeholders; a few glass
 corners briefly show artifacts during the first frames, and icon generation at first boot can still drop
 frames. The stale `iconservicesagent` Metal workaround (`metal_not=iconservicesagent`) is no longer needed.
-On the baseband side, cellular data/PDP, the MHI link-drop cycles and SIM2 service are the main open
-items; elsewhere the open items are camera preview (the image queue sink node), fast charging (PD/PPS),
-fingerprint and USB (see `Documentation/alioth-*.md`).
+On the baseband side, cellular data (IP_HW0 TX completions/RX, `Activated`) and SIM2 service are the main open
+items; elsewhere the open items are fast charging (PD/PPS), fingerprint and USB (see `Documentation/alioth-*.md`).
 
 ## What makes it work
 
@@ -87,8 +86,9 @@ fingerprint and USB (see `Documentation/alioth-*.md`).
   `drivers/iokit/hakios.alioth_baseband.cpp`; `Documentation/alioth-external-modem.md`). A milestone ring records
   each bring-up cycle (`power-on`, `PCIe link up`, `MHI ready`, `activation phase 1/2`, link-down facts, who asked
   for the reset), and an unanswered WDS Stop no longer restarts the modem: after one failed cycle SIM1 stays
-  registered on Orange LTE (`kRegisteredHome`, signal bars). Cellular data/PDP and the intermittent MHI link
-  drops remain open — see `Documentation/alioth-external-modem.md`.
+  registered on Orange LTE (`kRegisteredHome`, signal bars). Cellular data: WDS Start succeeds and IP_HW0 TX reaches the modem, but TX completions/RX and
+  CommCenter's `Activated` remain open (the link drop is CommCenter's BBReset timer firing from
+  `kStateActivating`) — see `Documentation/alioth-external-modem.md`.
 - **UI / Settings**: About opens through `AboutSettings.bundle` (`PSGAboutController`; with the modem up it
   shows Modem Firmware, IMEI and IMEI2), Cellular reads `SettingsCellularUI` and shows the carrier (Orange) —
   with `ui_force_dualsim=1` the Cellular screen lists both SIMs (Primary +48 453 109 744 and Secondary, tapped
