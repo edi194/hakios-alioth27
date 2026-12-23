@@ -1828,6 +1828,12 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       for (uint32_t k = 0; k < 3; k++) bb_wds_2b_txn[ws][k] = 0;
       bb_wds_2d_cache_len[ws] = 0;
     }
+    if (r.service == CBD_SVC_WDS && data && len >= CBQ_HDR + 4u) {
+      const uint32_t ctlm = (uint32_t)(data[CBQ_HDR + 2] | data[CBQ_HDR + 3] << 8);
+      static uint32_t ctl_said;
+      if ((ctlm == CBQ_CTL_GET_CLIENT_ID || ctlm == CBQ_CTL_RELEASE_CLIENT_ID) && ctl_said++ < 60u)
+        mdm_milestone("WDS CTL %s cid %u port 0x%x", ctlm == CBQ_CTL_GET_CLIENT_ID ? "alloc" : "free", r.cid, r.local_port);
+    }
     ims_note_ctl(data, len, bb_out, r.len);
     bb_push(channel, bb_out, r.len);
     if (bb_qmux.ctl_other != bb_ctl_logged) {
