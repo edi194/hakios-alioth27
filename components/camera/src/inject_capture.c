@@ -3443,10 +3443,14 @@ static id
 attributes_port_type(id self, SEL selector)
 {
     int position = original_position != NULL ? original_position(self, sel_registerName("position")) : 0;
-    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : CFSTR("PortTypeBack");
+    id uid = attribute_of(self, "uniqueID");
+    const char *text = uid != NULL ? object_text(uid) : NULL;
+    bool ultra = text != NULL && strstr(text, ":2") != NULL;
+    CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : ultra ? CFSTR("PortTypeBackSuperWide") : CFSTR("PortTypeBack");
+    const char *name = position == 2 ? "PortTypeFront" : ultra ? "PortTypeBackSuperWide" : "PortTypeBack";
 
-    say("hakios: cameracaptured: source attribute portType asked: position %d -> %s\n", position,
-        position == 2 ? "PortTypeFront" : "PortTypeBack");
+    say("hakios: cameracaptured: source attribute portType asked: position %d, uniqueID %s -> %s\n", position,
+        text != NULL ? text : "?", name);
     return (id)type;
 }
 
