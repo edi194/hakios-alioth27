@@ -544,10 +544,8 @@ channel_doorbell(struct alioth_mhi *host, struct alioth_mhi_channel *c)
 	sync(host, &c->ring.dma);
 	sync(host, &host->channel_contexts);
 	write_barrier();
-	if (c->burst && !c->db_mode) {
-		return;
-	}
 	wr64(host, host->channel_db + c->number * 8, c->ring.wp);
+	c->db_writes++;
 	if (c->burst) {
 		c->db_mode = false;
 	}
@@ -1185,6 +1183,20 @@ alioth_mhi_channel_done(const struct alioth_mhi *host, unsigned number)
 	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
 		if (host->open[i].open && host->open[i].number == number) {
 			return host->open[i].done;
+		}
+	}
+	return 0;
+}
+
+uint32_t
+alioth_mhi_channel_db_writes(const struct alioth_mhi *host, unsigned number)
+{
+	if (host == NULL) {
+		return 0;
+	}
+	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+		if (host->open[i].open && host->open[i].number == number) {
+			return host->open[i].db_writes;
 		}
 	}
 	return 0;

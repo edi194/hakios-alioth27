@@ -5440,10 +5440,11 @@ step_cc(void)
 				for (uint32_t k = 0; k < n && k < 16u; k++)
 					iu += (uint32_t)snprintf(ih + iu, sizeof ih - iu, "%02x", iphw_tx_buf[4 + k]);
 				ih[iu] = 0;
-				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d done %llu->%llu room %u db_mode %d ip %s", mux, n,
+				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d done %llu->%llu room %u dbw %u db_mode %d ip %s", mux, n,
 				    iphw_tx_buf[0], iphw_tx_buf[1], iphw_tx_buf[2], iphw_tx_buf[3], tx_rc,
 				    (unsigned long long)done0, (unsigned long long)alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE),
-				    alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE), alioth_mhi_channel_db_mode(&mhi, IPHW_TO_DEVICE) ? 1 : 0, ih);
+				    alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE), alioth_mhi_channel_db_writes(&mhi, IPHW_TO_DEVICE),
+				    alioth_mhi_channel_db_mode(&mhi, IPHW_TO_DEVICE) ? 1 : 0, ih);
 			}
 			if (!iphw_first_tx_ms) iphw_first_tx_ms = since_reset_ms() ? since_reset_ms() : 1u;
 		}
