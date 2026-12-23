@@ -209,6 +209,7 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
 static uint8_t bb_wds_borrowed[CBQ_MAX_CLIENTS];   // this client was answered with the mux 1 handle
 static bool bb_wds_secondary_ok;                   // wds_secondary_start_ok=1: a secondary Start gets the Internet handle
+static uint32_t bb_wds_reset_at;                    // when ABM last reset the baseband (0: never)
 static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
 static bool bb_wds_cached_handle;           // wds_cached_handle=1: answer a same mux/profile Start with the cached handle
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
@@ -2194,6 +2195,11 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       }
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
       bb_wds_last_profile[slot] = profile_id;
+      if (internet && bb_wds_reset_at && bb_now_ms() - bb_wds_reset_at < 10000u) {
+        mdm_milestone("WDS Internet start deferred %u ms after the ABM reset", bb_now_ms() - bb_wds_reset_at);
+        bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), CBP_START, 0x0fu, "WDS just after reset");
+        break;
+      }
       const bool internet_prep = internet && bb_wds_internet_force_family;
       if (internet_prep && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
         bb_wds_send_setfam(r.local_port, r.node, r.port, slot);
@@ -2909,6 +2915,7 @@ public:
       bb_act_known = 0;
       const uint32_t stopped = umi_modem_state() == 1 ? 0u : bb_reset_calls();
       for (uint32_t i = 0; i < 5u; i++) bb_wds_mux_handle[i] = 0;   // the handle belongs to the reset ABM's client
+      bb_wds_reset_at = bb_now_ms() ? bb_now_ms() : 1u;
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
         if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ubp_forget(&bb_pending, CBQ_PORT_BASE + i);
       const uint32_t freed = cbq_reset_host_clients(&bb_qmux);
@@ -3453,7 +3460,7 @@ extern "C" uint32_t umi_bb_data_take(uint8_t *mux, uint8_t *ip, uint32_t room)
       ifnet_stat_increment_out(p->ifp, 1, n, 0);
       static uint32_t tx_logged[CBP_INTERFACES];
       if (tx_logged[i]++ == 0)
-        BB_LOG("pdp: pdp_ip%u first tx %u bytes v%u\n", i, n, first >> 4);
+        BB_LOG("pdp: pdp_ip%u first tx %u bytes v%u qmap mux %u\n", i, n, first >> 4, i + 1u);
       bb_pdp_next = i + 1u;
       *mux = (uint8_t)(i + 1u);
       return n;
