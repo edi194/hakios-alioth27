@@ -558,9 +558,8 @@ channel_doorbell(struct alioth_mhi *host, struct alioth_mhi_channel *c)
 	}
 	wr64(host, host->channel_db + c->number * 8, c->ring.wp);
 	c->db_writes++;
-	if (c->burst) {
-		c->db_mode = false;
-	}
+	/* db_mode stays true: the device asked for doorbells (DB_MODE) and clearing it here
+	 * blocked every later TX until the ring filled (v125: done 0->1 once, then 1->1). */
 }
 
 int
