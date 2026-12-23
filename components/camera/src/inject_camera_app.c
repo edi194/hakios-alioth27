@@ -1114,7 +1114,8 @@ camtest_schedule(void)
 	 * the photograph then failed with -11819). The photograph finishes first (or its
 	 * callbacks are in), then the zoom, then the front camera.
 	 */
-	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
+	/* (the session says running before its configuration is live: the first photograph waits a little longer) */
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_take_photo);
 	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, camtest_zoom_one);
 	if (boot_arg("camfront=1")) {
 		say("hakios: Camera: camtest: the front camera switch is asked for (camfront=1)\n");

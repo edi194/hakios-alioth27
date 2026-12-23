@@ -1735,6 +1735,24 @@ same_shape(const struct hakios_camera_frame *f, const struct hakios_camera_frame
  * made again -- each would fail at once, at every RequestStreams -- and the graph's start is told so.
  */
 static bool kernel_fault;
+/* the kernel's sensor numbers, learned from a frame, and the last one asked for (shared by both streams) */
+static volatile uint32_t known_back = ~0u, known_front = ~0u, last_asked = ~0u;
+
+/* before the first read: ask the kernel for this camera's sensor, so it does not wait on the other one's silence */
+static void
+ask_sensor(struct stream *s, int device)
+{
+	uint32_t target = s->camera->front ? known_front : known_back;
+	struct hakios_camera_command c;
+
+	if (target == ~0u || last_asked == target) {
+		return;
+	}
+	c = (struct hakios_camera_command){ .command = HAKIOS_CAMERA_SENSOR, .a = target, .b = ~0u };
+	last_asked = target;
+	say("stream: the %s's sensor %u asked for before the frames", s->camera->name, target);
+	(void)write(device, &c, sizeof(c));
+}
 
 static void *
 worker(void *context)
@@ -1769,6 +1787,7 @@ worker(void *context)
 		return NULL;
 	}
 	say("stream: %s opened", HAKIOS_CAMERA_DEVICE);
+	ask_sensor(s, device);
 	isp_init(&isp);
 	/* (where a frame's time goes, said every 60 frames: the read, the statistics and exposure, the focus, each output) */
 	mach_timebase_info_data_t tb;
@@ -1791,12 +1810,15 @@ worker(void *context)
 				}
 				continue;
 			}
+			known_back = head.darwin_back;
+			known_front = head.darwin_front;
 			if (head.sensor != sensor_of(s->camera, &head)) {
 				/* another camera's frames (the kernel's last sensor): changed, and the next ones are this one's */
 				if (!switched) {
 					struct hakios_camera_command c = { .command = HAKIOS_CAMERA_SENSOR, .a = sensor_of(s->camera, &head), .b = ~0u };
 
 					switched = true;
+					last_asked = c.a;
 					say("the kernel's frames are camera %u's: to %u, the %s", head.sensor, c.a, s->camera->name);
 					(void)write(device, &c, sizeof(c));
 				}
