@@ -1176,6 +1176,34 @@ alioth_mhi_send(struct alioth_mhi *host, unsigned number, const void *bytes, uin
 	return 0;
 }
 
+uint64_t
+alioth_mhi_channel_done(const struct alioth_mhi *host, unsigned number)
+{
+	if (host == NULL) {
+		return 0;
+	}
+	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+		if (host->open[i].open && host->open[i].number == number) {
+			return host->open[i].done;
+		}
+	}
+	return 0;
+}
+
+bool
+alioth_mhi_channel_db_mode(const struct alioth_mhi *host, unsigned number)
+{
+	if (host == NULL) {
+		return false;
+	}
+	for (unsigned i = 0; i < ALIOTH_MHI_OPEN; i++) {
+		if (host->open[i].open && host->open[i].number == number) {
+			return host->open[i].db_mode;
+		}
+	}
+	return false;
+}
+
 uint32_t
 alioth_mhi_tx_room(const struct alioth_mhi *host, unsigned number)
 {

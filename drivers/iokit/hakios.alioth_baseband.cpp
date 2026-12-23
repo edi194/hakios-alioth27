@@ -2202,8 +2202,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       }
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
       bb_wds_last_profile[slot] = profile_id;
-      if (internet && bb_wds_reset_at && bb_now_ms() - bb_wds_reset_at < 10000u) {
-        bb_wds_not_before[slot] = bb_wds_reset_at + 10000u;
+      if (internet && bb_wds_reset_at && bb_now_ms() - bb_wds_reset_at < 15000u) {
+        bb_wds_not_before[slot] = bb_wds_reset_at + 15000u;
         if (bb_wds_start_hold(r, sdu, n)) {
           mdm_milestone("WDS Internet start parked until %u ms after the ABM reset", bb_wds_not_before[slot] - bb_wds_reset_at);
           break;

@@ -5408,35 +5408,42 @@ step_cc(void)
 				data_retry_ms = since_reset_ms() + 2000;
 			}
 		}
-		while (iphw_open && alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE) > 0) {
+		if (iphw_open && alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE) > 0) {
 			uint8_t mux = 1;
 			uint32_t n = umi_bb_data_take(&mux, iphw_tx_buf + 4, IPHW_PACKET - 4);
 
 			if (n == 0) {
-				break;
+				goto no_tx;
 			}
 			iphw_tx_buf[0] = 0;
 			iphw_tx_buf[1] = mux;
 			iphw_tx_buf[2] = (uint8_t)(n >> 8);
 			iphw_tx_buf[3] = (uint8_t)n;
+			const uint64_t done0 = alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE);
 			const int tx_rc = alioth_mhi_send(&mhi, IPHW_TO_DEVICE, iphw_tx_buf, n + 4, true, 0);
 			static uint32_t tx_said;
+			if (tx_rc == 0) {
+				// thyme sends one element and waits for its completion before the next; sending
+				// while the device is not ready is one reason it never answers.
+				for (unsigned spin = 0; spin < 200 && alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE) == done0; spin++)
+					delay(1000);
+				iphw_tx_count++;
+				cc_bb_active_ms = since_reset_ms();
+			}
 			if (tx_said++ < 8u) {
 				char ih[3 * 16 + 1];
 				uint32_t iu = 0;
 				for (uint32_t k = 0; k < n && k < 16u; k++)
 					iu += (uint32_t)snprintf(ih + iu, sizeof ih - iu, "%02x", iphw_tx_buf[4 + k]);
 				ih[iu] = 0;
-				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d ip %s", mux, n,
-				    iphw_tx_buf[0], iphw_tx_buf[1], iphw_tx_buf[2], iphw_tx_buf[3], tx_rc, ih);
+				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d done %llu db_mode %d ip %s", mux, n,
+				    iphw_tx_buf[0], iphw_tx_buf[1], iphw_tx_buf[2], iphw_tx_buf[3], tx_rc,
+				    (unsigned long long)alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE),
+				    alioth_mhi_channel_db_mode(&mhi, IPHW_TO_DEVICE) ? 1 : 0, ih);
 			}
 			if (!iphw_first_tx_ms) iphw_first_tx_ms = since_reset_ms() ? since_reset_ms() : 1u;
-			if (tx_rc != 0) {
-				break;
-			}
-			iphw_tx_count++;
-			cc_bb_active_ms = since_reset_ms();
 		}
+no_tx:
 		if (iphw_first_tx_ms && !iphw_rx_count && !iphw_no_rx_said && since_reset_ms() - iphw_first_tx_ms > 10000u) {
 			iphw_no_rx_said = true;
 			mdm_milestone("IP_HW0 10 s after the first tx: rx 0 (tx %llu)", (unsigned long long)iphw_tx_count);

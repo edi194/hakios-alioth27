@@ -119,6 +119,8 @@ void mdm_mhi_link_down(const char *what);
 /* M3 then M0 once (50 ms in M3): 0 when M3 was entered, ETIMEDOUT when refused; M0 is restored either way. */
 int alioth_mhi_m3_cycle(struct alioth_mhi *, unsigned dwell_ms);
 uint32_t alioth_mhi_tx_room(const struct alioth_mhi *, unsigned channel);
+uint64_t alioth_mhi_channel_done(const struct alioth_mhi *, unsigned channel);
+bool alioth_mhi_channel_db_mode(const struct alioth_mhi *, unsigned channel);
 int alioth_mhi_poll(struct alioth_mhi *);
 int alioth_mhi_wait_ee(struct alioth_mhi *, uint32_t ee, unsigned timeout_ms);
 /* Diagnosis at a fault: each open channel's ring and completion counts, one line each. */
