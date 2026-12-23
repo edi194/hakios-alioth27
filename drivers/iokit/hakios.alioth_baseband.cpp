@@ -209,6 +209,7 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
 static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
 static bool bb_wds_cached_handle;           // wds_cached_handle=1: answer a same mux/profile Start with the cached handle
+static bool bb_wds_secondary_ok;            // wds_secondary_start_ok=1: a secondary Start right after gets the Internet handle
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
 // client of the second line must not be forced to the first.
 static uint8_t bb_wds_bind_sub[14] = {
@@ -2097,6 +2098,20 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         mdm_milestone("WDS start req cid %u txn %u mux %u family %u profile %u port 0x%x", r.cid, cbd_rd16(sdu + 1),
                       bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile_id, r.local_port);
       const uint32_t cmux = bb_pdp_clients[slot].mux;
+      // A secondary context (WirelessModemAuthentication, mux 2) started 2 ms after the Internet
+      // one got 55 from the X55 and that error tore down the whole kDataContextBB, Activated
+      // included. Right after an Internet success, answer it with that call's handle instead.
+      if (bb_wds_secondary_ok && !internet && bb_wds_mux_handle[1] && bb_now_ms() - bb_wds_mux_handle_at[1] < 10000u) {
+        uint8_t hb[4], tlv[7];
+        cbd_wr32(hb, bb_wds_mux_handle[1]);
+        const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+        const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, cbd_rd16(sdu + 1), CBP_START, r.service, r.cid, 0,
+                                               tlv, tn, bb_out, sizeof bb_out);
+        if (m) bb_push(channel, bb_out, m);
+        mdm_milestone("WDS secondary start cid %u mux %u profile %u answered with the Internet handle 0x%x", r.cid, cmux,
+                      profile_id, bb_wds_mux_handle[1]);
+        break;
+      }
       if (bb_wds_cached_handle && cmux >= 1u && cmux <= 4u && bb_wds_mux_handle[cmux] &&
           bb_now_ms() - bb_wds_mux_handle_at[cmux] < 300000u && bb_wds_mux_profile[cmux] == profile_id) {
         uint8_t hb[4], tlv[7];
@@ -3757,6 +3772,8 @@ extern "C" void umi_bb_publish(void)
   uint32_t forcefam = 0, cachedh = 0;
   bb_wds_internet_force_family = PE_parse_boot_argn("wds_internet_force_family", &forcefam, sizeof forcefam) && forcefam != 0;
   bb_wds_cached_handle = PE_parse_boot_argn("wds_cached_handle", &cachedh, sizeof cachedh) && cachedh != 0;
+  uint32_t secondary = 0;
+  bb_wds_secondary_ok = PE_parse_boot_argn("wds_secondary_start_ok", &secondary, sizeof secondary) && secondary != 0;
   BB_LOG("Internet Start: %s; cached handle answer: %s (wds_internet_force_family, wds_cached_handle)\n",
          bb_wds_internet_force_family ? "0x4d=4 and 0x19=4" : "as the host sent it", bb_wds_cached_handle ? "on" : "off");
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
