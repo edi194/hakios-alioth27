@@ -653,6 +653,40 @@ unlock(void)
 		say("hakios: unlock: asked, answer %d\n", done);
 	}
 	if (!done) {
+		static const struct { const char *name; const char *types; } real[] = {
+			{ "_attemptUnlockWithPasscode:finishUIUnlock:", "B28@0:8@16B24" },
+			{ "_attemptUnlockWithPasscode:mesa:finishUIUnlock:completion:", "B40@0:8@16B24B28@?32" },
+			{ "_finishUIUnlockFromSource:withOptions:", "B28@0:8i16@20" },
+		};
+
+		for (unsigned i = 0; i < sizeof(real) / sizeof(real[0]); i++) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(real[i].name));
+			BOOL ok;
+
+			if (m == NULL) {
+				say("hakios: unlock: %s is not there\n", real[i].name);
+				continue;
+			}
+			if (strcmp(method_getTypeEncoding(m), real[i].types) != 0) {
+				say("hakios: unlock: %s has type %s, left alone\n", real[i].name, method_getTypeEncoding(m));
+				continue;
+			}
+			if (i == 0) {
+				ok = ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(manager, method_getName(m), NULL, YES);
+			} else if (i == 1) {
+				ok = ((BOOL (*)(id, SEL, id, BOOL, BOOL, id))objc_msgSend)(manager, method_getName(m), NULL, NO, YES, NULL);
+			} else {
+				ok = ((BOOL (*)(id, SEL, int, id))objc_msgSend)(manager, method_getName(m), UNLOCK_SOURCE_COVER_SHEET, NULL);
+			}
+			say("hakios: unlock: %s -> %d\n", real[i].name, ok);
+			if (!((BOOL (*)(id, SEL))objc_msgSend)(manager, locked)) {
+				done = YES;
+				say("hakios: unlock: unlocked by %s\n", real[i].name);
+				break;
+			}
+		}
+	}
+	if (!done) {
 		/* other doors the lock screen manager may have, tried only with the types they are known by */
 		static const struct { const char *name; const char *types; bool with_bool; } doors[] = {
 			{ "_setUILocked:", "v@:B", true },
@@ -685,10 +719,15 @@ unlock(void)
 		}
 	}
 	{
-		/* what else could be asked: the names only, this run */
+		/* what else could be asked: the names only, once */
 		static const char *const classes[] = { "SBLockScreenManager", "SBDeviceLockController", "SBLockScreenViewControllerBase",
 			"SBCoverSheetViewController" };
+		static bool listed;
 
+		if (listed) {
+			return;
+		}
+		listed = true;
 		for (unsigned i = 0; i < sizeof(classes) / sizeof(classes[0]); i++) {
 			Class c = objc_getClass(classes[i]);
 			unsigned count = 0;
@@ -720,6 +759,14 @@ unlock(void)
 			vc = ((id (*)(id, SEL))objc_msgSend)(manager, get_vc);
 		} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, answers, get_vc2)) {
 			vc = ((id (*)(id, SEL))objc_msgSend)(manager, get_vc2);
+		}
+		if (vc == nil) {
+			SEL get_cover = sel_registerName("coverSheetViewController");
+
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(manager, answers, get_cover)) {
+				vc = ((id (*)(id, SEL))objc_msgSend)(manager, get_cover);
+				say("hakios: unlock: the cover sheet view controller %s\n", vc != nil ? "found" : "nil");
+			}
 		}
 		if (vc == nil) {
 			say("hakios: unlock: no lock screen view controller to dismiss\n");
