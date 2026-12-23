@@ -207,6 +207,8 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 // The last handle a mux (1..4) won, with its profile: after an ABM reset the context comes back on a
 // NEW cid, its Start gets 205, and the call it asks for is the one this handle already names.
 static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
+static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
+static bool bb_wds_cached_handle;           // wds_cached_handle=1: answer a same mux/profile Start with the cached handle
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
 // client of the second line must not be forced to the first.
 static uint8_t bb_wds_bind_sub[14] = {
@@ -1831,8 +1833,10 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
     if (r.service == CBD_SVC_WDS && data && len >= CBQ_HDR + 4u) {
       const uint32_t ctlm = (uint32_t)(data[CBQ_HDR + 2] | data[CBQ_HDR + 3] << 8);
       static uint32_t ctl_said;
-      if ((ctlm == CBQ_CTL_GET_CLIENT_ID || ctlm == CBQ_CTL_RELEASE_CLIENT_ID) && ctl_said++ < 60u)
+      if ((ctlm == CBQ_CTL_GET_CLIENT_ID || ctlm == CBQ_CTL_RELEASE_CLIENT_ID) && ctl_said++ < 60u) {
         mdm_milestone("WDS CTL %s cid %u port 0x%x", ctlm == CBQ_CTL_GET_CLIENT_ID ? "alloc" : "free", r.cid, r.local_port);
+        BB_LOG("WDS CTL %s cid %u port 0x%x\n", ctlm == CBQ_CTL_GET_CLIENT_ID ? "alloc" : "free", r.cid, r.local_port);
+      }
     }
     ims_note_ctl(data, len, bb_out, r.len);
     bb_push(channel, bb_out, r.len);
@@ -2093,8 +2097,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
         mdm_milestone("WDS start req cid %u txn %u mux %u family %u profile %u port 0x%x", r.cid, cbd_rd16(sdu + 1),
                       bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile_id, r.local_port);
       const uint32_t cmux = bb_pdp_clients[slot].mux;
-      if (cmux >= 1u && cmux <= 4u && bb_wds_mux_handle[cmux] && bb_now_ms() - bb_wds_mux_handle_at[cmux] < 300000u &&
-          bb_wds_mux_profile[cmux] == profile_id) {
+      if (bb_wds_cached_handle && cmux >= 1u && cmux <= 4u && bb_wds_mux_handle[cmux] &&
+          bb_now_ms() - bb_wds_mux_handle_at[cmux] < 300000u && bb_wds_mux_profile[cmux] == profile_id) {
         uint8_t hb[4], tlv[7];
         cbd_wr32(hb, bb_wds_mux_handle[cmux]);
         const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
@@ -2115,10 +2119,11 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       }
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
       bb_wds_last_profile[slot] = profile_id;
-      if (internet && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
+      const bool internet_prep = internet && bb_wds_internet_force_family;
+      if (internet_prep && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
         bb_wds_send_setfam(r.local_port, r.node, r.port, slot);
       const uint32_t held_before = bb_wds_held_count;
-      if (internet && !bb_wds_4d_ok[slot] && !bb_wds_4d_said[slot] && bb_wds_start_hold(r, sdu, n)) {
+      if (internet_prep && !bb_wds_4d_ok[slot] && !bb_wds_4d_said[slot] && bb_wds_start_hold(r, sdu, n)) {
         if (bb_wds_held_count > held_before)
           bb_wds_held[(bb_wds_held_head + bb_wds_held_count - 1u) % BB_WDS_HELD].rewrite_19 = 1;
         static uint32_t held_said;
@@ -2131,7 +2136,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       // answered here the X55 does not have iOS's profile, and a start naming it fails CALL_FAILED.
       if (bb_wds_last_result == 0x40u && bb_now_ms() - bb_wds_last_start_ms < 2000u) {
         // backoff: the same Start every 60 ms after 0x40 only floods the ring
-      } else if (internet && bb_wds_4d_ok[slot] && (bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
+      } else if (internet_prep && bb_wds_4d_ok[slot] && (bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
            bb_wds_start_insert || bb_wds_start_apn[0] || bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
         const uint32_t end = 7u + cbd_rd16(sdu + 5);
         const bool keep_all = internet;   // Internet keeps 31/35/3e, only 0x19 is ensured
@@ -3743,6 +3748,11 @@ extern "C" void umi_bb_publish(void)
   (void)PE_parse_boot_argn("wds_setfam_value", &bb_wds_setfam_value, sizeof bb_wds_setfam_value);
   (void)PE_parse_boot_argn("wds_setfam_force", &bb_wds_setfam_force, sizeof bb_wds_setfam_force);
   (void)PE_parse_boot_argn("wds_force_after_ms", &bb_wds_force_after, sizeof bb_wds_force_after);
+  uint32_t forcefam = 0, cachedh = 0;
+  bb_wds_internet_force_family = PE_parse_boot_argn("wds_internet_force_family", &forcefam, sizeof forcefam) && forcefam != 0;
+  bb_wds_cached_handle = PE_parse_boot_argn("wds_cached_handle", &cachedh, sizeof cachedh) && cachedh != 0;
+  BB_LOG("Internet Start: %s; cached handle answer: %s (wds_internet_force_family, wds_cached_handle)\n",
+         bb_wds_internet_force_family ? "0x4d=4 and 0x19=4" : "as the host sent it", bb_wds_cached_handle ? "on" : "off");
   if (bb_wds_apn_local) BB_LOG("wds_apn_local=1: iOS's attach-APN push (WDS 0x28, profile 255) is answered here, not sent\n");
   int wdsserial = 1;
   bb_wds_serial = !PE_parse_boot_argn("wds_serial", &wdsserial, sizeof wdsserial) || wdsserial != 0;
