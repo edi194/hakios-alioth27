@@ -5430,12 +5430,8 @@ step_cc(void)
 			if (tx_rc == 0) {
 				// thyme sends one element and waits for its completion before the next; sending
 				// while the device is not ready is one reason it never answers.
-				for (unsigned spin = 0; spin < 200 && alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE) == done0; spin++) {
-					(void)alioth_mhi_poll(&mhi);
-					if (alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE) != done0)
-						break;
+				for (unsigned spin = 0; spin < 200 && alioth_mhi_channel_done(&mhi, IPHW_TO_DEVICE) == done0; spin++)
 					delay(1000);
-				}
 				iphw_tx_count++;
 				cc_bb_active_ms = since_reset_ms();
 			}
