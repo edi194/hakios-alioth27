@@ -435,14 +435,17 @@ did_update(id self, SEL sel, unsigned slot, id image_queue, double rotation, lay
 		Class cls = object_getClass(self);
 		Method m = class_getInstanceMethod(cls, sel_registerName("_previewMonitorDidDisplayFirstPreviewFrame"));
 
-		monitor_layer = self;
-		if (m != NULL && types_are(m, "v@:")) {
+		say("hakios: Camera: preview monitor method %s\n", m != NULL ? method_getTypeEncoding(m) : "none");
+		if (m != NULL) {
 			((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
+			monitor_layer = self;
 			say("hakios: Camera: the preview monitor told of the first displayed frame\n");
 		} else {
 			m = class_getInstanceMethod(cls, sel_registerName("_cancelPreviewMonitorTimeoutTimer"));
-			if (m != NULL && types_are(m, "v@:")) {
+			say("hakios: Camera: preview monitor cancel method %s\n", m != NULL ? method_getTypeEncoding(m) : "none");
+			if (m != NULL) {
 				((void (*)(id, SEL))objc_msgSend)(self, method_getName(m));
+				monitor_layer = self;
 				say("hakios: Camera: the preview monitor's timeout timer cancelled\n");
 			}
 		}
