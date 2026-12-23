@@ -231,7 +231,7 @@ static uint16_t bb_wds_start_txn;
 // A new Start waits while the Stop of that client has no answer: sent anyway, it is what the X55 was seen
 // hanging on (its WDS then stops answering every client until it resets).
 static bool bb_wds_start_blocked;
-static void bb_wds_family_retry(uint32_t slot);
+static void bb_wds_note_failure(uint32_t slot);
 static uint32_t bb_wds_start_blocked_at;
 // The next Start of a client is held this long after its Stop answered: the client's own call state may
 // need the time, and a Start 63 ms after the Stop answer was the one the X55 never answered.
@@ -982,7 +982,7 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
     } else if (rv && rl == 2u) {
       bb_wds_last_vcode = (int16_t)cbd_rd16(rv);
     }
-    if (bb_wds_last_result) bb_wds_family_retry(slot);
+    if (bb_wds_last_result) bb_wds_note_failure(slot);
   }
   if (sdu[0] == 2 && cbd_error(sdu, n) && cbp_mux_ok(c.mux))
     mdm_milestone("WDS 0x%x failed 0x%x, mux %u family %u active %u, prepared %u bind_err %d setfam_err %d; starts %u last %u vb %u/%d",
@@ -1415,9 +1415,11 @@ static uint8_t bb_wds_2d_cache[CBQ_MAX_CLIENTS][160];   // the X55's 0x2d TLVs, 
 static uint16_t bb_wds_2d_cache_len[CBQ_MAX_CLIENTS];
 static uint32_t bb_wds_start_sent_at[CBQ_MAX_CLIENTS];   // last Start sent for this client (retry backoff)
 static uint8_t bb_wds_4d_tries[CBQ_MAX_CLIENTS];         // Set IP Family 4 sent at Starts, capped
+static uint32_t bb_wds_pace_ms[CBQ_MAX_CLIENTS];         // delay before the next Start (0: 500 ms)
 static bool bb_wds_pacing(uint32_t slot)
 {
-  return slot < CBQ_MAX_CLIENTS && bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] < 500u;
+  return slot < CBQ_MAX_CLIENTS && bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] <
+         (bb_wds_pace_ms[slot] ? bb_wds_pace_ms[slot] : 500u);
 }
 static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
 static uint16_t bb_wds_2d_txn[CBQ_MAX_CLIENTS];           // the bridge's own Get Current Settings
@@ -1482,11 +1484,14 @@ bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n)
 }
 
 static void
-bb_wds_family_retry(uint32_t slot)
+bb_wds_note_failure(uint32_t slot)
 {
   if (slot >= CBQ_MAX_CLIENTS) return;
-  bb_wds_4d_ok[slot] = 0;      // the next Internet Start sends Set IP Family 4 and holds for it
-  bb_wds_4d_tries[slot] = 0;
+  const uint32_t vc = bb_wds_last_vcode;
+  // 205 close in progress, 236 already present, 55 same PDN, 209/210/211 throttled: the X55 needs
+  // time to finish the close, and another 0x4d + Start 0.6 s later only gets 205 again.
+  bb_wds_pace_ms[slot] = (vc == 205u || vc == 236u || vc == 55u || vc == 209u || vc == 210u || vc == 211u) ? 3000u : 1000u;
+  mdm_milestone("WDS next start in %u ms (last vb %u/%d)", bb_wds_pace_ms[slot], bb_wds_last_vtype, bb_wds_last_vcode);
 }
 
 /* After the first Start answer: Bind Subscription 1 once (the SIM1 line), then survey. Sent here
@@ -1588,6 +1593,7 @@ bb_pdp_start_success(uint32_t slot, uint32_t cid, uint32_t handle)
   if (slot >= CBQ_MAX_CLIENTS || !handle || handle == 0xffffffffu) return;
   struct cbp_client &c = bb_pdp_clients[slot];
   const uint32_t was = c.active;
+  bb_wds_pace_ms[slot] = 0;
   c.active = 1;
   c.handle = handle;
   c.start_pending = 0;
@@ -1804,6 +1810,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_a2_txn[ws] = bb_wds_4d_txn[ws] = bb_wds_af_txn[ws] = 0;
       bb_wds_a2_ok[ws] = bb_wds_4d_ok[ws] = bb_wds_af_stage[ws] = bb_wds_survey_sent[ws] = 0;
       bb_wds_4d_tries[ws] = 0;
+      bb_wds_pace_ms[ws] = 0;
       bb_wds_last_profile[ws] = 0;
       bb_wds_2d_txn[ws] = 0; bb_wds_2d_at[ws] = 0; bb_wds_2d_said[ws] = 0;
       bb_wds_survey_at[ws] = 0; bb_wds_survey_seen[ws] = bb_wds_survey_stale[ws] = 0;
