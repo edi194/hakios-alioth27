@@ -2105,6 +2105,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       } else if (internet && bb_wds_4d_ok[slot] && (bb_wds_start_profile || bb_wds_start_family || bb_wds_start_strip || bb_wds_start_insert_family ||
            bb_wds_start_insert || bb_wds_start_apn[0] || bb_wds_start_minimal) && n <= sizeof bb_wds_start_req) {
         const uint32_t end = 7u + cbd_rd16(sdu + 5);
+        const bool keep_all = internet;   // Internet keeps 31/35/3e, only 0x19 is ensured
         uint32_t w = 7;
         bool family_seen = false, kept31 = false, kept19 = false, kept14 = false;
 
@@ -2117,11 +2118,12 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 
           if (at + 3u + l > end) break;
           if (ty == 0x19u && l == 1u) family_seen = true;
-          if (!(bb_wds_start_strip && ty == 0x31u) && !(bb_wds_start_minimal && ty != 0x19u) &&
+          if (!(bb_wds_start_strip && ty == 0x31u) && !(bb_wds_start_minimal && !keep_all && ty != 0x19u) &&
               w + 3u + l <= sizeof bb_wds_start_req) {
             memcpy(bb_wds_start_req + w, sdu + at, 3u + l);
             if (ty == 0x31u && l == 1u && bb_wds_start_profile) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_profile;
-            if (ty == 0x19u && l == 1u && bb_wds_start_family) bb_wds_start_req[w + 3] = (uint8_t)bb_wds_start_family;
+            if (ty == 0x19u && l == 1u && (bb_wds_start_family || internet))
+              bb_wds_start_req[w + 3] = (uint8_t)(bb_wds_start_family ? bb_wds_start_family : bb_wds_setfam_value);
             kept31 |= ty == 0x31u;
             kept19 |= ty == 0x19u;
             kept14 |= ty == 0x14u;
