@@ -3208,6 +3208,10 @@ static errno_t bb_pdp_enqueue(ifnet_t ifp, mbuf_t m)
   const uint32_t bit = cbp_family_bit(first >> 4);
   IOLockLock(bb_pdp_lock);
   if (!bit || !(p->families & bit) || p->blocked) {
+    static uint32_t drop_said[CBP_INTERFACES];
+    const uint32_t u = ifnet_unit(ifp);
+    if (u < CBP_INTERFACES && drop_said[u]++ < 4u)
+      BB_LOG("pdp: pdp_ip%u enqueue dropped: family bit %u families %u blocked %u\n", u, bit, p->families, p->blocked);
     p->dropped++;
     IOLockUnlock(bb_pdp_lock);
     mbuf_freem(m);
@@ -3446,6 +3450,7 @@ static void bb_pdp_update(void)
     if (!p->ifp) continue;
     IOLockLock(bb_pdp_lock);
     active[i] |= p->owned_families;
+    if (p->owned_families) p->blocked = 0;
     const bool changed = p->families != active[i];
     if ((p->families & ~active[i]) || p->blocked) ifnet_purge(p->ifp);
     if (!(active[i] & cbp_family_bit(6))) { p->dad_count = 0; p->dad_last_ms = 0; }
