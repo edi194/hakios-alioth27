@@ -3443,14 +3443,16 @@ static id
 attributes_port_type(id self, SEL selector)
 {
     int position = original_position != NULL ? original_position(self, sel_registerName("position")) : 0;
+    int device_type = original_device_type != NULL ? original_device_type(self, sel_registerName("deviceType")) : 0;
     id uid = attribute_of(self, "uniqueID");
     const char *text = uid != NULL ? object_text(uid) : NULL;
-    bool ultra = text != NULL && strstr(text, ":2") != NULL;
+    /* 7 is SuperWide in CMCapture's device types (BWStringFromCaptureDeviceType) */
+    bool ultra = (text != NULL && strstr(text, ":2") != NULL) || device_type == 7;
     CFStringRef type = position == 2 ? CFSTR("PortTypeFront") : ultra ? CFSTR("PortTypeBackSuperWide") : CFSTR("PortTypeBack");
     const char *name = position == 2 ? "PortTypeFront" : ultra ? "PortTypeBackSuperWide" : "PortTypeBack";
 
-    say("hakios: cameracaptured: source attribute portType asked: position %d, uniqueID %s -> %s\n", position,
-        text != NULL ? text : "?", name);
+    say("hakios: cameracaptured: source attribute portType asked: position %d, deviceType %d, uniqueID %s -> %s\n", position,
+        device_type, text != NULL ? text : "?", name);
     return (id)type;
 }
 

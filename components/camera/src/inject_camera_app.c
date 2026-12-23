@@ -1086,6 +1086,9 @@ camtest_switch_device(long wanted, bool quiet)
 	for (long i = 0; i < count && chosen == nil; i++) {
 		id device = ((id (*)(id, SEL, long))objc_msgSend)(devices, sel_registerName("objectAtIndex:"), i);
 
+		say("hakios: Camera: camtest: device %ld %s, type %s, position %ld\n", i, desc_of(device),
+		    desc_of(((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("deviceType"))),
+		    (long)((long (*)(id, SEL))objc_msgSend)(device, sel_registerName("position")));
 		if (wanted == 3) {
 			/* the ultra-wide is the back camera's second video device (uniqueID …:2) */
 			id uid = ((id (*)(id, SEL))objc_msgSend)(device, sel_registerName("uniqueID"));
@@ -1117,6 +1120,20 @@ camtest_switch_device(long wanted, bool quiet)
 					say("hakios: Camera: camtest: the ultra device from %s's constituents\n", desc_of(device));
 				}
 			}
+		}
+	}
+	if (chosen == nil && wanted == 3) {
+		Class cls = objc_getClass("AVCaptureDevice");
+		SEL by_type = sel_registerName("defaultDeviceWithDeviceType:mediaType:position:");
+
+		if (cls != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)cls, sel_registerName("respondsToSelector:"), by_type)) {
+			id type = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
+			    sel_registerName("stringWithUTF8String:"), "AVCaptureDeviceTypeBuiltInUltraWideCamera");
+			id media = ((id (*)(Class, SEL, const char *))objc_msgSend)(objc_getClass("NSString"),
+			    sel_registerName("stringWithUTF8String:"), "vide");
+
+			chosen = ((id (*)(Class, SEL, id, id, long))objc_msgSend)(cls, by_type, type, media, 1);
+			say("hakios: Camera: camtest: the ultra device by defaultDeviceWithDeviceType %s\n", desc_of(chosen));
 		}
 	}
 	say("hakios: Camera: camtest: the %s device %s\n", label, desc_of(chosen));
