@@ -450,7 +450,7 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 			return EINVAL;
 		}
 		c = context_of(&host->channel_contexts, known[i].number);
-		c[0] = known[i].number >= 100 ? CHANNEL_BURST_ON : CHANNEL_BURST_OFF; /* disabled */
+		c[0] = known[i].number == 100 ? CHANNEL_BURST_ON : CHANNEL_BURST_OFF; /* disabled; 101 keeps doorbells */
 		c[1] = known[i].direction;
 		c[2] = known[i].event_ring;
 	}
@@ -550,6 +550,12 @@ channel_doorbell(struct alioth_mhi *host, struct alioth_mhi_channel *c)
 	sync(host, &c->ring.dma);
 	sync(host, &host->channel_contexts);
 	write_barrier();
+	/* In burst mode the device reads the ring itself (context word 9 was just given to it);
+	 * a doorbell written before it asks (DB_MODE) is what stopped every TX completion after
+	 * the first one (v101 had this guard and completed). */
+	if (c->burst && !c->db_mode) {
+		return;
+	}
 	wr64(host, host->channel_db + c->number * 8, c->ring.wp);
 	c->db_writes++;
 	if (c->burst) {
@@ -986,7 +992,7 @@ alioth_mhi_open(struct alioth_mhi *host, unsigned number, unsigned direction, un
 	c->slot = slot;
 	c->receive = receive;
 	c->receive_context = receive_context;
-	c->burst = false;            /* v114: no burst on IP_HW0 TX either; the doorbell is written every TX */
+	c->burst = number == 100;    /* stock kona: db-mode-switch on TX 100 only; RX 101 keeps doorbells */
 	c->db_mode = true;
 	context = context_of(&host->channel_contexts, number);
 	for (unsigned i = 0; i < CONTEXT_WORDS; i++) {
