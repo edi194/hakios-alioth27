@@ -521,7 +521,7 @@ static const struct camera {
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 2268 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514, 1.0 },
 	/* the ultra-wide: the kernel's sensor 2, one 4:3 mode (IMX355 3280x2464), the plist's 0.5x */
-	{ false, "Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", 2.2, 2.2, 1.0, 120.0,
+	{ false, "Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:5", 2.2, 2.2, 1.0, 120.0,
 	  { { 3280, 2464, 30, true, 0, 0, 3280, 2464 } }, 0, 1.0, 2 },
 #else
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.0, 1.8, 1.22, 65.0,

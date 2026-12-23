@@ -1153,6 +1153,20 @@ camtest_switch_device(long wanted, bool quiet)
 		((void (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("removeInput:"),
 		    ((id (*)(id, SEL, long))objc_msgSend)(inputs, sel_registerName("objectAtIndex:"), i));
 	}
+	{
+		id preset = ((id (*)(id, SEL))objc_msgSend)(camtest_session, sel_registerName("sessionPreset"));
+		BOOL supports = ((BOOL (*)(id, SEL, id))objc_msgSend)(chosen, sel_registerName("supportsAVCaptureSessionPreset:"), preset);
+
+		say("hakios: Camera: camtest: the %s device supports %s: %d\n", label, desc_of(preset), (int)supports);
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(camtest_session, sel_registerName("respondsToSelector:"),
+		    sel_registerName("_canAddInput:failureReason:"))) {
+			id reason = nil;
+			BOOL can = ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(camtest_session,
+			    sel_registerName("_canAddInput:failureReason:"), new_input, &reason);
+
+			say("hakios: Camera: camtest: _canAddInput: %d, reason %s\n", (int)can, desc_of(reason));
+		}
+	}
 	if (((BOOL (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("canAddInput:"), new_input)) {
 		((void (*)(id, SEL, id))objc_msgSend)(camtest_session, sel_registerName("addInput:"), new_input);
 		camtest_device = chosen;
