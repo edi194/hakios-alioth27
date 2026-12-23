@@ -88,6 +88,14 @@ tags yet, so the current work is one section.
 
 ### On the phone
 
+- **Camera.app takes photographs on alioth** (cam=5): the capture device and streams are ours
+  (components/camera), the preview shows, and a photograph comes out as a JPEG on the back and on
+  the front camera (2.3-4.8 MB, the delegate's error nil). The graph's start group is left by the
+  sink notifications, the output handler is kept as a block, and the lock screen is unlocked
+  through SBLockScreenManager's _finishUIUnlockFromSource:withOptions: (the public
+  unlockUIFromSource:withOptions: answers 0). A Camera test (camtest=1) takes back -> front ->
+  back photographs, one step at a time, beginning only when the session is live. The ultra-wide
+  (IMX355) and macro (S5K5E9) sensors are not wired yet. Seen on alioth; not on another phone.
 - **Bluetooth for Darwin** (`bt=2`, defconfig `phone_bt`): after the controller has answered, the kernel makes what
   Darwin 27's bluetoothd opens -- the IORegistry service `bluetooth` with the loader's address, `/dev/btwake` and its
   fellows, a Skywalk channel and the kernel control `com.apple.uart.sk.bluetooth` -- and carries whole H4 packets
