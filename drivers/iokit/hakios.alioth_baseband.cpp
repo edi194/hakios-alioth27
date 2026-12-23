@@ -210,6 +210,7 @@ static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profil
 static uint8_t bb_wds_borrowed[CBQ_MAX_CLIENTS];   // this client was answered with the mux 1 handle
 static bool bb_wds_secondary_ok;                   // wds_secondary_start_ok=1: a secondary Start gets the Internet handle
 static uint32_t bb_wds_reset_at;                    // when ABM last reset the baseband (0: never)
+static uint32_t bb_wds_not_before[CBQ_MAX_CLIENTS]; // a Start held until this time (after a reset)
 static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
 static bool bb_wds_cached_handle;           // wds_cached_handle=1: answer a same mux/profile Start with the cached handle
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
@@ -822,6 +823,7 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
 static bool bb_wds_start_go;   // a start finished: send the next held one from umi_bb_poll
 static uint32_t bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n);   // defined with the WDS helpers
 static bool bb_wds_pacing(uint32_t slot);                                 // defined with the WDS helpers
+static bool bb_wds_gate_wait(uint32_t slot);                              // defined with the WDS helpers
 static bool bb_wds_4d_confirmed(uint32_t slot);                          // defined with the WDS helpers
 static void
 bb_wds_start_dispatch(void)
@@ -835,8 +837,8 @@ bb_wds_start_dispatch(void)
   while (!bb_wds_start_busy && bb_wds_held_count) {
     struct bb_wds_held_entry &q = bb_wds_held[bb_wds_held_head % BB_WDS_HELD];
     const uint32_t slot = q.local_port - CBQ_PORT_BASE;
-    if (q.used && bb_wds_pacing(slot))
-      break;   // 500 ms since the last Start of this client: the next poll sends it
+    if (q.used && bb_wds_gate_wait(slot))
+      break;   // pacing or the post-reset wait: the next poll sends it
     struct cbq_result r;
     bb_wds_held_head = (bb_wds_held_head + 1u) % BB_WDS_HELD;
     bb_wds_held_count--;
@@ -1451,6 +1453,10 @@ static bool bb_wds_pacing(uint32_t slot)
   return slot < CBQ_MAX_CLIENTS && bb_wds_start_sent_at[slot] && bb_now_ms() - bb_wds_start_sent_at[slot] <
          (bb_wds_pace_ms[slot] ? bb_wds_pace_ms[slot] : 500u);
 }
+static bool bb_wds_gate_wait(uint32_t slot)
+{
+  return bb_wds_pacing(slot) || (slot < CBQ_MAX_CLIENTS && bb_wds_not_before[slot] && bb_now_ms() < bb_wds_not_before[slot]);
+}
 static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
 static uint16_t bb_wds_2d_txn[CBQ_MAX_CLIENTS];           // the bridge's own Get Current Settings
 static uint32_t bb_wds_2d_at[CBQ_MAX_CLIENTS];
@@ -1873,6 +1879,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_4d_tries[ws] = 0;
       bb_wds_pace_ms[ws] = 0;
       bb_wds_last_profile[ws] = 0;
+      bb_wds_not_before[ws] = 0;
       bb_wds_2d_txn[ws] = 0; bb_wds_2d_at[ws] = 0; bb_wds_2d_said[ws] = 0;
       bb_wds_survey_at[ws] = 0; bb_wds_survey_seen[ws] = bb_wds_survey_stale[ws] = 0;
       for (uint32_t k = 0; k < 2; k++) bb_wds_survey_txn[ws][k] = 0;
@@ -2196,9 +2203,11 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
       bb_wds_last_profile[slot] = profile_id;
       if (internet && bb_wds_reset_at && bb_now_ms() - bb_wds_reset_at < 10000u) {
-        mdm_milestone("WDS Internet start deferred %u ms after the ABM reset", bb_now_ms() - bb_wds_reset_at);
-        bb_answer_error(r.channel, r.service, r.cid, cbd_rd16(sdu + 1), CBP_START, 0x0fu, "WDS just after reset");
-        break;
+        bb_wds_not_before[slot] = bb_wds_reset_at + 10000u;
+        if (bb_wds_start_hold(r, sdu, n)) {
+          mdm_milestone("WDS Internet start parked until %u ms after the ABM reset", bb_wds_not_before[slot] - bb_wds_reset_at);
+          break;
+        }
       }
       const bool internet_prep = internet && bb_wds_internet_force_family;
       if (internet_prep && !bb_wds_4d_ok[slot] && bb_wds_4d_tries[slot] < 3u)
@@ -4351,6 +4360,23 @@ extern "C" unsigned umi_bb_poll(umi_bb_send_t send, umi_bb_release_t release)
     if (install4 && unit4 < CBP_INTERFACES && bb_pdp_ifaces[unit4].ifp) {
       ifnet_t ifp = bb_pdp_ifaces[unit4].ifp;
       ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+      ifaddr_t *old = nullptr;
+      if (!ifnet_get_address_list_family(ifp, &old, AF_INET) && old) {
+        for (uint32_t k = 0; old[k]; k++) {
+          struct sockaddr_in sa = {};
+          if (ifaddr_address(old[k], reinterpret_cast<struct sockaddr *>(&sa), sizeof sa) || sa.sin_family != AF_INET) continue;
+          const uint8_t *b = reinterpret_cast<const uint8_t *>(&sa.sin_addr);
+          if (memcmp(b, v4, 4u) == 0) continue;
+          struct ifaliasreq del = {};
+          snprintf(del.ifra_name, sizeof del.ifra_name, "pdp_ip%u", unit4);
+          struct sockaddr_in *da = reinterpret_cast<struct sockaddr_in *>(&del.ifra_addr);
+          da->sin_len = sizeof *da; da->sin_family = AF_INET; memcpy(&da->sin_addr, b, 4);
+          const errno_t derr = in_control(nullptr, SIOCDIFADDR, reinterpret_cast<caddr_t>(&del),
+                                         reinterpret_cast<struct ifnet *>(ifp), kernproc);
+          mdm_milestone("pdp_ip%u removed stale IPv4 %u.%u.%u.%u errno %d", unit4, b[0], b[1], b[2], b[3], derr);
+        }
+        ifnet_free_address_list(old);
+      }
       const errno_t error = bb_pdp_ifaddr_add_v4(ifp, v4, mask, gw);
       mdm_milestone("pdp IPv4 install pdp_ip%u %u.%u.%u.%u errno %d flags 0x%x", unit4, v4[0], v4[1], v4[2], v4[3], error,
                     ifnet_flags(ifp));
