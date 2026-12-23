@@ -209,6 +209,7 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
 static uint8_t bb_wds_borrowed[CBQ_MAX_CLIENTS];   // this client was answered with the mux 1 handle
 static bool bb_wds_secondary_ok;                   // wds_secondary_start_ok=1: a secondary Start gets the Internet handle
+static uint32_t bb_wds_start_profile;               // wds_start_profile=N: Start Network's profile index rewritten to N
 static uint32_t bb_wds_reset_at;                    // when ABM last reset the baseband (0: never)
 static uint32_t bb_wds_not_before[CBQ_MAX_CLIENTS]; // a Start held until this time (after a reset)
 static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
@@ -879,8 +880,14 @@ bb_wds_start_dispatch(void)
     q.used = 0;
     if (said++ < 16)
       BB_LOG("WDS start gate: sending the held start cid %u txn %u (%u still waiting)\n", q.cid, q.txn, bb_wds_held_count);
-    if (q.rewrite_19 && bb_wds_4d_confirmed(slot))
+    if (q.rewrite_19 && bb_wds_4d_confirmed(slot)) {
       q.len = bb_wds_start_internet_rewrite(q.sdu, q.len);
+      char gh[3 * 16 + 1];
+      uint32_t gu = 0;
+      for (uint32_t k = 7u; k < q.len && k < 23u; k++) gu += (uint32_t)snprintf(gh + gu, sizeof gh - gu, "%02x", q.sdu[k]);
+      gh[gu] = 0;
+      mdm_milestone("WDS gate start cid %u rewritten to %u bytes tlvs %s", q.cid, q.len - 7u, gh);
+    }
     if (!bb_forward(r, q.sdu, q.len))
       bb_wds_start_busy = false;
   }
@@ -1426,7 +1433,6 @@ static void bb_wds_ind_log(uint32_t cid, uint32_t port, const uint8_t *sdu, uint
 // baseband every ~12 s ("settings push failed!", "Failure to Push"). With the switch on it is answered "success" here
 // and not sent: the loop ends; the modem's own attach profile stays as it was (a hand-edited APN does not reach it).
 static bool bb_wds_apn_local;
-static uint32_t bb_wds_start_profile;   // wds_start_profile=N: Start Network's profile index rewritten to N
 static uint32_t bb_wds_start_family;    // wds_start_family=N: Start Network's IP family (TLV 0x19) rewritten
 static bool bb_wds_start_strip;         // wds_start_strip=1: Start Network without TLV 0x31 (default profile)
 /* WDS Bind Mux Data Port (0x00a2) + Set IP Family (0x004d) on a client before its Start, the OnePlus
@@ -1512,10 +1518,33 @@ bb_wds_send_setfam(uint32_t local_port, uint32_t node, uint32_t port, uint32_t s
 static uint32_t
 bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n)
 {
-  if (n < 7u || n > BB_WDS_HELD_BYTES - 4u) return n;
+  if (n < 7u || n > BB_WDS_HELD_BYTES - 16u) return n;
+  uint8_t out[BB_WDS_HELD_BYTES];
+  const uint32_t end = 7u + cbd_rd16(sdu + 5);
   uint32_t w = 7;
-  sdu[w++] = 0x19; sdu[w++] = 1; sdu[w++] = 0; sdu[w++] = (uint8_t)bb_wds_setfam_value;
-  sdu[5] = (uint8_t)(w - 7u); sdu[6] = 0;
+  bool saw19 = false;
+  for (uint32_t k = 0; k < 7u; k++) out[k] = sdu[k];
+  for (uint32_t at = 7u; at + 3u <= end;) {
+    const uint32_t l = cbd_rd16(sdu + at + 1);
+    if (at + 3u + l > end) break;
+    const uint8_t ty = sdu[at];
+    if (ty == 0x19u && l == 1u) {
+      saw19 = true;
+      out[w] = 0x19u; out[w + 1] = 1u; out[w + 2] = 0u; out[w + 3] = (uint8_t)bb_wds_setfam_value;
+      w += 4u;
+    } else if (w + 3u + l <= sizeof out) {
+      memcpy(out + w, sdu + at, 3u + l);
+      if (ty == 0x31u && l == 1u && bb_wds_start_profile) out[w + 3] = (uint8_t)bb_wds_start_profile;
+      w += 3u + l;
+    }
+    at += 3u + l;
+  }
+  if (!saw19 && w + 4u <= sizeof out) {
+    out[w] = 0x19u; out[w + 1] = 1u; out[w + 2] = 0u; out[w + 3] = (uint8_t)bb_wds_setfam_value;
+    w += 4u;
+  }
+  out[5] = (uint8_t)(w - 7u); out[6] = (uint8_t)((w - 7u) >> 8);
+  memcpy(sdu, out, w);
   return w;
 }
 
@@ -2202,8 +2231,8 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       }
       bb_wds_start_sent_at[slot] = bb_now_ms() ? bb_now_ms() : 1u;
       bb_wds_last_profile[slot] = profile_id;
-      if (internet && bb_wds_reset_at && bb_now_ms() - bb_wds_reset_at < 15000u) {
-        bb_wds_not_before[slot] = bb_wds_reset_at + 15000u;
+      if (internet && bb_wds_reset_at && bb_now_ms() - bb_wds_reset_at < 20000u) {
+        bb_wds_not_before[slot] = bb_wds_reset_at + 20000u;
         if (bb_wds_start_hold(r, sdu, n)) {
           mdm_milestone("WDS Internet start parked until %u ms after the ABM reset", bb_wds_not_before[slot] - bb_wds_reset_at);
           break;
