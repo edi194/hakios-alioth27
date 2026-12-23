@@ -450,7 +450,7 @@ alioth_mhi_ready(struct alioth_mhi *host, const struct alioth_mhi_known *known, 
 			return EINVAL;
 		}
 		c = context_of(&host->channel_contexts, known[i].number);
-		c[0] = known[i].number == 100 ? CHANNEL_BURST_ON : CHANNEL_BURST_OFF; /* disabled; 101 keeps doorbells */
+		c[0] = known[i].number >= 100 ? CHANNEL_BURST_ON : CHANNEL_BURST_OFF; /* v101: both IP_HW0 channels burst at M0 */
 		c[1] = known[i].direction;
 		c[2] = known[i].event_ring;
 	}

@@ -2172,6 +2172,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
           bb_wda_ul[slot] = ul; bb_wda_dl[slot] = dl;
           BB_LOG("data format for the X55: link %d uplink %d downlink %d -> %d/%d (basic QMAP, alioth MHI framing), ABM's answer echoes %d/%d\n",
                  (int)llp, (int)ul, (int)dl, CBD_DAP_QMAP, CBD_DAP_QMAP, (int)ul, (int)dl);
+          mdm_milestone("WDA ABM asked %u/%u, X55 told %u/%u", ul, dl, CBD_DAP_QMAP, CBD_DAP_QMAP);
         }
       }
     }
@@ -4322,6 +4323,14 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
         const uint32_t rerr = cbd_error(sdu, size);
         // Always in the milestone ring: the trace ring can lose the one line that matters.
         mdm_milestone("WDS 0x20 rsp txn %u err 0x%x handle 0x%x len %u port 0x%x", cbd_rd16(sdu + 1), rerr, handle, size, dst_port);
+        {
+          char rhx[3 * 24 + 1];
+          uint32_t rhu = 0;
+          for (uint32_t hi = 0; hi < size && hi < 24u; hi++)
+            rhu += (uint32_t)snprintf(rhx + rhu, sizeof rhx - rhu, "%02x", sdu[hi]);
+          rhx[rhu] = 0;
+          mdm_milestone("WDS 0x20 rsp hex %s", rhx);
+        }
         if (rerr && sslot < CBQ_MAX_CLIENTS && bb_wds_internet[sslot] && bb_wds_retry_count[sslot] < 60u &&
             bb_wds_retry_len[sslot] && bb_wds_retry_txn[sslot] == cbd_rd16(sdu + 1) &&
             ubp_add(&bb_pending, dst_port, dst_port, r.channel, r.cid, CBD_SVC_WDS, cbd_rd16(sdu + 1), cbd_rd16(sdu + 1),
