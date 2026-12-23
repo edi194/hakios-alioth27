@@ -210,6 +210,8 @@ static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profil
 static uint8_t bb_wds_borrowed[CBQ_MAX_CLIENTS];   // this client was answered with the mux 1 handle
 static bool bb_wds_secondary_ok;                   // wds_secondary_start_ok=1: a secondary Start gets the Internet handle
 static uint32_t bb_wds_start_profile;               // wds_start_profile=N: Start Network's profile index rewritten to N
+static bool bb_wds_bind_before;                     // wds_bind_before_start=1: 0xa2/0xaf/0xb0 before the Start
+static uint16_t bb_wds_b0_txn[CBQ_MAX_CLIENTS];
 static uint32_t bb_wds_reset_at;                    // when ABM last reset the baseband (0: never)
 static uint32_t bb_wds_not_before[CBQ_MAX_CLIENTS]; // a Start held until this time (after a reset)
 static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
@@ -823,6 +825,7 @@ static bool bb_forward(const struct cbq_result &r, const uint8_t *sdu, uint32_t 
 // clients wait, in order, until the one in flight is answered (or its port's Stop is), or BB_WDS_START_MS pass.
 static bool bb_wds_start_go;   // a start finished: send the next held one from umi_bb_poll
 static uint32_t bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n);   // defined with the WDS helpers
+static void bb_wds_bind_now(uint32_t local_port, uint32_t node, uint32_t port, uint32_t slot);   // defined with the WDS helpers
 static bool bb_wds_pacing(uint32_t slot);                                 // defined with the WDS helpers
 static bool bb_wds_gate_wait(uint32_t slot);                              // defined with the WDS helpers
 static bool bb_wds_4d_confirmed(uint32_t slot);                          // defined with the WDS helpers
@@ -888,6 +891,7 @@ bb_wds_start_dispatch(void)
       gh[gu] = 0;
       mdm_milestone("WDS gate start cid %u rewritten to %u bytes tlvs %s", q.cid, q.len - 7u, gh);
     }
+    if (bb_wds_bind_before && q.cid != 0) bb_wds_bind_now(q.local_port, q.node, q.port, slot);
     if (!bb_forward(r, q.sdu, q.len))
       bb_wds_start_busy = false;
   }
@@ -1513,6 +1517,50 @@ bb_wds_send_setfam(uint32_t local_port, uint32_t node, uint32_t port, uint32_t s
   }
 }
 
+/* Bind mux and subscription on the Start's own client right before it, thyme's order (the answers
+ * are matched in bb_wds_synthetic_answer). Get Bind Subscription is only read and logged. */
+static void
+bb_wds_bind_now(uint32_t local_port, uint32_t node, uint32_t port, uint32_t slot)
+{
+  if (slot >= CBQ_MAX_CLIENTS) return;
+  const uint32_t mux = bb_pdp_clients[slot].mux ? bb_pdp_clients[slot].mux : 1u;
+  uint8_t req[40];
+  uint32_t w;
+  const uint16_t a2 = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)a2; req[2] = (uint8_t)(a2 >> 8);
+  req[3] = 0xa2; req[4] = 0x00;
+  w = 7;
+  req[w++] = 0x10; req[w++] = 8; req[w++] = 0; req[w++] = 3; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[w++] = 4; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[w++] = 0x11; req[w++] = 1; req[w++] = 0; req[w++] = (uint8_t)mux;
+  req[w++] = 0x13; req[w++] = 4; req[w++] = 0; req[w++] = 1; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w)) {
+    bb_wds_a2_txn[slot] = a2;
+    mdm_milestone("WDS bind mux %u sent before the start (0x%x)", mux, a2);
+  }
+  const uint16_t af = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)af; req[2] = (uint8_t)(af >> 8);
+  req[3] = 0xaf; req[4] = 0x00;
+  w = 7;
+  req[w++] = 0x01; req[w++] = 4; req[w++] = 0; req[w++] = (uint8_t)bb_last_host_sub; req[w++] = 0; req[w++] = 0; req[w++] = 0;
+  req[5] = (uint8_t)(w - 7u); req[6] = 0;
+  if (bb_queue_tx(local_port, node, port, req, w)) {
+    bb_wds_af_txn[slot] = af;
+    mdm_milestone("WDS bind subscription %u sent before the start (0x%x)", bb_last_host_sub, af);
+  }
+  const uint16_t b0 = bb_wds_prep_txn++;
+  memset(req, 0, sizeof req);
+  req[0] = 0; req[1] = (uint8_t)b0; req[2] = (uint8_t)(b0 >> 8);
+  req[3] = 0xb0; req[4] = 0x00;
+  if (bb_queue_tx(local_port, node, port, req, 7)) {
+    bb_wds_b0_txn[slot] = b0;
+    mdm_milestone("WDS get bind subscription sent before the start (0x%x)", b0);
+  }
+}
+
 /* The Internet Start held for the Set IP Family answer, rewritten only once that answer is 0:
  * header, then TLV 0x19=4 (the shape v63's successful Start had). */
 static uint32_t
@@ -1822,6 +1870,10 @@ bb_wds_synthetic_answer(uint32_t local_port, uint32_t cid, const uint8_t *sdu, u
     bb_wds_survey_seen[slot] = 1;
     bb_wds_survey(cid, sdu, n);
     if (msg == 0x002au) bb_wds_survey_profiles(slot, sdu, n);
+  } else if (msg == 0x00b0u && txn == bb_wds_b0_txn[slot]) {
+    uint32_t bl = 0;
+    const uint8_t *bv = cbd_find(sdu, n, 0x01, &bl);
+    mdm_milestone("WDS 0xb0 bind subscription answer %u err 0x%x", bv && bl ? bv[0] : 0xffffu, err);
   } else if (msg == 0x002du && txn == bb_wds_2d_txn[slot]) {
     bb_wds_settings_answer(slot, cid, sdu, n);
   } else {
@@ -2951,7 +3003,7 @@ public:
       bb_flush(CBH_QMUX1);
       bb_flush(CBH_QMUX2);
       bb_act_known = 0;
-      const uint32_t stopped = umi_modem_state() == 1 ? 0u : bb_reset_calls();
+      const uint32_t stopped = bb_reset_calls();
       for (uint32_t i = 0; i < 5u; i++) bb_wds_mux_handle[i] = 0;   // the handle belongs to the reset ABM's client
       bb_wds_reset_at = bb_now_ms() ? bb_now_ms() : 1u;
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
@@ -3886,6 +3938,8 @@ extern "C" void umi_bb_publish(void)
   uint32_t forcefam = 0, cachedh = 0;
   bb_wds_internet_force_family = PE_parse_boot_argn("wds_internet_force_family", &forcefam, sizeof forcefam) && forcefam != 0;
   bb_wds_cached_handle = PE_parse_boot_argn("wds_cached_handle", &cachedh, sizeof cachedh) && cachedh != 0;
+  uint32_t bindbefore = 0;
+  bb_wds_bind_before = PE_parse_boot_argn("wds_bind_before_start", &bindbefore, sizeof bindbefore) && bindbefore != 0;
   uint32_t secondary = 0;
   bb_wds_secondary_ok = PE_parse_boot_argn("wds_secondary_start_ok", &secondary, sizeof secondary) && secondary != 0;
   BB_LOG("Internet Start: %s; cached handle answer: %s (wds_internet_force_family, wds_cached_handle)\n",
