@@ -1122,6 +1122,21 @@ camtest_switch_device(long wanted, bool quiet)
 			}
 		}
 	}
+	if (chosen != nil) {
+		/* what the device offers, and whether the formats carry the session presets */
+		id formats = ((id (*)(id, SEL))objc_msgSend)(chosen, sel_registerName("formats"));
+		long n = formats != NULL ? ((long (*)(id, SEL))objc_msgSend)(formats, sel_registerName("count")) : 0;
+
+		say("hakios: Camera: camtest: the %s device has %ld format(s)\n", label, n);
+		for (long i = 0; i < n && i < 8; i++) {
+			id format = ((id (*)(id, SEL, long))objc_msgSend)(formats, sel_registerName("objectAtIndex:"), i);
+			id presets = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(format, sel_registerName("respondsToSelector:"),
+			    sel_registerName("AVCaptureSessionPresets")) ?
+			    ((id (*)(id, SEL))objc_msgSend)(format, sel_registerName("AVCaptureSessionPresets")) : nil;
+
+			say("hakios: Camera: camtest:   format %ld %s, presets %s\n", i, desc_of(format), desc_of(presets));
+		}
+	}
 	if (chosen == nil && wanted == 3) {
 		Class cls = objc_getClass("AVCaptureDevice");
 		SEL by_type = sel_registerName("defaultDeviceWithDeviceType:mediaType:position:");
