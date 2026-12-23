@@ -208,9 +208,9 @@ static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Ne
 // NEW cid, its Start gets 205, and the call it asks for is the one this handle already names.
 static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
 static uint8_t bb_wds_borrowed[CBQ_MAX_CLIENTS];   // this client was answered with the mux 1 handle
+static bool bb_wds_secondary_ok;                   // wds_secondary_start_ok=1: a secondary Start gets the Internet handle
 static bool bb_wds_internet_force_family;   // wds_internet_force_family=1: 0x4d=4 + 0x19=4 at an Internet Start
 static bool bb_wds_cached_handle;           // wds_cached_handle=1: answer a same mux/profile Start with the cached handle
-static bool bb_wds_secondary_ok;            // wds_secondary_start_ok=1: a secondary Start right after gets the Internet handle
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
 // client of the second line must not be forced to the first.
 static uint8_t bb_wds_bind_sub[14] = {
@@ -844,6 +844,26 @@ bb_wds_start_dispatch(void)
     if (slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].stop_pending && bb_now_ms() - bb_wds_stop_at[slot] < 5000u) {
       bb_answer_error(q.channel, CBD_SVC_WDS, q.cid, q.txn, cbd_rd16(q.sdu + 3), 0x0fu, "WDS Stop pending");
       continue;
+    }
+    // A secondary IPv4 Start held behind the Internet Start: once the Internet call has a
+    // handle, answer it with that handle instead of sending it (the X55 would say 55 and the
+    // host would tear the whole context down).
+    if (bb_wds_secondary_ok && bb_wds_mux_handle[1] && slot < CBQ_MAX_CLIENTS && bb_pdp_clients[slot].family == 4u) {
+      uint32_t plen = 0;
+      const uint8_t *prof = cbd_find(q.sdu, q.len, 0x31, &plen);
+      const uint32_t pid = prof && plen == 1u ? prof[0] : 0xffffffffu;
+      if (pid == 7u || pid == 8u) {
+        uint8_t hb[4], tlv[7];
+        cbd_wr32(hb, bb_wds_mux_handle[1]);
+        const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+        const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, q.txn, CBP_START, CBD_SVC_WDS, q.cid, 0, tlv, tn, bb_out, sizeof bb_out);
+        if (m) bb_push(bb_qmux_channel(q.channel), bb_out, m);
+        bb_wds_borrowed[slot] = 1;
+        mdm_milestone("WDS gate secondary cid %u txn %u profile %u answered with the Internet handle 0x%x", q.cid, q.txn,
+                      pid, bb_wds_mux_handle[1]);
+        q.used = 0;
+        continue;
+      }
     }
     memset(&r, 0, sizeof r);
     r.kind = CBQ_TO_MODEM;

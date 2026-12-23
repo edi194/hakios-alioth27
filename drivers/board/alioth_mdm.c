@@ -4002,6 +4002,8 @@ efs_packet(const uint8_t *p, uint32_t length)
 
 static bool iphw_open, iphw_tx_open, iphw_rx_open;
 static uint64_t iphw_tx_count, iphw_rx_count, iphw_drop_count;
+static uint64_t iphw_first_tx_ms;
+static bool iphw_no_rx_said;
 static uint8_t iphw_rx_buf[IPHW_PACKET], iphw_tx_buf[IPHW_PACKET];
 static uint32_t iphw_rx_partial;
 static bool iphw_rx_skip;
@@ -5419,14 +5421,25 @@ step_cc(void)
 			iphw_tx_buf[3] = (uint8_t)n;
 			const int tx_rc = alioth_mhi_send(&mhi, IPHW_TO_DEVICE, iphw_tx_buf, n + 4, true, 0);
 			static uint32_t tx_said;
-			if (tx_said++ < 8u)
-				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d", mux, n,
-				    iphw_tx_buf[0], iphw_tx_buf[1], iphw_tx_buf[2], iphw_tx_buf[3], tx_rc);
+			if (tx_said++ < 8u) {
+				char ih[3 * 16 + 1];
+				uint32_t iu = 0;
+				for (uint32_t k = 0; k < n && k < 16u; k++)
+					iu += (uint32_t)snprintf(ih + iu, sizeof ih - iu, "%02x", iphw_tx_buf[4 + k]);
+				ih[iu] = 0;
+				mdm_milestone("IP_HW0 tx mux %u len %u hdr %02x%02x%02x%02x rc %d ip %s", mux, n,
+				    iphw_tx_buf[0], iphw_tx_buf[1], iphw_tx_buf[2], iphw_tx_buf[3], tx_rc, ih);
+			}
+			if (!iphw_first_tx_ms) iphw_first_tx_ms = since_reset_ms() ? since_reset_ms() : 1u;
 			if (tx_rc != 0) {
 				break;
 			}
 			iphw_tx_count++;
 			cc_bb_active_ms = since_reset_ms();
+		}
+		if (iphw_first_tx_ms && !iphw_rx_count && !iphw_no_rx_said && since_reset_ms() - iphw_first_tx_ms > 10000u) {
+			iphw_no_rx_said = true;
+			mdm_milestone("IP_HW0 10 s after the first tx: rx 0 (tx %llu)", (unsigned long long)iphw_tx_count);
 		}
 		if (umi_bb_poll(cc_bb_send, cc_bb_release) != 0) {
 			cc_bb_active_ms = since_reset_ms();
