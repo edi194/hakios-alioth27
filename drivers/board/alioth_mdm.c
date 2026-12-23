@@ -5447,7 +5447,10 @@ step_cc(void)
 				    alioth_mhi_tx_room(&mhi, IPHW_TO_DEVICE), alioth_mhi_channel_db_writes(&mhi, IPHW_TO_DEVICE),
 				    alioth_mhi_channel_db_mode(&mhi, IPHW_TO_DEVICE) ? 1 : 0, ih);
 			}
-			if (!iphw_first_tx_ms) iphw_first_tx_ms = since_reset_ms() ? since_reset_ms() : 1u;
+			if (!iphw_first_tx_ms) {
+				iphw_first_tx_ms = since_reset_ms() ? since_reset_ms() : 1u;
+				alioth_mhi_dump_tx_state(&mhi, IPHW_TO_DEVICE);
+			}
 		}
 no_tx:
 		if (iphw_first_tx_ms && !iphw_rx_count && !iphw_no_rx_said && since_reset_ms() - iphw_first_tx_ms > 10000u) {

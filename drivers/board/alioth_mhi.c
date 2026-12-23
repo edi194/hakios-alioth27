@@ -1200,6 +1200,33 @@ alioth_mhi_channel_done(const struct alioth_mhi *host, unsigned number)
 	return 0;
 }
 
+/* One line of what the TX channel and its event rings hold, for the first TX. */
+void
+alioth_mhi_dump_tx_state(struct alioth_mhi *host, unsigned number)
+{
+	extern void mdm_milestone(const char *format, ...);
+	struct alioth_mhi_channel *c = channel_of(host, number);
+	volatile uint32_t *ctx;
+	uint32_t ch;
+
+	if (host == NULL || host->io == NULL || c == NULL) {
+		return;
+	}
+	ctx = context_of(&host->channel_contexts, number);
+	mdm_milestone("MHI ch %u chcfg 0x%x dir %u er %u rbase 0x%llx rlen 0x%llx rp 0x%llx wp 0x%llx ring wp 0x%llx rp 0x%llx done %u",
+	    number, ctx[0], ctx[1], ctx[2], (unsigned long long)mhi_get64(ctx, 3), (unsigned long long)mhi_get64(ctx, 5),
+	    (unsigned long long)mhi_get64(ctx, 7), (unsigned long long)mhi_get64(ctx, 9),
+	    (unsigned long long)c->ring.wp, (unsigned long long)c->ring.rp, c->done);
+	for (ch = 0; ch < event_ring_count(host); ch++) {
+		volatile uint32_t *ec = context_of(&host->event_contexts, ch);
+
+		mdm_milestone("MHI ev %u rbase 0x%llx rlen 0x%llx rp 0x%llx wp 0x%llx", ch,
+		    (unsigned long long)mhi_get64(ec, 3), (unsigned long long)mhi_get64(ec, 5),
+		    (unsigned long long)mhi_get64(ec, 7), (unsigned long long)mhi_get64(ec, 9));
+	}
+	mdm_milestone("MHI status 0x%x ctrl 0x%x", rd(host, MHISTATUS), rd(host, MHICTRL));
+}
+
 uint32_t
 alioth_mhi_channel_db_writes(const struct alioth_mhi *host, unsigned number)
 {
