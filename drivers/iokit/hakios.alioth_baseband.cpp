@@ -841,6 +841,7 @@ static uint32_t bb_wds_start_internet_rewrite(uint8_t *sdu, uint32_t n);   // de
 static void bb_wds_bind_now(uint32_t local_port, uint32_t node, uint32_t port, uint32_t slot);   // defined with the WDS helpers
 static bool bb_wds_pacing(uint32_t slot);                                 // defined with the WDS helpers
 static bool bb_wds_gate_wait(uint32_t slot);                              // defined with the WDS helpers
+static bool bb_wds_internet_pending(void);                                // defined with the WDS helpers
 static bool bb_wds_4d_confirmed(uint32_t slot);                          // defined with the WDS helpers
 static void
 bb_wds_start_dispatch(void)
@@ -1480,6 +1481,12 @@ static bool bb_wds_gate_wait(uint32_t slot)
 {
   return bb_wds_pacing(slot) || (slot < CBQ_MAX_CLIENTS && bb_wds_not_before[slot] && bb_now_ms() < bb_wds_not_before[slot]);
 }
+static bool bb_wds_internet_pending(void)
+{
+  for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
+    if (bb_wds_internet[i] && (bb_wds_retry_at[i] || bb_wds_start_busy)) return true;
+  return false;
+}
 static uint32_t bb_wds_last_profile[CBQ_MAX_CLIENTS];    // profile of the last Start forwarded
 static uint16_t bb_wds_2d_txn[CBQ_MAX_CLIENTS];           // the bridge's own Get Current Settings
 static uint32_t bb_wds_2d_at[CBQ_MAX_CLIENTS];
@@ -1835,12 +1842,12 @@ bb_wds_settings_answer(uint32_t slot, uint32_t cid, const uint8_t *sdu, uint32_t
 /* The Internet Start was answered: a secondary Start held for it either borrows the handle or
  * goes on to the X55 (no handle). */
 static void
-bb_wds_resolve_secondary(bool ok, uint32_t handle)
+bb_wds_resolve_secondary(bool ok, uint32_t handle, bool keep_waiting)
 {
   for (uint32_t k = 0; k < bb_wds_held_count; k++) {
     struct bb_wds_held_entry &q = bb_wds_held[(bb_wds_held_head + k) % BB_WDS_HELD];
     if (!q.used || !q.wait_internet) continue;
-    if (!ok) { q.wait_internet = 0; continue; }
+    if (!ok) { if (!keep_waiting) q.wait_internet = 0; continue; }
     uint8_t hb[4], tlv[7];
     cbd_wr32(hb, handle);
     const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
@@ -2267,8 +2274,7 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
           break;
         }
         const uint32_t held_before2 = bb_wds_held_count;
-        if (bb_wds_start_busy && bb_wds_start_port >= CBQ_PORT_BASE && bb_wds_start_port < CBQ_PORT_BASE + CBQ_MAX_CLIENTS &&
-            bb_wds_last_profile[bb_wds_start_port - CBQ_PORT_BASE] == 6u && bb_wds_start_hold(r, sdu, n)) {
+        if (bb_wds_internet_pending() && bb_wds_start_hold(r, sdu, n)) {
           if (bb_wds_held_count > held_before2)
             bb_wds_held[(bb_wds_held_head + bb_wds_held_count - 1u) % BB_WDS_HELD].wait_internet = 1;
           mdm_milestone("WDS secondary start cid %u held for the Internet answer", r.cid);
@@ -4323,7 +4329,7 @@ extern "C" int umi_bb_qrtr(uint32_t dst_port, uint32_t src_node, uint32_t src_po
         if (rerr == 0u) bb_wds_retry_count[sslot] = bb_wds_retry_at[sslot] = 0;
         if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u) bb_wds_survey_send(sslot);
         if (sslot < CBQ_MAX_CLIENTS && bb_wds_last_profile[sslot] == 6u)
-          bb_wds_resolve_secondary(rerr == 0u && handle != 0xffffffffu && handle != 0u, handle);
+          bb_wds_resolve_secondary(rerr == 0u && handle != 0xffffffffu && handle != 0u, handle, bb_wds_retry_at[sslot] != 0u);
         if (sslot < CBQ_MAX_CLIENTS && rerr == 0u && handle != 0xffffffffu && handle != 0u) {
           bb_pdp_start_success(sslot, r.cid, handle);
           bb_wds_request_settings(sslot);
