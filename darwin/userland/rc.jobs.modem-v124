@@ -1,0 +1,19 @@
+# Modem data test (v124): Wi-Fi off, dense probes from 40 s to ~250 s, in the background so
+# one blocked tcp cannot stop the cadence; the TX is what we need, not the final result.
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+/usr/local/sapd >> /var/sapd.log &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+sleep 40
+i=0
+while [ $i -lt 21 ]; do
+  /hakios/bin/net_test show
+  ( /hakios/bin/net_test tcp 1.1.1.1 80 ) &
+  if [ $((i % 3)) -eq 0 ]; then ( /hakios/bin/net_test tcp 194.204.159.1 53 ) & fi
+  sleep 10
+  i=$((i+1))
+done
+/bin/ps -A
