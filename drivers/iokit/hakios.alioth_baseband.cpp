@@ -204,6 +204,9 @@ static enum wds_binding bb_wds_bindings[CBQ_MAX_CLIENTS];
 static uint8_t bb_nas_sub[CBQ_MAX_CLIENTS];
 static bool bb_nas_sub_known[CBQ_MAX_CLIENTS];   // (0 is a valid subscription: the primary)
 static uint32_t bb_wds_stop_at[CBQ_MAX_CLIENTS];   // when this client's Stop Network was sent (bb_lock)
+// The last handle a mux (1..4) won, with its profile: after an ABM reset the context comes back on a
+// NEW cid, its Start gets 205, and the call it asks for is the one this handle already names.
+static uint32_t bb_wds_mux_handle[5], bb_wds_mux_handle_at[5], bb_wds_mux_profile[5];
 // The fallback Bind Subscription follows the one iOS bound last (1 until it binds one): with two SIMs a
 // client of the second line must not be forced to the first.
 static uint8_t bb_wds_bind_sub[14] = {
@@ -960,6 +963,8 @@ static void bb_pdp_note(uint32_t local_port, uint32_t cid, uint32_t channel, con
   if (ims_pdp_observe(slot, sdu, n))
     BB_LOG("pdp: WDS type %u message 0x%x txn %u mux %u family %u active %u error %u address-fields %u\n",
       sdu[0], cbd_rd16(sdu + 3), cbd_rd16(sdu + 1), c.mux, c.family, c.active, sdu[0] == 2 ? cbd_error(sdu, n) : 0, c.settings);
+  if (sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_STOP && !cbd_error(sdu, n) && c.mux <= 4u) bb_wds_mux_handle[c.mux] = 0;
+  if (sdu[0] == 4 && cbd_rd16(sdu + 3) == CBP_STATUS && !c.active && c.mux <= 4u) bb_wds_mux_handle[c.mux] = 0;
   if (sdu[0] == 2 && cbd_rd16(sdu + 3) == CBP_START && !cbd_error(sdu, n)) {
     static uint32_t said;
     if (said++ < 8)
@@ -1594,6 +1599,11 @@ bb_pdp_start_success(uint32_t slot, uint32_t cid, uint32_t handle)
   struct cbp_client &c = bb_pdp_clients[slot];
   const uint32_t was = c.active;
   bb_wds_pace_ms[slot] = 0;
+  if (c.mux >= 1u && c.mux <= 4u) {
+    bb_wds_mux_handle[c.mux] = handle;
+    bb_wds_mux_handle_at[c.mux] = bb_now_ms() ? bb_now_ms() : 1u;
+    bb_wds_mux_profile[c.mux] = bb_wds_last_profile[slot];
+  }
   c.active = 1;
   c.handle = handle;
   c.start_pending = 0;
@@ -2076,6 +2086,19 @@ static void bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
       if (said_ms++ < 40u)
         mdm_milestone("WDS start req cid %u txn %u mux %u family %u profile %u port 0x%x", r.cid, cbd_rd16(sdu + 1),
                       bb_pdp_clients[slot].mux, bb_pdp_clients[slot].family, profile_id, r.local_port);
+      const uint32_t cmux = bb_pdp_clients[slot].mux;
+      if (cmux >= 1u && cmux <= 4u && bb_wds_mux_handle[cmux] && bb_now_ms() - bb_wds_mux_handle_at[cmux] < 300000u &&
+          bb_wds_mux_profile[cmux] == profile_id) {
+        uint8_t hb[4], tlv[7];
+        cbd_wr32(hb, bb_wds_mux_handle[cmux]);
+        const uint32_t tn = cbd_tlv(tlv, sizeof tlv, 0x01, hb, 4);
+        const uint32_t m = cbq_private_message(CBQ_QMI_RESPONSE, cbd_rd16(sdu + 1), CBP_START, r.service, r.cid, 0,
+                                               tlv, tn, bb_out, sizeof bb_out);
+        if (m) bb_push(channel, bb_out, m);
+        mdm_milestone("WDS start cid %u mux %u profile %u answered with the cached handle 0x%x", r.cid, cmux, profile_id,
+                      bb_wds_mux_handle[cmux]);
+        break;
+      }
       // The X55 answers 0xe (CALL_FAILED) and CommCenter retries every ~60 ms: answer the close
       // repeats here instead of sending them, so the modem sees at most two Starts a second.
       if (bb_wds_pacing(slot) && bb_wds_start_hold(r, sdu, n)) {
@@ -2784,7 +2807,7 @@ public:
       bb_flush(CBH_QMUX1);
       bb_flush(CBH_QMUX2);
       bb_act_known = 0;
-      const uint32_t stopped = bb_reset_calls();
+      const uint32_t stopped = umi_modem_state() == 1 ? 0u : bb_reset_calls();
       for (uint32_t i = 0; i < CBQ_MAX_CLIENTS; i++)
         if (bb_qmux.client[i].used && bb_qmux.client[i].channel < CBQ_CHANNELS) ubp_forget(&bb_pending, CBQ_PORT_BASE + i);
       const uint32_t freed = cbq_reset_host_clients(&bb_qmux);
@@ -3763,6 +3786,7 @@ extern "C" void umi_bb_modem_ready(void)
   bb_modem_ready = true;
   bb_transport_lost = false;   // QMI answers again: ABM's next GetClientId must be served
   bb_wds_wedged_at = 0;        // a fresh link: the WDS wedge of the one before is gone
+  for (uint32_t i = 0; i < 5u; i++) bb_wds_mux_handle[i] = 0;   // a real restart ends the calls
   bb_wds_start_blocked = false;
   bb_control.in_reset = 0;
   const bool hello = bb_hello_wanted;
