@@ -1,0 +1,105 @@
+# Modem data test (v125): Wi-Fi off. init runs each line as a command (no shell), so the
+# probes are plain commands with a trailing & and sleeps; the tcp's 75 s timeout is not waited on.
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+/usr/local/sapd >> /var/sapd.log &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+/hakios/bin/oslog --boot &
+/bin/ps -A
+/hakios/bin/net_test wifi
+sleep 30
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+sleep 8
+/hakios/bin/net_test show
+/hakios/bin/net_test tcp 1.1.1.1 80 &
+/hakios/bin/net_test tcp 194.204.159.1 53 &
+sleep 8
+/bin/ps -A
