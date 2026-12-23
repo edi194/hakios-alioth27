@@ -119,6 +119,23 @@ raw(double seconds)
 	return written < total;
 }
 
+/* An application asks for a playback session before it plays; without one the route can be empty. */
+static void
+audio_session(void)
+{
+	id session = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("AVAudioSession"),
+	    sel_registerName("sharedInstance"));
+	id category = (id)CFSTR("AVAudioSessionCategoryPlayback");
+	id error = NULL;
+	BOOL set = session && ((BOOL (*)(id, SEL, id, id *))objc_msgSend)(session,
+	    sel_registerName("setCategory:error:"), category, &error);
+	BOOL active = session && ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(session,
+	    sel_registerName("setActive:error:"), 1, &error);
+
+	printf("sound_test: AVAudioSession playback category %s, active %s\n", set ? "set" : "NOT set",
+	    active ? "yes" : "NO");
+}
+
 static int
 tone(double seconds)
 {
@@ -130,6 +147,7 @@ tone(double seconds)
 	AudioQueueRef queue;
 	OSStatus status;
 
+	audio_session();
 	frame = 0;
 	frames_wanted = (uint64_t)(seconds * RATE);
 	/* no run loop given: the queue asks for more on a thread of its own, also while we are busy talking */
@@ -137,6 +155,14 @@ tone(double seconds)
 	if (status != 0) {
 		printf("sound_test: AudioQueueNewOutput: %d\n", (int)status);
 		return 1;
+	}
+	/* The HAL's device by its UID (HakiosAudio.driver: "Speaker"), so the queue does not depend on the
+	 * default route the audio session reports. */
+	{
+		CFStringRef device = CFSTR("Speaker");
+		OSStatus set = AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &device, sizeof(device));
+
+		printf("sound_test: AudioQueue device \"Speaker\": %d\n", (int)set);
 	}
 	for (int i = 0; i < 3; i++) {
 		AudioQueueBufferRef buffer;
@@ -174,6 +200,7 @@ played(SystemSoundID sound, __unused void *context)
 static int
 system_sound(SystemSoundID sound)
 {
+	audio_session();
 	AudioServicesAddSystemSoundCompletion(sound, CFRunLoopGetCurrent(), kCFRunLoopCommonModes, played, NULL);
 	printf("sound_test: system sound %u\n", (unsigned)sound);
 	AudioServicesPlaySystemSound(sound);

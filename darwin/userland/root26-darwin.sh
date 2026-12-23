@@ -93,6 +93,9 @@ pac_strip "$OBJ/cpu_test"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
 $DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
+# the audio harness, tones and system sounds through Darwin's audio server (rc.jobs.speakers; components/audio/sound_test.c)
+$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o "$OBJ/sound_test" "$RN/../components/audio/sound_test.c"
+pac_strip "$OBJ/sound_test"
 # Core NFC: the stand-in for nfcd's Core NFC service (/dev/hakios-nfc) and the public-API probe
 python3 "$RN/../tools/gen_headers.py" --user --out "$OBJ/headers" > /dev/null
 $DYN -fobjc-arc -framework Foundation -I"$OBJ/headers" -o "$OBJ/corenfc_server" "$US/src/corenfc_server.m" "$US/src/ndef.c"
@@ -151,6 +154,7 @@ cp "$OBJ/cpu_test" "$T/bin/cpu_test"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
+cp "$OBJ/sound_test" "$T/bin/sound_test"
 cp "$OBJ/xtra_fetch" "$T/bin/xtra_fetch"
 cp "$OBJ/location_status" "$T/bin/location_status"
 cp "$OBJ/loc_enable" "$T/bin/loc_enable"
